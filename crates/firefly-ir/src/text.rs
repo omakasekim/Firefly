@@ -23,7 +23,7 @@
 
 use std::fmt;
 
-use crate::{Abi, BinOp, Block, CmpOp, Expr, Flag, Function, Loc, REGS, Stmt, Term, UnOp, Width, mask};
+use crate::{Abi, BinOp, Block, CmpOp, Expr, Flag, Function, Loc, REGS, Seg, Stmt, Term, UnOp, Width, mask};
 
 impl fmt::Display for Loc {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -32,6 +32,7 @@ impl fmt::Display for Loc {
             Loc::Flag(x) => f.write_str(x.name()),
             Loc::Tmp(n, w) => write!(f, "t{n}:{w}"),
             Loc::Xmm(n) => write!(f, "xmm{n}"),
+            Loc::Base(s) => f.write_str(s.name()),
         }
     }
 }
@@ -382,6 +383,9 @@ impl Parser {
         }
         if let Some(x) = Flag::ALL.iter().find(|x| x.name() == w) {
             return Ok(Some(Loc::Flag(*x)));
+        }
+        if let Some(s) = Seg::ALL.iter().find(|s| s.name() == w) {
+            return Ok(Some(Loc::Base(*s)));
         }
         if let Some(n) = w.strip_prefix("xmm").and_then(|n| n.parse().ok()).filter(|n| *n < 16) {
             return Ok(Some(Loc::Xmm(n)));
@@ -780,7 +784,7 @@ bb0:
   zf = t0:32 == 0
   if zf goto bb1 else bb2
 bb1:
-  rax = zx64(mem8[rsi])
+  rax = zx64(mem8[fsbase + rsi])
   call 0x401200 then bb3
 bb2:
   havoc cf
@@ -807,10 +811,12 @@ bb4:
             ("rdi[31:0]", "rdi[31:64]", "bits out of range"),
             ("t0:32 == 0", "t0:32 == rdi", "operands of 32 and 64 bits"),
             ("0x5a", "0x1ffffffff", "more than 32 bits"),
-            ("zx64(mem8[rsi])", "mem8[rsi]", "8 bits where 64"),
+            ("zx64(mem8[fsbase + rsi])", "mem8[rsi]", "8 bits where 64"),
             ("mem32[", "mem24[", "mem24"),
             ("trap 3", "trap 3 rax", "a block expected, not `rax`"),
             ("havoc cf", "havoc cx", "`cx`"),
+            ("havoc cf", "havoc fsbase", "fsbase cannot be changed"),
+            ("rax =", "gsbase =", "gsbase cannot be changed"),
         ] {
             assert!(ALL.contains(from));
             let e = parse(&ALL.replacen(from, to, 1)).unwrap_err().to_string();

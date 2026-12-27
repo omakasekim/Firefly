@@ -47,6 +47,24 @@ impl Flag {
     }
 }
 
+/// The two segments of x86-64 that have a base: thread-local data, the stack cookie, the TEB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Seg {
+    Fs,
+    Gs,
+}
+
+impl Seg {
+    pub const ALL: [Seg; 2] = [Seg::Fs, Seg::Gs];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Seg::Fs => "fsbase",
+            Seg::Gs => "gsbase",
+        }
+    }
+}
+
 /// A place that holds a value between statements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Loc {
@@ -58,12 +76,15 @@ pub enum Loc {
     Tmp(u32, Width),
     /// A vector register, 128 bits (the upper half of a ymm register is not modelled).
     Xmm(u8),
+    /// The base address of a segment, 64 bits. An unknown input that nothing changes, a call neither:
+    /// [`Function::check`] refuses to set it.
+    Base(Seg),
 }
 
 impl Loc {
     pub fn width(self) -> Width {
         match self {
-            Loc::Reg(_) => 64,
+            Loc::Reg(_) | Loc::Base(_) => 64,
             Loc::Flag(_) => 1,
             Loc::Tmp(_, w) => w,
             Loc::Xmm(_) => 128,
@@ -360,6 +381,9 @@ impl Function {
             };
             for s in &b.stmts {
                 match s {
+                    Stmt::Set(l @ Loc::Base(_), _) | Stmt::Havoc(l @ Loc::Base(_)) => {
+                        return Err(at(format!("{l} cannot be changed")));
+                    }
                     Stmt::Set(l, e) => {
                         Expr::Loc(*l).width().map_err(at)?;
                         is(e, l.width())?;
