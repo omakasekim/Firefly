@@ -43,7 +43,7 @@ These types come from the code, which does not say everything that the source sa
 number to which offsets are added.
 
 A call of a function in the same file has the arguments that this function reads. For the functions of the C library, of POSIX
-and of Windows that programs use most, about 470, Firefly knows how many arguments they take and which of them are addresses: a
+and of Windows that programs use most, about 600, Firefly knows how many arguments they take and which of them are addresses: a
 `void *` in a declaration is such an address. For any other function the arguments are the registers that were set right before
 the call, which can be too few or too many. A call through a slot of the import table goes by the name of the import.
 

@@ -5,6 +5,7 @@
 #
 # Needs Z3. Nothing outside of a temporary folder is written.
 set -euo pipefail
+trap 'echo "smoke: line $LINENO has failed" >&2' ERR
 package=$(cd "$(dirname "${1:?a package is needed}")" && pwd -P)/$(basename "$1")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -24,7 +25,8 @@ for f in LICENSE README.md CHANGELOG.md THIRD-PARTY-NOTICES.txt docs/soundness.m
 done
 cd "$folder"
 for doc in README.md CHANGELOG.md CONTRIBUTING.md corpus/README.md docs/*.md; do
-    grep -oE '(\]\(|src=")[^)"#: ]+[)"#]' "$doc" | sed -E 's/^(\]\(|src=")//; s/.$//' | while read -r to; do
+    # Not every document has a link.
+    { grep -oE '(\]\(|src=")[^)"#: ]+[)"#]' "$doc" || true; } | sed -E 's/^(\]\(|src=")//; s/.$//' | while read -r to; do
         [ -e "$(dirname "$doc")/$to" ] || echo "$doc leads to $to"
     done
 done >"$work/dead"

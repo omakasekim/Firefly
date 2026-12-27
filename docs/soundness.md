@@ -25,13 +25,16 @@ The original is the function as it was lifted from the machine code. A candidate
 - the calls are the same, in the same order: target, arguments and memory;
 - memory is the same at every call and at the end, but for the function's own stack frame, which nobody can see any more.
 
-The flags and the other registers that a call may change are not compared, and the assumptions name those that differ.
+The flags and the other registers that a call may change are not compared: a caller that keeps to the calling convention does not
+look at them. If the flags, `rdx`, `xmm0` or `xmm1` may differ, the assumptions of the result say so. The others, such as `rcx`
+or `r8`, may differ without a word.
 
 ## How it is proven
 
-First both functions run on 1500 or more chosen inputs (`--runs`): corner cases, values that make the branches of both functions
-go each way, random ones. A difference ends the matter, and the input is the counterexample; the interpreter runs it again before
-it is reported.
+First both functions run on 1500 chosen inputs (`--runs`): corner cases, values that make the branches of both functions go each
+way, random ones. A difference ends the matter, and the input is the counterexample; the interpreter runs it again before it is
+reported. Runs that go on for too long are given up and do not count, so for a function with a loop over a length it can be less
+than a hundred. The number in a result is that of the runs that came to an end, with the same outcome.
 
 Then the prover looks for a relation between the states of both functions at the heads of loops and at calls, and shows with an
 SMT solver (Z3, or cvc5) that every step keeps it. The relation is a guess from the runs, and the proof does not depend on where it
@@ -49,8 +52,11 @@ firefly verify sample.bin.firefly --sample sample.bin    # lifts the sample agai
 
 A proof says something about the lifted function, not about the machine. The following would make it worthless:
 
-- a mistake in the lifter, which gives an instruction another meaning than the processor. It is tested instruction by instruction
-  against an independent emulator and against a real processor. It is not proven.
+- a mistake in the lifter. It could give an instruction another meaning than the processor does. This is tested instruction by
+  instruction against an independent emulator, and against Rosetta, Apple's translation of Intel code; no chip of Intel or AMD was
+  asked. Or it could conclude something wrong about the function as a whole, such as that a branch is never taken, where a jump
+  leads, or that a call does not come back. This is tested on whole functions against an emulator that goes instruction by
+  instruction, also with callees that change everything that they may. Neither is proven.
 - a mistake in the encoding of the prover. It is tested against the interpreter with random expressions, and with thousands of
   slightly wrong candidates, each of which has to be refused.
 - a mistake in the solver that says "impossible" where there is a solution. A second solver helps against that.

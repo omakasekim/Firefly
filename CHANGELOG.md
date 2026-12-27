@@ -2,7 +2,7 @@
 
 All notable changes to Firefly. The middle number stands for new features, the last one for fixes.
 
-## 0.1.0 (2026-12-27)
+## 0.1.0 (2026-12-28)
 
 The first release.
 
