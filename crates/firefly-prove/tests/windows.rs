@@ -5,7 +5,7 @@ mod common;
 
 use common::{f, options};
 use firefly_ir::{Function, text};
-use firefly_prove::{Options, Report, StackArgs, Verdict, check};
+use firefly_prove::{Assumption, Options, Report, StackArgs, Verdict, check};
 
 fn r(s: &str) -> String {
     s.replace("RET", "t9:64 = mem64[rsp]\n rsp = rsp + 8\n ret t9:64")
@@ -143,5 +143,31 @@ fn registers_across_a_call() {
     let lost = in_frame.replace("mem64[rsp + 0x28] = r8", "r11 = r8").replace("mem64[rsp + 0x28]", "r11");
     for runs in [0, 300] {
         assert!(!report(in_frame, &lost, &Options { runs, ..o.clone() }).verdict.proven());
+    }
+}
+
+/// Without 32 bytes of its own the callee may write over the return address of its caller.
+#[test]
+fn a_call_without_space_for_the_callee() {
+    let with = |n: u32, saved: &str| {
+        format!(
+            "bb0:\n rsp = rsp - {n:#x}\n mem64[rsp + {:#x}] = rbx\n rbx = {saved}\n call 0x4000 then bb1\nbb1:\n rbx = mem64[rsp + {:#x}]\n rsp = rsp + {n:#x}\n RET",
+            n - 8,
+            n - 8
+        )
+    };
+    let named = |n: u32| match report(&with(n, "rdi"), &with(n, "rdi + 1"), &options()).verdict {
+        Verdict::Proven { assumptions, .. } => Some(assumptions.contains(&Assumption::DeadStack)),
+        _ => None,
+    };
+    assert_eq!(named(0x28), Some(false));
+    // The register that was saved in the space of the callee is lost.
+    assert_eq!(named(0x20), None);
+    let short = |saved: &str| {
+        format!("bb0:\n rsp = rsp - 8\n r12 = {saved}\n call 0x4000 then bb1\nbb1:\n r12 = 0\n rsp = rsp + 8\n RET")
+    };
+    let v = report(&short("rdi"), &short("rdi"), &options()).verdict;
+    if let Verdict::Proven { assumptions, .. } = &v {
+        assert!(assumptions.contains(&Assumption::DeadStack), "{assumptions:?}");
     }
 }

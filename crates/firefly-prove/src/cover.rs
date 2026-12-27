@@ -512,6 +512,10 @@ pub struct Facts {
     pub finer: Vec<Cover>,
     /// For each block the items that are used later.
     pub live: Vec<BTreeSet<Item>>,
+    /// The same without the bytes on the stack that only a callee could use, as its arguments.
+    pub read: Vec<BTreeSet<Item>>,
+    /// For each block the distance of the stack pointer from that at the entry, at its end, if it is known.
+    pub rsp: Vec<Option<i64>>,
     /// The frame, cut into the pieces in which it is used, and the bytes that are written.
     pub written: Vec<(i64, u8)>,
     pub pieces: BTreeSet<(i64, u8)>,
@@ -634,9 +638,18 @@ pub fn facts(f: &Function) -> Option<Facts> {
         }
     }
     finer.extend(best.filter(|c| !finer.contains(c)));
-    let (live, written, pieces) = liveness(f, &plain, &envs);
+    let (live, written, pieces) = liveness(f, &plain, &envs, true);
+    let (read, ..) = liveness(f, &plain, &envs, false);
+    let mut ends: Vec<BTreeSet<Option<i64>>> = vec![BTreeSet::new(); f.blocks.len()];
+    for (node, env) in plain.nodes.iter().zip(&envs) {
+        let mut env = env.clone();
+        f.blocks[node.block].stmts.iter().for_each(|s| env.step(s));
+        let rsp = env.item(Item::Loc(Loc::Reg(RSP)));
+        ends[node.block].insert(if let Known::Sp(o) = rsp { Some(o) } else { None });
+    }
+    let rsp = ends.iter().map(|e| if e.len() == 1 { e.first().copied().flatten() } else { None }).collect();
     let loads = loads(f);
-    Some(Facts { plain, finer, live, written, pieces, compared, numbers, loads, exprs: exprs(f), open })
+    Some(Facts { plain, finer, live, read, rsp, written, pieces, compared, numbers, loads, exprs: exprs(f), open })
 }
 
 fn gives_away(f: &Function, plain: &Cover, envs: &[Env]) -> bool {
@@ -739,7 +752,8 @@ fn uses(e: &Expr, env: &Env, f: &mut impl FnMut(Item)) {
 /// What is live at the start of each block, what is written, and all pieces.
 type Frame = (Vec<BTreeSet<Item>>, Vec<(i64, u8)>, BTreeSet<(i64, u8)>);
 
-fn liveness(f: &Function, plain: &Cover, envs: &[Env]) -> Frame {
+/// With `args` everything on the stack at a call that could be an argument is used by it.
+fn liveness(f: &Function, plain: &Cover, envs: &[Env], args: bool) -> Frame {
     let frame = |off: i64| (-(STACK as i64)..0).contains(&off);
     // The pieces of the frame: cut wherever an access begins or ends.
     let mut edges: BTreeSet<i64> = BTreeSet::new();
@@ -838,10 +852,11 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env]) -> Frame {
                     }
                     out.extend(arguments(f.abi).into_iter().map(Item::Loc));
                     if let Known::Sp(rsp) = env.item(Item::Loc(Loc::Reg(RSP))) {
-                        for (off, n) in &written {
-                            if *off >= rsp {
-                                add(&mut out, Item::Slot(*off, *n));
-                            }
+                        // What is read afterwards below this is what the callee has left.
+                        let own = rsp.saturating_add(home(f.abi));
+                        out.retain(|i| !matches!(i, Item::Slot(off, _) if *off < own));
+                        for (off, n) in written.iter().filter(|w| args && w.0 >= own) {
+                            add(&mut out, Item::Slot(*off, *n));
                         }
                     }
                 }

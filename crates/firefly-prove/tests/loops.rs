@@ -221,6 +221,103 @@ fn stack_arguments() {
     assert!(run(&a, &b, &takes(0)).verdict.proven());
 }
 
+/// Whether a proof takes for granted that a callee leaves its arguments on the stack as they were.
+fn keeps(a: &str, b: &str, o: &Options) -> bool {
+    let Verdict::Proven { assumptions, .. } = run(a, b, o).verdict else { panic!("{a}\n{b}") };
+    assumptions.iter().any(|a| matches!(a, Assumption::KeptArgs(c) if c.len() == 1))
+}
+
+/// The arguments on the stack belong to the callee, which may change them. So nothing can be kept there while it runs,
+/// unless the original does the same.
+#[test]
+fn arguments_belong_to_the_callee() {
+    let with = |last: &str| {
+        r(&format!(
+            "bb0:\n rsp = rsp - 0x28\n mem64[rsp + 0x20] = rbx\n mem64[rsp] = rsi\n mem64[rsp + 8] = rdx\n rbx = rsi\n call 0x4000 then bb1\nbb1:\n {last}\n rbx = mem64[rsp + 0x20]\n rsp = rsp + 0x28\n RET"
+        ))
+    };
+    let (a, wrong) = (with("rax = rax + rbx"), with("rax = rax + mem64[rsp]"));
+    for runs in [0, 300] {
+        assert!(!run(&a, &wrong, &Options { runs, ..options() }).verdict.proven());
+    }
+    // What the original reads after the call is no argument, and what lies above it neither.
+    let (reads, above) = (with("rax = rax + rbx + mem64[rsp]"), with("rax = rax + mem64[rsp] * 2"));
+    assert!(keeps(&reads, &above, &options()));
+    // Both read what the callee has left there, or only one of them does.
+    assert!(!keeps(&reads, &reads, &options()));
+    assert!(keeps(&with("rax = mem64[rsp]"), &with("rax = rbx"), &options()));
+    let (reads, below) = (with("rax = rax + rbx + mem64[rsp + 8]"), with("rax = rax + mem64[rsp] + rdx"));
+    refused(&reads, &below);
+    // It does not count that the original reads the place after it has written there again.
+    let again = with("rax = rax + rbx\n mem64[rsp] = rax\n rax = mem64[rsp]");
+    refused(&again, &wrong);
+    // A callee that is known takes 8 bytes or none.
+    let takes = |n| Options { callee_args: [(0x4000, n)].into(), ..options() };
+    assert_eq!(refused_with(&a, &wrong, &takes(8)).verdict.word(), "refuted");
+    assert!(run(&a, &wrong, &takes(0)).verdict.proven());
+    let o = Options { stack_args: StackArgs::AssumeNone, ..options() };
+    let Verdict::Proven { assumptions, .. } = run(&a, &wrong, &o).verdict else { panic!() };
+    assert!(assumptions.iter().any(|a| matches!(a, Assumption::NoStackArgs(_))), "{assumptions:?}");
+}
+
+/// What nobody has written is the same on both sides. A callee may take it for its arguments all the same and write there,
+/// so it is not known to be there after the call.
+#[test]
+fn garbage_that_a_callee_may_write_to() {
+    let looping = "rcx = rdx\n goto bb1\nbb1:\n rcx = rcx - 1\n if rcx == 0 goto bb2 else bb1\nbb2:\n r8 = 0";
+    for (middle, last) in [("r8 = 0", "bb1"), (looping, "bb3")] {
+        let with = |result: &str| {
+            r(&format!(
+                "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 0x10] = rbx\n rbx = mem64[rsp]\n {middle}\n rcx = 0\n call 0x4000 then {last}\n{last}:\n rax = {result}\n rbx = mem64[rsp + 0x10]\n rsp = rsp + 0x18\n RET"
+            ))
+        };
+        let (early, late) = (with("rbx"), with("mem64[rsp]"));
+        for runs in [0, 300] {
+            assert!(!run(&early, &late, &Options { runs, ..options() }).verdict.proven());
+        }
+        // The original does it itself, so it may be assumed, and the result says so.
+        assert!(keeps(&late, &early, &options()));
+        assert!(!keeps(&late, &late, &options()));
+        assert!(!keeps(&early, &early, &options()));
+        let takes = |n| Options { callee_args: [(0x4000, n)].into(), ..options() };
+        assert!(!run(&early, &late, &takes(8)).verdict.proven());
+        assert!(run(&early, &late, &takes(0)).verdict.proven());
+    }
+}
+
+/// The original gives its return address to the callee as an argument on the stack. The candidate has no frame of its own
+/// there, so the byte at the same distance is where its return address is, and the callee may change it.
+#[test]
+fn an_argument_that_is_the_return_address() {
+    let a = r(
+        "bb0:\n t0:64 = mem64[rsp]\n rsp = rsp - 0x18\n mem64[rsp + 8] = t0:64\n mem64[rsp] = rsi\n call 0x4000 then bb1\nbb1:\n rax = 0\n rsp = rsp + 0x18\n RET",
+    );
+    let b = r("bb0:\n rsp = rsp - 8\n mem64[rsp] = rsi\n call 0x4000 then bb1\nbb1:\n rax = 0\n rsp = rsp + 8\n RET");
+    for runs in [0, 300] {
+        assert!(!run(&a, &b, &Options { runs, ..options() }).verdict.proven());
+        let known = Options { runs, callee_args: [(0x4000, 16)].into(), ..options() };
+        assert!(!run(&a, &b, &known).verdict.proven());
+    }
+    let o = Options { callee_args: [(0x4000, 8)].into(), ..options() };
+    assert!(run(&a, &b, &o).verdict.proven());
+}
+
+/// With an array in the frame it is not known which bytes are read after the call.
+#[test]
+fn arguments_next_to_an_array() {
+    let with = |last: &str| {
+        r(&format!(
+            "bb0:\n rsp = rsp - 0x38\n mem64[rsp + 0x30] = rbx\n mem64[rsp] = rsi\n mem64[rsp + 0x10] = rsi\n mem64[rsp + 0x18] = rdx\n rbx = rdi\n call 0x4000 then bb1\nbb1:\n rax = mem64[rsp + 0x10 + (rbx & 1) * 8]{last}\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x38\n RET"
+        ))
+    };
+    let a = with("");
+    // Whatever the callee does with the array, both do the same with it.
+    assert!(!keeps(&a, &a, &options()));
+    let known = Options { callee_args: [(0x4000, 8)].into(), ..options() };
+    assert!(!keeps(&a, &a, &known));
+    assert!(!run(&with(" - rsi"), &with(" - mem64[rsp]"), &known).verdict.proven());
+}
+
 #[test]
 fn garbage_below_the_stack_pointer() {
     // After the call the slot has been overwritten by the callee.
@@ -229,6 +326,62 @@ fn garbage_below_the_stack_pointer() {
     );
     let b = r("bb0:\n t0:64 = rdi\n rsp = rsp - 8\n call 0x4000 then bb1\nbb1:\n rsp = rsp + 8\n rax = t0:64\n RET");
     refused(&a, &b);
+}
+
+/// A callee saves registers that nobody compares, so what it leaves need not be the same on both sides. This has to be
+/// seen in all three models of memory, and behind a loop too.
+#[test]
+fn garbage_of_a_callee_that_is_read() {
+    // The first keeps the frame simple, the second has an array there, the third gives its address away.
+    let frames = ["r9 = 0", "mem64[rsp + 0x10 + (rdx & 1) * 8] = 7", "mem64[rsp + 0x10] = rdx\n rsi = rsp + 0x10"];
+    for frame in frames {
+        let with = |saved: &str, middle: &str, result: &str| {
+            r(&format!(
+                "bb0:\n rsp = rsp - 0x38\n mem64[rsp + 0x30] = rbx\n {frame}\n rbx = {saved}\n call 0x4000 then bb1\nbb1:\n {middle}\n rax = {result}\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x38\n RET"
+            ))
+        };
+        let simple = "goto bb2\nbb2:\n r8 = 0";
+        let looping = "rcx = rax\n goto bb2\nbb2:\n rcx = rcx - 1\n if rcx == 0 goto bb3 else bb2\nbb3:\n r8 = 0";
+        for middle in [simple, looping] {
+            let garbage = "mem64[rsp - 0x20]";
+            refused(&with("rdi", middle, garbage), &with("rdi + 1", middle, garbage));
+            refused(&with("rdi", middle, garbage), &with("rdi + 1", middle, "mem64[rsp - 0x18]"));
+            // What the function does not look at does not matter.
+            proven(&with("rdi", middle, "rax"), &with("rdi + 1", middle, "rax"));
+        }
+        // Whether a computed address leads there is not known, so it has to be assumed, and the result says so.
+        let any = "mem64[rsp - 0x20 + (r12 & 7) * 8]";
+        let named = |a: &str, b: &str| match run(a, b, &options()).verdict {
+            Verdict::Proven { assumptions, .. } => assumptions.contains(&Assumption::DeadStack),
+            _ => true,
+        };
+        assert!(named(&with("rdi", simple, any), &with("rdi + 1", simple, any)));
+        assert!(named(&with("rdi", looping, any), &with("rdi + 1", looping, any)));
+    }
+}
+
+#[test]
+fn garbage_of_a_callee_that_the_next_one_may_take() {
+    let with = |saved: &str, store: &str| {
+        r(&format!(
+            "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 0x10] = rbx\n rbx = {saved}\n call 0x4000 then bb1\nbb1:\n rsp = rsp - 0x10\n {store}\n call 0x5000 then bb2\nbb2:\n rbx = mem64[rsp + 0x20]\n rsp = rsp + 0x28\n RET"
+        ))
+    };
+    let named = |a: &str, b: &str, o: &Options| {
+        let Verdict::Proven { assumptions, .. } = run(a, b, o).verdict else { panic!("{a}\n{b}") };
+        assumptions.contains(&Assumption::DeadStack)
+    };
+    // At the second call [rsp, rsp + 0x10) has what the first callee left.
+    let (a, b) = (with("rdi", "r8 = 0"), with("rdi + 1", "r8 = 0"));
+    assert!(named(&a, &b, &options()));
+    // Half of it is written, and then all of it.
+    let half = "mem64[rsp] = 1";
+    assert!(named(&with("rdi", half), &with("rdi + 1", half), &options()));
+    let all = "mem64[rsp] = 1\n mem64[rsp + 8] = 2";
+    assert!(!named(&with("rdi", all), &with("rdi + 1", all), &options()));
+    // A callee that is known to take nothing does not look at it.
+    let o = Options { callee_args: [(0x5000, 0)].into(), ..options() };
+    assert!(!named(&a, &b, &o));
 }
 
 #[test]

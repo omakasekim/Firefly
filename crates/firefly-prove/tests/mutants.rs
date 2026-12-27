@@ -7,11 +7,11 @@
 mod common;
 
 use common::mutate::{KEY, hidden, mutant};
-use common::oracle::difference;
+use common::oracle::{differ, difference};
 use common::random::Rng;
-use common::{f, options};
+use common::{ARRAY, f, options};
 use firefly_ir::{Function, text};
-use firefly_prove::{Options, Verdict, check};
+use firefly_prove::{Assumption, Options, Verdict, check};
 
 fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -46,6 +46,17 @@ fn written() -> Vec<(&'static str, Function, Function)> {
     let plain = r(
         "bb0:\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[4:0]) goto bb2 else bb3\nbb2:\n rax = rax + mem64[rsi + rcx * 8]\n mem64[rsi + rcx * 8] = rax\n rcx = rcx + 1\n goto bb1\nbb3:\n RET",
     );
+    let array = r(ARRAY);
+    let local = r(
+        "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 0x10] = rbx\n mem64[rsp + 8] = rdi\n rbx = rsi\n rdi = rsp + 8\n call 0x4000 then bb1\nbb1:\n rax = rax + mem64[rsp + 8] * 3 + rbx\n rbx = mem64[rsp + 0x10]\n rsp = rsp + 0x18\n RET",
+    );
+    let windows = |s: &str| {
+        let s = s.replace("RET", "t9:64 = mem64[rsp]\n rsp = rsp + 8\n ret t9:64");
+        text::parse(&format!("fn f @ 0x1000 windows {{\n{s}\n}}")).unwrap()
+    };
+    let calls = windows(
+        "bb0:\n mem64[rsp + 8] = rcx\n rsp = rsp - 0x48\n mem64[rsp + 0x38] = rdi\n mem128[rsp + 0x20] = xmm6\n rdi = rdx\n xmm6 = zx128(rcx)\n rdx = 5\n call 0x4000 then bb1\nbb1:\n rcx = rax + rdi\n rdx = xmm6[63:0]\n call 0x5000 then bb2\nbb2:\n rax = rax ^ rdi\n xmm6 = mem128[rsp + 0x20]\n rdi = mem64[rsp + 0x38]\n rsp = rsp + 0x48\n RET",
+    );
     let bytes = r("bb0:\n mem32[rdi] = esi\n mem8[rdi + 2] = rdx[7:0]\n rax = mem64[rdi]\n mem16[rdi + 6] = rax[31:16]\n xmm0 = xmm0 ^ mem128[rdi]\n RET".replace("esi", "rsi[31:0]").as_str());
     vec![
         ("two calls", frame.clone(), frame),
@@ -53,7 +64,21 @@ fn written() -> Vec<(&'static str, Function, Function)> {
         ("arguments on the stack", stack.clone(), stack),
         ("a flattened loop", flat, plain),
         ("overlapping accesses", bytes.clone(), bytes),
+        ("an array in the frame", array.clone(), array),
+        ("a local that is given away", local.clone(), local),
+        ("two calls on Windows", calls.clone(), calls),
     ]
+}
+
+/// Functions that look at what a callee has left on the stack. They are not proven to be the same as themselves, and
+/// what a callee saves tells them from others that seem to be the same.
+fn nosy() -> Vec<(&'static str, Function, Function)> {
+    let r = |s: &str| f(&s.replace("RET", "t9:64 = mem64[rsp]\n rsp = rsp + 8\n ret t9:64"));
+    let array = r(&ARRAY.replace("rax = rax + mem64", "rax = rax + mem64[rsp - 0x20] + mem64"));
+    let plain = r(
+        "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 0x10] = rbx\n rbx = rdi\n call 0x4000 then bb1\nbb1:\n rax = rax + mem64[rsp - 0x10]\n rbx = mem64[rsp + 0x10]\n rsp = rsp + 0x18\n RET",
+    );
+    vec![("leftovers and an array", array.clone(), array), ("leftovers of a callee", plain.clone(), plain)]
 }
 
 fn hunt(pairs: &[(&str, Function, Function)], n: u64, o: &Options, hide: bool) {
@@ -70,9 +95,10 @@ fn hunt(pairs: &[(&str, Function, Function)], n: u64, o: &Options, hide: bool) {
         // Compiled functions leave different things in the registers that are no results.
         let o = &Options { outputs: if name.contains(' ') { o.outputs.clone() } else { vec![] }, ..o.clone() };
         match check(a, &g, o).unwrap().verdict {
-            Verdict::Proven { certificate, .. } => {
+            Verdict::Proven { certificate, assumptions } => {
                 count[0] += 1;
-                if let Some(d) = difference(a, &g, &fixed, &o.outputs, &mut r, 400) {
+                let leaves = !assumptions.contains(&Assumption::DeadStack);
+                if let Some(d) = differ(a, &g, &fixed, &o.outputs, &mut r, 400, leaves) {
                     panic!("{name}: called proven, but\n{d}\n{a}\n{g}");
                 }
                 certificate.verify(&o.solver).unwrap();
@@ -116,16 +142,18 @@ fn the_unchanged_ones_are_proven() {
 
 #[test]
 fn changes_are_not_proven() {
-    let n = number("FIREFLY_MUTANTS", 24);
+    let n = number("FIREFLY_MUTANTS", 34);
     let mut pairs = compiled();
     pairs.extend(written());
+    pairs.extend(nosy());
     hunt(&pairs, n, &quick(), false);
 }
 
 #[test]
 fn changes_for_one_input_are_not_proven() {
-    let n = number("FIREFLY_MUTANTS", 24);
+    let n = number("FIREFLY_MUTANTS", 34);
     let mut pairs = compiled();
     pairs.extend(written());
+    pairs.extend(nosy());
     hunt(&pairs, n, &quick(), true);
 }

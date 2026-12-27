@@ -2,8 +2,8 @@
 
 `firefly-prove` compares an original function with a candidate. This text says what "proven" claims, why the claim
 follows from the answers of the solver, and what it rests on. It is about `kernel.rs`, `term.rs`, `mba.rs`, `proof.rs`,
-`solver.rs` and `certificate.rs`. Everything else in the crate (`search.rs`, `guess.rs`, `cover.rs`, `concrete.rs`) looks
-for proofs and counterexamples; an error there loses a proof but cannot make a false one.
+`solver.rs` and `certificate.rs`. Everything else in the crate (`search.rs`, `guess.rs`, `cover.rs`, `concrete.rs`)
+looks for proofs and counterexamples; an error there loses a proof but cannot make a false one.
 
 ## The claim
 
@@ -21,9 +21,9 @@ A behaviour is
 `Stmt::Havoc` is any value. A function that has it has a set of behaviours for one entry state, and the claim is that
 the two sets are equal.
 
-**The frame** is the memory from 1 MiB below the stack pointer at the entry (`sp`) up to it. At the return it is dead, and
-so are the return address and, on Windows, the 32 bytes above it that belong to the callee. What a function leaves there
-is not compared.
+**The frame** is the memory from 1 MiB below the stack pointer at the entry (`sp`) up to it. At the return it is dead,
+and so are the return address and, on Windows, the 32 bytes above it that belong to the callee. What a function leaves
+there is not compared.
 
 ## What a proof consists of
 
@@ -36,8 +36,9 @@ is not compared.
 3. **Pairs of calls** and **pairs of `Havoc` statements** that belong together.
 4. **The memory model** (below), and which questions are asked in normal form.
 
-`check_shape` refuses a proof unless every edge leads to a copy of the right block, node 0 is never a target, every cycle
-of each cover passes a cut, every definition of a relation refers to earlier ones only, and no `Havoc` is paired twice.
+`check_shape` refuses a proof unless every edge leads to a copy of the right block, node 0 is never a target, every
+cycle of each cover passes a cut, every definition of a relation refers to earlier ones only, and no `Havoc` is paired
+twice.
 
 ## Why it suffices
 
@@ -51,33 +52,70 @@ if-then-else. A run comes on exactly one of the ways, so they may be merged in a
 conditions alone, so that two sides with the same conditions get the same term. This gives for each side a list of ends,
 each with a condition (the guard) and a state. The kernel then asks, for every pair of ends that fit together (two nodes
 that are a cut, two calls that are a pair, two returns, two equal traps), whether both guards can hold while what has to
-be the same differs; and for every end of the original whether any end of the candidate that does not fit can happen with
-it. The answer to all has to be `unsat`.
+be the same differs; and for every end of the original whether any end of the candidate that does not fit can happen
+with it. The answer to all has to be `unsat`.
 
 **Induction.** Let the relation of a cut hold. The guards of the ends of one side cover all cases, so exactly one end of
 each side happens. The questions show that they fit, that everything observable there is equal, and that the relation of
-the next cut holds. So by induction over the cuts and calls that are passed, both runs make the same calls and end in the
-same way.
+the next cut holds. So by induction over the cuts and calls that are passed, both runs make the same calls and end in
+the same way.
 
-**Termination.** Both sides go from cut to cut together. If one passes infinitely many, so does the other, and between two
-cuts there is no cycle. So one ends exactly if the other does.
+**Termination.** Both sides go from cut to cut together. If one passes infinitely many, so does the other, and between
+two cuts there is no cycle. So one ends exactly if the other does.
 
-**Undefined values.** A pair of `Havoc` statements gives one unknown for both sides; a statement without a partner has its
-own. A segment has no cycle, so each statement is executed at most once in it, and the pairing is one to one. For each
-choice of values on one side there is therefore one on the other with the same behaviour, in both directions, and so the
-sets are equal. It would be wrong to choose the value of a `Havoc` in the candidate depending on what the original
-computes, and no question does.
+**Undefined values.** A pair of `Havoc` statements gives one unknown for both sides; a statement without a partner has
+its own. A segment has no cycle, so each statement is executed at most once in it, and the pairing is one to one. For
+each choice of values on one side there is therefore one on the other with the same behaviour, in both directions, and
+so the sets are equal. It would be wrong to choose the value of a `Havoc` in the candidate depending on what the
+original computes, and no question does.
 
-**Calls.** The target, the possible arguments and the memory outside of the frame are shown to be equal. The callee may then
-do whatever it wants with them, but it does the same on both sides. So afterwards `rax`, `rdx`, `xmm0`, `xmm1` and memory are
-new unknowns common to both. Any other register that a callee may change is common only if it was equal before: a callee
-could have left it as it was. What lies below the stack pointer, and on Windows in the 32 bytes from it on, which the
-caller leaves to the callee, is an unknown of each side of its own. The registers that the convention preserves (on Windows
-`xmm6` to `xmm15` are among them), and `rsp`, keep their values.
+**Calls.** The target, the possible arguments and the memory outside of the frame are shown to be equal. The callee may
+then do whatever it wants with them, but it does the same on both sides. So afterwards `rax`, `rdx`, `xmm0`, `xmm1` and
+memory are new unknowns common to both. Any other register that a callee may change is common only if it was equal
+before: a callee could have left it as it was. What lies below the stack pointer, and on Windows in the 32 bytes from it
+on, which the caller leaves to the callee, is an unknown of each side of its own. The registers that the convention
+preserves (on Windows `xmm6` to `xmm15` are among them), and `rsp`, keep their values.
+
+**What a callee leaves.** A callee saves registers on its part of the stack, and those need not be the same on both
+sides. In `Split` every byte there is an unknown of each side of its own, as said above. In the other two models the
+frame is part of one memory that both sides share, so there it needs more care. The proof names an offset that no
+callee's part reaches beyond (`Proof::dead`), and the kernel refuses a proof with a call for which that is not so. A
+byte below this offset that neither side writes at a constant distance is, when it is read at a constant distance, a new
+unknown for each read.
+
+What an address leads to that is not at a constant distance is not known, so it could be such a byte. Then the encoding
+gives both sides the same byte, and the result names `DeadStack`: what the original does, does not depend on these
+bytes. This is enough. Let `g` be what callees leave in a run of the original and `h` what they leave in the run of the
+candidate. The questions show for every `h` that the original with `h` does the same as the candidate with `h`, and by
+the assumption the original does the same with `g` as with `h`. The assumption is about the original only: a candidate
+that looks at such bytes where the original does not is refused, as its result would be an unknown that the original
+does not have.
+
+The same assumption is named where a callee could take such a byte for an argument, where the parts of the stack that
+two callees could look at are different bytes of it because the frames have different sizes, and where a callee's part
+of the stack reaches beyond the frame of its caller.
 
 **Arguments on the stack.** Everything at or above `rsp` that one of the sides has written could be an argument, and is
 compared at the call. Only if the caller of the gate says how many bytes a callee takes, or allows the assumption with
 `StackArgs::AssumeNone`, is less compared, and then the result names the callee.
+
+The arguments belong to the callee, and compilers do make use of that: a callee may change them in place. So each of the
+bytes that were compared is a new unknown after the call. It is the same on both sides, as what a callee puts there
+depends on nothing but what it was given. Where both functions keep the same things at the same places, for example a
+register that they restore in the end, that is enough. Otherwise a proof can say of a call that the callee leaves these
+bytes as they were (`Call::kept`). This is an assumption (`KeptArgs`), and the result names the callee. The search does
+this only if the original reads one of the bytes after the call too, and none that the candidate reads lies below it:
+arguments begin at the stack pointer, and somebody who has given arguments away does not read there again. A candidate
+that keeps a value where the arguments could be, while the original has it somewhere else, is not proven.
+
+A byte at or above `rsp` that neither side has written may be an argument as well: then the callee gets what happened to
+be there, and may write there. If the byte was the same on both sides before the call, it is one new unknown for both
+afterwards, and otherwise one for each. So what a function has read there before the call is not known to be there after
+it.
+
+If the frames have different sizes, the byte at one distance from `rsp` can lie in the frame of one side, while on the
+other side it is the return address or something of the caller. A callee that changes its argument would change
+something else there. So such a byte counts as different if one side has written it, whatever it holds.
 
 ## The three models of memory
 
@@ -87,35 +125,42 @@ compared at the call. Only if the caller of the gate says how many bytes a calle
 | `Private` | Part of one array for all memory. | An access whose address is computed from `sp`, but not at a constant distance, is allowed. |
 | `Flat` | Part of one array, and nothing is said about it. | Nothing. At calls all of the frame at or above `rsp` counts as memory that the callee may see. |
 
-`Split` and `Private` take for granted that a pointer from elsewhere does not point into the frame (`PrivateFrame`). Every
-value that was computed from `sp` is marked. If a marked value is stored outside of the frame or given to a callee, the
-frame is no longer private, and these two models are refused.
+`Split` and `Private` take for granted that a pointer from elsewhere does not point into the frame (`PrivateFrame`).
+Every value that was computed from `sp` is marked. If a marked value is stored outside of the frame or given to a
+callee, the frame is no longer private, and these two models are refused.
 
-The assumption is made for the accesses of the *original* only. That those of the candidate lie outside has to follow from
-it, as a question of its own. If it were assumed of both, a candidate with one more access through an odd pointer could
-make inputs disappear on which it is wrong.
+The assumption is made for the accesses of the *original* only. That those of the candidate lie outside has to follow
+from it, as a question of its own. If it were assumed of both, a candidate with one more access through an odd pointer
+could make inputs disappear on which it is wrong.
 
 An original may use an address once before a loop where the candidate uses it in every round. The access that says that
 the address lies outside is then in another segment. For this a relation can list addresses that are not in the frame
 (`Relation::far`). The assumption is about a whole run of the original, so in a segment it may be given for each access
-that the original makes there, and each listed address has to follow, on every way to the cut, from these accesses or from
-what is listed at the cut where the way begins. At the entry nothing is listed. So every such claim goes back to an access
-of the original, and an address that only the candidate uses gets none.
+that the original makes there, and each listed address has to follow, on every way to the cut, from these accesses or
+from what is listed at the cut where the way begins. At the entry nothing is listed. So every such claim goes back to an
+access of the original, and an address that only the candidate uses gets none.
 
-A number that a register was compared with is not marked, even if it was computed from `sp`: the relation then says that it
-is this number for every `sp`.
+A number that a register was compared with is not marked, even if it was computed from `sp`: the relation then says that
+it is this number for every `sp`.
+
+The mark follows arithmetic, not decisions. A function that tests one bit of `sp` after the other and puts a number
+together from what it finds would have an address in the frame without a mark. Comparisons with `sp` are normal: a
+function that looks whether enough of the stack is left has one, and so has a loop over an array in the frame. So where
+something in the original depends on a marked condition, the result names `StackTests`: no address in the frame comes
+about in this way. For the candidate nothing is assumed. Where it uses an address without a mark, it has to be shown
+that it lies outside of the frame, and what it gives away has to be what the original gives away.
 
 ## Constant memory
 
-Tables of jumps are read from memory that the program cannot write. If the caller gives its bytes, a load from there gives
-them. The assumption (`Constants`) says that this memory always has these bytes, is not on the stack, and that the
+Tables of jumps are read from memory that the program cannot write. If the caller gives its bytes, a load from there
+gives them. The assumption (`Constants`) says that this memory always has these bytes, is not on the stack, and that the
 original does not write there. That the candidate does not write there either is shown for each of its stores. Without
 that, a candidate could write to the table, read the old value according to the proof, and write the old value back.
 
 ## The normal form for mixed arithmetic
 
-Solvers fail on equations such as `(x ^ y) + 2 * (x & y) = x + y` as soon as products are mixed in. `mba.rs` writes a term
-as a polynomial modulo 2^w whose variables are conjunctions of bits:
+Solvers fail on equations such as `(x ^ y) + 2 * (x & y) = x + y` as soon as products are mixed in. `mba.rs` writes a
+term as a polynomial modulo 2^w whose variables are conjunctions of bits:
 
 - A function of bits of `n` terms is a sum of the 2^n conjunctions with whole coefficients, because at each bit it is
   a function of `n` bits, and a sum over the bits with the weights 2^k keeps equations between them.
@@ -137,27 +182,29 @@ This is a step that no solver has confirmed, so the certificate lists every equa
 ## Simplifications and the encoding
 
 The terms are simplified while they are built. A wrong rule would be a wrong proof, so nothing here rests on having read
-the code: 60,000 random expressions are compared with and without the rules on random values, random functions are run by
-the interpreter of `firefly-ir` and evaluated as terms, and the SMT-LIB text is compared with the terms by a solver.
+the code: 60,000 random expressions are compared with and without the rules on random values, random functions are run
+by the interpreter of `firefly-ir` and evaluated as terms, and the SMT-LIB text is compared with the terms by a solver.
 
-Comparisons of one term with numbers, and what `and`, `or`, exclusive or and `not` make of them, are sets of numbers. Each
-set is written in one way only, so that two sides that ask the same in other words have the same condition. The sets are
-tried for all numbers of 3 bits.
+Comparisons of one term with numbers, and what `and`, `or`, exclusive or and `not` make of them, are sets of numbers.
+Each set is written in one way only, so that two sides that ask the same in other words have the same condition. The
+sets are tried for all numbers of 3 bits.
 
 A division of extended operands is done in the narrower width. The cases in which that is not the same (by zero, and the
 smallest number by -1) are kept apart.
 
 ## What the solver has to say
 
-A question counts as answered only if the first line of the output is exactly `unsat`. Everything else (`sat`, `unknown`,
-`timeout`, an error, nothing at all, a crash) is no proof. The search asks many questions that serve only to find
-the relations. At the end the kernel makes all questions from the finished proof again, and each has to be answered.
+A question counts as answered only if the first line of the output is exactly `unsat`. Everything else (`sat`,
+`unknown`, `timeout`, an error, nothing at all, a crash) is no proof. The search asks many questions that serve only to
+find the relations. At the end the kernel makes all questions from the finished proof again, and each has to be
+answered.
 
-A hard question may be put in another way: each goal alone, in normal form, or without some of the conditions. To leave a
-condition out is always allowed, as what follows from less follows from more. Before the normal form is made, a condition
-`x = t` with an unknown `x` that does not occur in `t` is used up: `t` takes the place of `x` everywhere. Values that
-violate a goal before do so afterwards, and values that do so afterwards do so before if `x` gets the value of `t`. If
-the condition speaks of some bits of `x` only, the others become new unknowns. The proof says how each question is put, so the certificate has the questions that were really answered.
+A hard question may be put in another way: each goal alone, in normal form, or without some of the conditions. To leave
+a condition out is always allowed, as what follows from less follows from more. Before the normal form is made, a
+condition `x = t` with an unknown `x` that does not occur in `t` is used up: `t` takes the place of `x` everywhere.
+Values that violate a goal before do so afterwards, and values that do so afterwards do so before if `x` gets the value
+of `t`. If the condition speaks of some bits of `x` only, the others become new unknowns. The proof says how each
+question is put, so the certificate has the questions that were really answered.
 
 ## The certificate
 
@@ -173,7 +220,8 @@ A certificate has both functions as text, the proof, and all questions as SMT-LI
 All of this runs with the tests. Where a variable is named, a larger number in it makes the run longer.
 
 - **Mutants** (`tests/mutants.rs`, `FIREFLY_MUTANTS`). Random functions get right candidates, and these are changed in one
-  place. What the gate calls proven is run against the original by an interpreter that shares no code with the gate.
+  place. What the gate calls proven is run against the original by an interpreter that shares no code with the gate, with
+  callees that change everything they may and leave the registers they have saved where a caller could read them.
 - **Forged proofs** (`tests/tampered.rs`, `FIREFLY_FORGERIES`). Proofs of right candidates are changed at random and
   presented for wrong ones. The kernel must neither accept one nor fail with a panic.
 - **Altered certificates.** A question that is missing, added or replaced, another function, a claim about a register that
@@ -189,10 +237,13 @@ The result names each of these that it needs.
 
 | Assumption | Meaning |
 |---|---|
-| `PrivateFrame` | No pointer from an argument, from memory or from a call leads into the frame of the original. |
+| `PrivateFrame` | No fixed or thread-local address and no pointer from an argument, from memory or from a call leads into the frame of the original. |
+| `StackTests` | The original does not put an address in its frame together from tests of its stack pointer. |
 | `AlignedStack` | `rsp` is aligned at the entry as the convention says. Used where a function aligns it with `and`. |
-| `Callees` | Callees follow the calling convention, end or not depending only on what was compared, and do the same when they get the same. They do not look at the return address of the call, which differs if code moves. |
-| `NoStackArgs` | The callees that are named take no arguments, or no more than the given number of bytes, from the stack. |
+| `Callees` | Callees follow the calling convention, end or not depending only on what was compared, and do the same when they get the same. They do not look at the return address of the call, which differs if code moves, and not at what lies below the stack pointer. |
+| `DeadStack` | The original does not look at what a callee has left in its own part of the stack. No callee takes such bytes for its arguments, or bytes at or above `rsp` that neither function has written. |
+| `KeptArgs` | The callees that are named leave what they may have got as arguments on the stack as it was. |
+| `NoStackArgs` | The callees that are named take no arguments, or no more than the given number of bytes, from the stack, and write to no others. |
 | `NotCompared` | The caller does not use these registers after the return. They may differ. |
 | `Constants` | See above. |
 | `NoHoles` | No run comes to a `trap 255`, the place of an instruction that could not be lifted. It is named only if the candidate has such a trap; otherwise it was shown that the original never comes to one. |
@@ -208,12 +259,12 @@ Always taken for granted, whatever the result says:
 
 ## Refuted and bounded
 
-**Refuted** is said only for an input that the reference interpreter has run on both functions with different behaviour, and
-for functions with undefined values only if no choice of them makes the behaviour the same. An input on which the original
-reaches its own frame through a foreign pointer does not count.
+**Refuted** is said only for an input that the reference interpreter has run on both functions with different behaviour,
+and for functions with undefined values only if no choice of them makes the behaviour the same. An input on which the
+original reaches its own frame through a foreign pointer does not count.
 
 **Bounded** is no proof. After a failed proof, loops are unrolled a few times, and inputs for which one of the functions
-goes on longer are left out; or, if there are no loops, only small values in the registers are looked at. The result says
-which inputs were covered. There is no certificate for it, and a difference beyond the bound is possible.
+goes on longer are left out; or, if there are no loops, only small values in the registers are looked at. The result
+says which inputs were covered. There is no certificate for it, and a difference beyond the bound is possible.
 
 **Unknown** means unknown. It is never treated as a yes.

@@ -38,6 +38,7 @@ fn proof(f: &Function, memory: Memory) -> Proof {
         ways: vec![],
         constants: vec![],
         written: [written.clone(), written],
+        dead: None,
     }
 }
 

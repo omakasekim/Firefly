@@ -61,10 +61,12 @@ impl std::error::Error for Error {}
 /// from there, and nothing in the caller tells whether it does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StackArgs {
-    /// Every byte that one of the functions wrote there has to be the same.
+    /// Every byte that one of the functions wrote there has to be the same. If the original reads there after the call,
+    /// it may be assumed that the callee has left its arguments as they were. The result names the calls.
     #[default]
     Compare,
-    /// If they differ, assume that the callee takes none. The result names this assumption and the calls.
+    /// If they differ, assume that the callee takes none and writes there nothing. The result names this assumption and
+    /// the calls.
     AssumeNone,
 }
 
@@ -87,7 +89,7 @@ pub struct Options {
     /// Whether it may be assumed that the stack is aligned at the entry as the calling convention says.
     pub aligned_stack: bool,
     pub stack_args: StackArgs,
-    /// Callees that are known: how many bytes of arguments they take from the stack.
+    /// Callees that are known: how many bytes from the first argument on the stack on they read or write.
     pub callee_args: BTreeMap<u64, u32>,
     /// Memory that never changes, with its bytes: jump tables and other read-only data. A proof that uses it says so.
     pub constants: Vec<Constant>,
@@ -136,7 +138,15 @@ pub enum Assumption {
     AlignedStack,
     /// Callees follow the calling convention, and do the same when they get the same.
     Callees,
-    /// These callees take no arguments (or no more than given) from the stack, although the functions differ there.
+    /// The original does not look at what a callee has left in its own part of the stack (below the stack pointer of its
+    /// call and, on Windows, in the 32 bytes from it on). No callee takes such bytes for its arguments, or bytes above
+    /// the stack pointer of its call that neither function has written.
+    DeadStack,
+    /// These callees leave what they got as arguments on the stack as it was.
+    KeptArgs(Vec<String>),
+    /// The original does not piece together an address in its own frame from tests of the stack pointer.
+    StackTests,
+    /// These callees take no arguments (or no more than given) from the stack, and write to none.
     NoStackArgs(Vec<String>),
     /// The caller does not look at these registers after the return. The functions may differ in them.
     NotCompared(Vec<Loc>),
@@ -155,17 +165,28 @@ impl fmt::Display for Assumption {
         let list = |l: &[Loc]| l.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
         match self {
             Assumption::PrivateFrame => f.write_str(
-                "no pointer from an argument, from memory or from a call points into the original's own stack frame",
+                "no fixed or thread-local address and no pointer from an argument, from memory or from a call leads \
+                 into the original's own stack frame",
             ),
             Assumption::AlignedStack => {
                 f.write_str("the stack pointer is aligned at the entry as the calling convention says")
             }
             Assumption::Callees => f.write_str(
-                "callees follow the calling convention and depend only on their arguments and on memory; the return \
-                 address of a call is not looked at",
+                "callees follow the calling convention and depend only on their arguments and on memory, but not on the \
+                 return address and on what lies below the stack pointer",
             ),
+            Assumption::DeadStack => f.write_str(
+                "the original does not look at what callees leave in their own part of the stack, and no callee has \
+                 arguments where neither function has written any",
+            ),
+            Assumption::KeptArgs(c) => {
+                write!(f, "arguments that {} may have got on the stack are the same after the call", c.join(", "))
+            }
+            Assumption::StackTests => {
+                f.write_str("no address in the original's own stack frame is pieced together from tests of the stack pointer")
+            }
             Assumption::NoStackArgs(c) => {
-                write!(f, "no arguments on the stack are taken by {}, although they differ there", c.join(", "))
+                write!(f, "no arguments on the stack are taken, or changed, by {}", c.join(", "))
             }
             Assumption::NotCompared(l) => write!(f, "the caller does not use {} after the return", list(l)),
             Assumption::Constants(c) => {

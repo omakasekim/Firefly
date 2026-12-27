@@ -8,10 +8,10 @@ mod common;
 
 use common::oracle::difference;
 use common::random::Rng;
-use common::{f, options, proven};
+use common::{ARRAY, f, options, proven};
 use firefly_ir::{Function, Loc};
 use firefly_prove::certificate::make;
-use firefly_prove::proof::{Def, Item, Op, Proof, Side, Value};
+use firefly_prove::proof::{Call, Def, Item, Op, Proof, Side, Value};
 use firefly_prove::solver::Sat;
 use firefly_prove::{Assumption, Certificate, Options, Solver, Verdict, check};
 use serde_json::Value as Json;
@@ -29,6 +29,8 @@ const CALLS: &str = "bb0:\n mem64[rsp - 8] = rbx\n rsp = rsp - 0x28\n rbx = rsi\
 /// What the original reads once is read by the other side each time.
 const ONCE: &str = "bb0:\n mem64[rsp - 16] = rdx\n t0:64 = mem64[rsi + 8]\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[3:0]) goto bb2 else bb3\nbb2:\n rax = rax * 3 + t0:64\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = rax ^ mem64[rsp - 16]\n RET";
 const EACH: &str = "bb0:\n mem64[rsp - 16] = rdx\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[3:0]) goto bb2 else bb3\nbb2:\n rax = rax * 3 + mem64[rsi + 8]\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = rax ^ mem64[rsp - 16]\n RET";
+/// The callee gets the address of a local.
+const LOCAL: &str = "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 0x10] = rbx\n mem64[rsp + 8] = rdi\n rbx = rsi\n rdi = rsp + 8\n call 0x4000 then bb1\nbb1:\n rax = rax + mem64[rsp + 8] * 3 + rbx\n rbx = mem64[rsp + 0x10]\n rsp = rsp + 0x18\n RET";
 const BRANCHES: &str = "bb0:\n t0:64 = rdi & 7\n mem64[rsp - 16] = t0:64\n if t0:64 == 5 goto bb1 else bb2\nbb1:\n rax = mem64[rsp - 16] + 3\n goto bb3\nbb2:\n rax = rdi * 3\n goto bb3\nbb3:\n mem32[rsi] = rax[31:0]\n RET";
 
 /// Words of a function, and what takes their place.
@@ -68,6 +70,26 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<Change>)> {
                 ("mem64[rsi + 8]", "mem64[rsi + rcx]"),
                 ("mem64[rsp - 16] = rdx", "mem64[rsp - 24] = rdx"),
                 ("rax * 3", "rax * 3 + 1"),
+            ],
+        ),
+        (
+            ARRAY,
+            ARRAY,
+            vec![
+                ("(rdi & 1) * 8] = 7", "(rsi & 1) * 8] = 7"),
+                ("rsp + 0x18 - (rbx & 1) * 8", "rsp + 0x10 + (rbx & 1) * 8"),
+                ("rdi = rsi", "rdi = rdx"),
+                ("rax = rax + mem64", "rax = rax ^ mem64"),
+            ],
+        ),
+        (
+            LOCAL,
+            LOCAL,
+            vec![
+                ("mem64[rsp + 8] = rdi", "mem64[rsp + 8] = rdi + 1"),
+                ("mem64[rsp + 8] * 3", "mem64[rsp + 8] * 5"),
+                ("call 0x4000", "call 0x5000"),
+                ("mem64[rsp + 8] * 3 + rbx", "mem64[rsp + 8] * 3 + rbx + rdi - rdi + 1"),
             ],
         ),
         (
@@ -149,7 +171,9 @@ fn forge(j: &mut Json, r: &mut Rng) {
 /// How many questions have to be answered otherwise before the proof is accepted. `None` if it is refused at once.
 fn open(a: &Function, b: &Function, p: &Proof, solver: &Solver) -> Option<usize> {
     let made = make([a, b], p, 100_000).ok()?;
-    if made.assumptions.iter().any(|a| matches!(a, Assumption::NoStackArgs(_) | Assumption::Constants(_))) {
+    let other =
+        |a: &Assumption| matches!(a, Assumption::NoStackArgs(_) | Assumption::KeptArgs(_) | Assumption::Constants(_));
+    if made.assumptions.iter().any(other) {
         // The result would name something that is not so.
         return None;
     }
@@ -228,6 +252,26 @@ fn a_pointer_that_nobody_used() {
     }
 }
 
+/// Both functions look at what a callee has left, and there they have saved different values. A proof that is right for
+/// functions that do not look has to say how far the callee's part of the stack goes.
+#[test]
+fn a_callee_that_is_said_to_leave_nothing() {
+    let other = |s: &str| s.replace("rbx = rdi\n", "rbx = rdi + 2\n");
+    let Verdict::Proven { certificate, .. } = proven(&r(ARRAY), &r(&other(ARRAY))).verdict else { unreachable!() };
+    let solver = Solver::default();
+    let looks = ARRAY.replace("rax = rax + mem64", "rax = rax + mem64[rsp - 0x20] + mem64");
+    let (a, b) = (f(&r(&looks)), f(&r(&other(&looks))));
+    let mut p = certificate.proof.clone();
+    assert_eq!(p.dead, Some(-0x38));
+    assert!(open(&a, &b, &p, &solver).is_some_and(|n| n > 0));
+    p.dead = Some(0);
+    assert!(open(&a, &b, &p, &solver).is_some_and(|n| n > 0));
+    for dead in [None, Some(-0x39), Some(i64::MIN)] {
+        p.dead = dead;
+        assert!(make([&a, &b], &p, 100_000).is_err());
+    }
+}
+
 /// A changed certificate is refused, even if each question that it holds is answered as it should be.
 #[test]
 fn altered_certificates() {
@@ -258,7 +302,7 @@ fn altered_certificates() {
     refused("an edge into nothing", &|c| {
         c.proof.covers[1].nodes[0].next[0] = firefly_prove::proof::Edge::To(usize::MAX);
     });
-    refused("a call that is none", &|c| c.proof.calls.push(([usize::MAX, 0], None)));
+    refused("a call that is none", &|c| c.proof.calls.push(Call { at: [usize::MAX, 0], args: None, kept: false }));
     refused("no room", &|c| c.max_terms = 3);
 }
 

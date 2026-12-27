@@ -84,6 +84,42 @@ fn a_candidate_cannot_use_the_assumption_for_itself() {
     refuted_by_solver(&a, &b);
 }
 
+/// The original puts its own stack pointer together bit by bit, from tests of it. No value on the way is computed from the
+/// stack pointer by arithmetic, and yet the result leads into the frame.
+#[test]
+fn a_stack_pointer_from_tests() {
+    let mut chosen = String::from("bb0:\n mem64[rsp - 8] = 1\n rcx = 0\n");
+    let mut jumps = chosen.clone() + " goto bb1\n";
+    for k in 0..64 {
+        let bit = 1u64 << k;
+        chosen += &format!(" rcx = rcx | ite(rsp & {bit:#x} != 0, {bit:#x}:64, 0:64)\n");
+        let n = 2 * k + 1;
+        jumps += &format!("bb{n}:\n if rsp & {bit:#x} != 0 goto bb{} else bb{}\n", n + 1, n + 2);
+        jumps += &format!("bb{}:\n rcx = rcx | {bit:#x}\n goto bb{}\n", n + 1, n + 2);
+    }
+    jumps += "bb129:\n";
+    let ends = |start: &str| with_ret(&format!("{start} mem64[rcx - 8] = 2\n rax = mem64[rsp - 8]\n RET"));
+    for way in [chosen, jumps] {
+        let a = ends(&way);
+        let wrong = with_ret("bb0:\n mem64[rsp - 8] = 1\n rax = 1\n RET");
+        // The encoding cannot know this, so the result has to say what it takes for granted.
+        for runs in [0, 300] {
+            let o = Options { runs, unroll: 0, ..options() };
+            if let Verdict::Proven { assumptions, .. } = run(&a, &wrong, &o).verdict {
+                assert!(assumptions.contains(&Assumption::StackTests), "{assumptions:?}");
+            }
+        }
+    }
+    // Nothing is named where the stack pointer is only moved and compared for nothing.
+    let plain = with_ret(
+        "bb0:\n rsp = rsp - 0x28\n zf = rsp == 0\n mem64[rsp + 8] = rdi\n rax = mem64[rsp + 8]\n rsp = rsp + 0x28\n RET",
+    );
+    let Verdict::Proven { assumptions, .. } = proven(&plain, &with_ret("bb0:\n rax = rdi\n RET")).verdict else {
+        panic!()
+    };
+    assert!(!assumptions.contains(&Assumption::StackTests), "{assumptions:?}");
+}
+
 #[test]
 fn an_escaping_frame() {
     // The address of the frame is stored where the second pointer may find it.

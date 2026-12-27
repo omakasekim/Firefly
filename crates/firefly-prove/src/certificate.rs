@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bounded::Bound;
 use crate::kernel::{Extra, Kernel, Refusal, To, check_shape};
-use crate::proof::{How, Proof, Way};
+use crate::proof::{Call, How, Proof, Way};
 use crate::solver::{Sat, Solver};
 use crate::{Assumption, Error};
 use firefly_ir::{Expr, Loc, Stmt};
@@ -62,7 +62,8 @@ pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, 
 pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Option<Bound>) -> Result<Made, Refusal> {
     check_shape(f, proof)?;
     let mut made = Made { questions: vec![], extras: vec![], assumptions: vec![], merges: vec![] };
-    let (mut frame, mut aligned, mut constants) = (false, false, BTreeSet::new());
+    let (mut frame, mut aligned, mut dead, mut tests) = (false, false, false, false);
+    let (mut constants, mut kept) = (BTreeSet::new(), BTreeSet::new());
     for cut in 0..proof.cuts.len() {
         let mut k = Kernel::new(f, proof, max_terms).bounded(bound);
         let obligations = k.obligations(cut)?;
@@ -103,10 +104,16 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
         }
         frame |= k.private;
         aligned |= k.t.used_alignment;
+        dead |= k.dead_stack;
+        tests |= k.stack_tests;
+        kept.append(&mut k.kept_args);
         constants.append(&mut k.constants);
     }
     if frame {
         made.assumptions.push(Assumption::PrivateFrame);
+    }
+    if tests {
+        made.assumptions.push(Assumption::StackTests);
     }
     if aligned {
         made.assumptions.push(Assumption::AlignedStack);
@@ -118,21 +125,27 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
     if !proof.calls.is_empty() {
         made.assumptions.push(Assumption::Callees);
     }
-    let named: Vec<String> = proof
-        .calls
-        .iter()
-        .filter_map(|(at, limit)| {
-            let block = proof.covers[0].nodes[at[0]].block;
-            let more = match (*limit)? {
-                0 => String::new(),
-                n => format!(" beyond {n} bytes"),
-            };
-            Some(match f[0].blocks[block].term.as_ref() {
-                Some(firefly_ir::Term::Call(e, _)) => format!("the callee of bb{block} ({e}){more}"),
-                _ => format!("the callee of bb{block}{more}"),
-            })
+    if dead {
+        made.assumptions.push(Assumption::DeadStack);
+    }
+    let callee = |c: &Call| {
+        let block = proof.covers[0].nodes[c.at[0]].block;
+        match f[0].blocks[block].term.as_ref() {
+            Some(firefly_ir::Term::Call(e, _)) => format!("the callee of bb{block} ({e})"),
+            _ => format!("the callee of bb{block}"),
+        }
+    };
+    if !kept.is_empty() {
+        let named = kept.iter().filter_map(|n| proof.calls.get(*n)).map(callee).collect();
+        made.assumptions.push(Assumption::KeptArgs(named));
+    }
+    let more = |c: &Call| {
+        Some(match c.args? {
+            0 => callee(c),
+            n => format!("{} beyond {n} bytes", callee(c)),
         })
-        .collect();
+    };
+    let named: Vec<String> = proof.calls.iter().filter_map(more).collect();
     if !named.is_empty() {
         made.assumptions.push(Assumption::NoStackArgs(named));
     }

@@ -348,6 +348,19 @@ impl Constant {
     }
 }
 
+/// A call that happens at the same time on both sides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Call {
+    /// The nodes of the covers.
+    pub at: [usize; 2],
+    /// How many bytes of the stack the callee takes as arguments at most. `None` compares everything that one of the
+    /// functions has put there.
+    pub args: Option<u32>,
+    /// Takes for granted that the callee leaves its arguments on the stack as they were. They belong to it, so
+    /// otherwise nothing is known of them after the call.
+    pub kept: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proof {
     pub memory: Memory,
@@ -356,9 +369,7 @@ pub struct Proof {
     pub covers: [Cover; 2],
     /// The first is the entry.
     pub cuts: Vec<Cut>,
-    /// Calls that happen at the same time on both sides, as nodes of the covers, and how many bytes of the stack at
-    /// the call are compared as arguments. `None` compares everything the function put there.
-    pub calls: Vec<([usize; 2], Option<u32>)>,
+    pub calls: Vec<Call>,
     /// Undefined values that are the same on both sides.
     pub havoc: Vec<(Site, Site)>,
     /// What is compared at a return beside the return address, rax, the preserved registers and memory.
@@ -369,6 +380,10 @@ pub struct Proof {
     pub constants: Vec<Constant>,
     /// Bytes of the frame that a side writes at constant distances.
     pub written: [Vec<(i64, u8)>; 2],
+    /// No call at a constant distance leaves the callee a byte of the stack at or above this offset. Nothing if there
+    /// is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead: Option<i64>,
 }
 
 /// 128-bit numbers do not survive every JSON reader, so they are written as text.

@@ -40,6 +40,9 @@ pub struct Input {
     /// Memory that never changes.
     #[serde(default)]
     pub constants: Vec<Constant>,
+    /// How many bytes of arguments callees take from the stack, where it is known. They write to all of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub callee_args: BTreeMap<u64, u32>,
     /// Makes the other bytes of memory: see [`State::fill`].
     pub fill: u64,
     /// The callees, in the order of the calls. If there are more calls, `seed` makes up what they do.
@@ -97,6 +100,8 @@ pub struct Run {
 
 /// A run that calls more often is cut off.
 const CALLS: usize = 200;
+/// So many bytes of arguments on the stack are looked at.
+const ARGUMENTS: u32 = 4096;
 
 struct Outside<'a, W> {
     side: usize,
@@ -214,6 +219,10 @@ impl<W: FnMut(usize, &State) -> bool> World for Outside<'_, W> {
             s.fill = f;
         }
         s.mem.extend(e.bytes.iter().copied());
+        // Its arguments on the stack belong to the callee.
+        let args = self.input.callee_args.get(&target).map_or(0, |n| (*n).min(ARGUMENTS));
+        let seed = mix(self.input.seed ^ mix(n as u64));
+        s.mem.extend((0..u64::from(args)).map(|k| (own.wrapping_add(k), mix(seed ^ k) as u8)));
         put(&self.input.constants, s);
         true
     }
@@ -300,7 +309,7 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
             let at = |s: &State, k: u32| {
                 s.byte((s.get(Loc::Reg(RSP)) as u64).wrapping_add(home(eyes.abi) as u64).wrapping_add(k.into()))
             };
-            let k = (0..bytes.min(4096)).find(|k| at(s, *k) != at(t, *k))?;
+            let k = (0..bytes.min(ARGUMENTS)).find(|k| at(s, *k) != at(t, *k))?;
             Some(format!("the stack argument at byte {k} is {:#x} and {:#x}", at(s, k), at(t, k)))
         });
         if let Some(d) = d {

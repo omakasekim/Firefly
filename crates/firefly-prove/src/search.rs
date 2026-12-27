@@ -16,8 +16,10 @@ use crate::certificate::{self, Certificate, with_results};
 use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
 use crate::guess::{Place, Sample, sort};
-use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, targets};
-use crate::proof::{Constant, Cover, Cut, Edge, How, Item, Memory, Pointer, Proof, Relation, Side, Site, Value, Way};
+use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, home, targets};
+use crate::proof::{
+    Call, Constant, Cover, Cut, Edge, How, Item, Memory, Pointer, Proof, Relation, Side, Site, Value, Way,
+};
 use crate::solver::{Clock, Sat, Solver};
 use crate::term::{Node, T};
 use crate::{Assumption, Counterexample, Error, Input, Options, StackArgs, Tested, Verdict};
@@ -244,6 +246,7 @@ impl<'a> Search<'a> {
             }
             let mut input = concrete::input(self.o.seed, n.into(), &words, self.o.aligned_stack);
             input.constants.clone_from(&self.o.constants);
+            input.callee_args.clone_from(&self.o.callee_args);
             let skipped = self.tested.skipped;
             if let Some(c) = self.try_input(&input) {
                 return Ok(Some(*c));
@@ -324,7 +327,7 @@ impl<'a> Search<'a> {
                         limit.push(format!("the registers at the entry, but for rsp, are below 2^{n}"));
                     }
                     for a in &mut assumptions {
-                        if let Assumption::NoStackArgs(names) = a {
+                        if let Assumption::NoStackArgs(names) | Assumption::KeptArgs(names) = a {
                             *names = self.callees(&from);
                         }
                     }
@@ -699,6 +702,37 @@ impl<'a> Search<'a> {
         meeting: &Meeting,
         memory: Memory,
     ) -> Result<Attempt, Error> {
+        let first = self.attempt_with(facts, covers, meeting, memory, false)?;
+        let Attempt::Stuck(why) = first else { return Ok(first) };
+        // With the assumption that callees leave their arguments alone it may go better.
+        let calls = |keep| meeting.calls.iter().map(|c| self.call(covers, facts, *c, keep)).collect::<Vec<_>>();
+        let (now, more) = (calls(false), calls(true));
+        if memory != Memory::Flat
+            && now != more
+            && self.alive()?
+            && let second = self.attempt_with(facts, covers, meeting, memory, true)?
+            && !matches!(second, Attempt::Stuck(_))
+        {
+            return Ok(second);
+        }
+        let bad = now.iter().find(|c| c.1 && c.0.args.is_none()).map(|c| covers[1].nodes[c.0.at[1]].block);
+        Ok(Attempt::Stuck(match bad {
+            Some(b) => format!(
+                "the candidate keeps something on the stack during the call in bb{b} where an argument of the callee \
+                 could be, and the original does not; {why}"
+            ),
+            None => why,
+        }))
+    }
+
+    fn attempt_with(
+        &mut self,
+        facts: &[Facts; 2],
+        covers: &[Cover; 2],
+        meeting: &Meeting,
+        memory: Memory,
+        keep: bool,
+    ) -> Result<Attempt, Error> {
         let mut w = Work {
             facts,
             compared: Side::BOTH.iter().flat_map(|s| facts[*s as usize].compared.iter().map(|i| (*s, *i))).collect(),
@@ -710,9 +744,11 @@ impl<'a> Search<'a> {
             covers,
             memory,
             places: vec![Place { at: [0, 0], ..Place::default() }],
-            calls: meeting.calls.iter().map(|c| (*c, self.known_args(covers, *c))).collect(),
+            calls: meeting.calls.iter().map(|c| self.call(covers, facts, *c, keep).0).collect(),
+            keep,
             havoc: self.undefined(covers, facts),
             written: [0, 1].map(|s: usize| facts[s].written.clone()),
+            dead: None,
             ways: BTreeMap::new(),
             constants: if self.tables { self.constants() } else { vec![] },
             states: vec![vec![]],
@@ -749,6 +785,33 @@ impl<'a> Search<'a> {
         self.o.constants.iter().filter(|c| named.iter().any(|a| c.holds(*a))).cloned().collect()
     }
 
+    /// How a call is treated. The second part says that the candidate reads something after it where the arguments of
+    /// the callee could be, and the original does not. This is no place to keep a value.
+    fn call(&self, covers: &[Cover; 2], facts: &[Facts; 2], at: [usize; 2], keep: bool) -> (Call, bool) {
+        let mut c = Call { at, args: self.known_args(covers, at), kept: false };
+        // The bytes that are read after the call, by their distance from the first argument.
+        let read = |s: usize| -> Option<BTreeSet<i64>> {
+            let b = covers[s].nodes[at[s]].block;
+            let first = facts[s].rsp[b]?.saturating_add(home(self.f[s].abi));
+            let next = self.f[s].blocks[b].term.as_ref()?.targets();
+            let slot = |i: &Item| match i {
+                Item::Slot(off, n) => Some((off - first..).take(usize::from(*n))),
+                Item::Loc(_) | Item::At(..) => None,
+            };
+            let all = next.iter().flat_map(|t| &facts[s].read[*t]).filter_map(slot).flatten();
+            Some(all.filter(|k| *k >= 0).collect())
+        };
+        let (None, Some(a), Some(b)) = (c.args, read(0), read(1)) else { return (c, false) };
+        // The original does not read arguments of a callee that it has given away, and what lies above a byte that is
+        // none is none either.
+        let bad = b.first().is_some_and(|k| a.first().is_none_or(|m| k < m));
+        if bad && self.o.stack_args == StackArgs::AssumeNone {
+            c.args = Some(0);
+        }
+        c.kept = !bad && (keep || a != b);
+        (c, bad)
+    }
+
     fn known_args(&self, covers: &[Cover; 2], call: [usize; 2]) -> Option<u32> {
         let b = covers[0].nodes[call[0]].block;
         match &self.f[0].blocks[b].term {
@@ -778,7 +841,8 @@ impl<'a> Search<'a> {
             }
             // What is known of the frame is the same for all, and where more is claimed than before, all that leads there
             // has to be looked at again.
-            let claims = (proof.written.clone(), proof.cuts.iter().map(|c| c.relation.far.len()).collect::<Vec<_>>());
+            let far = proof.cuts.iter().map(|c| c.relation.far.len()).collect::<Vec<_>>();
+            let claims = (proof.written.clone(), proof.dead, far);
             if frame.as_ref() != Some(&claims) {
                 done = Default::default();
                 frame = Some(claims);
@@ -806,6 +870,11 @@ impl<'a> Search<'a> {
                     }
                     Err(Refusal::Unwritten(s, off, n)) => {
                         w.written[s as usize].push((off, n));
+                        changed = true;
+                        break;
+                    }
+                    Err(Refusal::Dead(off)) => {
+                        w.dead = w.dead.max(Some(off));
                         changed = true;
                         break;
                     }
@@ -998,8 +1067,7 @@ impl<'a> Search<'a> {
                                 return Ok(Step::Weaker);
                             }
                             Meet::Calls(at) if w.calls.len() < 400 => {
-                                let args = self.known_args(w.covers, *at);
-                                w.calls.push((*at, args));
+                                w.calls.push(self.call(w.covers, w.facts, *at, w.keep).0);
                                 // Both go on behind it, and there they have to meet.
                                 let next = [0, 1].map(|s: usize| w.covers[s].nodes[at[s]].next.first());
                                 if let [Some(Edge::To(a)), Some(Edge::To(b))] = next
@@ -1017,9 +1085,9 @@ impl<'a> Search<'a> {
             }
             To::Call(c) => {
                 let only_stack = failed.iter().all(|g| matches!(g.tag, Tag::StackArg(_)));
-                if only_stack && !failed.is_empty() && w.calls[c].1.is_none() {
+                if only_stack && !failed.is_empty() && w.calls[c].args.is_none() {
                     if self.o.stack_args == StackArgs::AssumeNone {
-                        w.calls[c].1 = Some(0);
+                        w.calls[c].args = Some(0);
                         return Ok(Step::Weaker);
                     }
                     return Ok(Step::Stuck(format!("{first}: it is not the same, and the callee is not known")));
@@ -1113,6 +1181,7 @@ impl<'a> Search<'a> {
             let input = Input {
                 regs: inputs.iter().map(|(l, t)| concrete::Val { loc: *l, value: value(*t) }).collect(),
                 constants: self.o.constants.clone(),
+                callee_args: self.o.callee_args.clone(),
                 memory: memory.iter().map(|(a, b)| (*a, *b)).collect(),
                 fill: seed,
                 seed,
@@ -1385,9 +1454,12 @@ struct Work<'a> {
     covers: &'a [Cover; 2],
     memory: Memory,
     places: Vec<Place>,
-    calls: Vec<([usize; 2], Option<u32>)>,
+    calls: Vec<Call>,
+    /// Whether callees are taken to leave their arguments as they were, wherever that may be assumed.
+    keep: bool,
     havoc: Vec<(Site, Site)>,
     written: [Vec<(i64, u8)>; 2],
+    dead: Option<i64>,
     /// How each question was answered, if not in the plain way.
     ways: BTreeMap<(usize, usize, Option<usize>), How>,
     constants: Vec<Constant>,
@@ -1581,6 +1653,7 @@ impl Work<'_> {
             constants: self.constants.clone(),
             ways: vec![],
             written: self.written.clone(),
+            dead: self.dead,
         }
     }
 

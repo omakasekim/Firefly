@@ -7,6 +7,9 @@ pub mod random;
 use firefly_ir::{Function, text};
 use firefly_prove::{Options, Report, Verdict, check};
 
+/// A function with an array in its frame, which is one memory with all others then, and a call.
+pub const ARRAY: &str = "bb0:\n rsp = rsp - 0x38\n mem64[rsp + 0x30] = rbx\n mem64[rsp + 0x10] = rsi\n mem64[rsp + 0x18] = rdx\n mem64[rsp + 0x10 + (rdi & 1) * 8] = 7\n rbx = rdi\n rdi = rsi\n call 0x4000 then bb1\nbb1:\n rax = rax + mem64[rsp + 0x18 - (rbx & 1) * 8]\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x38\n RET";
+
 /// A function from the lines between `{` and `}`.
 pub fn f(body: &str) -> Function {
     text::parse(&format!("fn f @ 0x1000 sysv {{\n{body}\n}}")).unwrap_or_else(|e| panic!("{e}\n{body}"))
