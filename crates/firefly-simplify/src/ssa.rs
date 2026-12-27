@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use firefly_ir::{Expr, Function, Loc, RSP, Stmt, Term};
 
 use crate::frame::{Frame, clobber, home};
-use crate::graph::{Graph, Leaf, V};
+use crate::graph::{Graph, Leaf, Node, V};
 use crate::narrow::Widths;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,7 +31,7 @@ pub enum Effect {
     Havoc(V),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
     Goto(usize),
     If(V, usize, usize),
@@ -400,10 +400,19 @@ impl Run<'_> {
                 }
                 let mut block = self.block(b, s, &facts);
                 block.joins = joins;
+                // Both ways were taken once: then it stays so.
+                if let End::If(c, x, y) = block.end
+                    && !(taken.contains(&(b, x)) && taken.contains(&(b, y)))
+                    && let Some(yes) = self.on_every_way(c, &preds, &taken, &state)
+                {
+                    block.end = End::Goto(if yes { x } else { y });
+                    facts.insert(c, yes);
+                }
                 for t in block.end.targets() {
                     changed |= taken.insert((b, t));
                 }
-                changed |= state[b].as_ref().is_none_or(|x| x.0.after != block.after || x.1 != facts);
+                let same = |x: &(Block, Facts)| x.0.after == block.after && x.0.end == block.end && x.1 == facts;
+                changed |= !state[b].as_ref().is_some_and(same);
                 state[b] = Some((block, facts));
             }
             if !changed {
@@ -411,6 +420,74 @@ impl Run<'_> {
             }
         }
         None
+    }
+
+    /// Whether a condition on values that meet at the start of a block has the same answer on every way there. Then it
+    /// always has it, also if the block begins a loop: each round starts on one of these ways.
+    fn on_every_way(
+        &mut self,
+        c: V,
+        preds: &[Vec<usize>],
+        taken: &HashSet<(usize, usize)>,
+        state: &[Option<(Block, Facts)>],
+    ) -> Option<bool> {
+        let mut head = None;
+        if !self.on_joins(c, &mut head, &mut 0) {
+            return None;
+        }
+        let head = head?;
+        let mut all = None;
+        for p in &preds[head] {
+            let Some((from, facts)) = state[*p].as_ref().filter(|_| taken.contains(&(*p, head))) else { continue };
+            let there = self.put(c, &from.after);
+            let not = self.g.not(there);
+            let way = match from.end {
+                End::If(c, x, _) if c == there => Some(x == head),
+                End::If(c, x, _) if c == not => Some(x != head),
+                _ => None,
+            };
+            let yes = way.or_else(|| self.decided(there, facts))?;
+            if all.is_some_and(|a| a != yes) {
+                return None;
+            }
+            all = Some(yes);
+        }
+        all
+    }
+
+    /// Whether a small expression is made of nothing but numbers, what the function was given, and values that meet in
+    /// one and the same block.
+    fn on_joins(&self, v: V, head: &mut Option<usize>, size: &mut usize) -> bool {
+        *size += 1;
+        match self.g.node(v) {
+            _ if *size > 50 => false,
+            Node::Leaf(Leaf::Phi(b, _)) => *head.get_or_insert(b as usize) == b as usize,
+            Node::Leaf(l) => matches!(l, Leaf::Entry(_)),
+            Node::Const(_) => true,
+            Node::Un(..)
+            | Node::Bin(..)
+            | Node::Cmp(..)
+            | Node::Ite(..)
+            | Node::Zext(_)
+            | Node::Sext(_)
+            | Node::Extract(..)
+            | Node::Concat(..) => self.g.children(v).all(|c| self.on_joins(c, head, size)),
+            _ => false,
+        }
+    }
+
+    /// Such an expression with the values that come from one of the ways.
+    fn put(&mut self, v: V, after: &[V]) -> V {
+        if let Node::Leaf(Leaf::Phi(_, var)) = self.g.node(v) {
+            let (new, w) = (after[var as usize], self.g.width(v));
+            return if w < self.g.width(new) { self.g.extract(w - 1, 0, new) } else { new };
+        }
+        let old: Vec<V> = self.g.children(v).collect();
+        if old.is_empty() {
+            return v;
+        }
+        let new: Vec<V> = old.iter().map(|c| self.put(*c, after)).collect();
+        if new == old { v } else { self.g.rebuild(v, &new) }
     }
 
     fn join(&mut self, b: usize, var: usize, w: u8) -> V {

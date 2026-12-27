@@ -954,9 +954,11 @@ impl Graph {
                     if let Some(d) = self.as_const(x) {
                         return to(self, y, d.wrapping_sub(c));
                     }
-                    if c == 0 {
-                        return self.cmp(op, x, y);
-                    }
+                    // `x - y == -1` is `x + 1 == y`: often the number of the next round is there already.
+                    let (x, k, y) = if c >> (w - 1) == 1 { (x, c.wrapping_neg() & all, y) } else { (y, c, x) };
+                    let k = self.int(w, k);
+                    let x = self.bin(BinOp::Add, x, k);
+                    return self.cmp(op, x, y);
                 }
                 Node::Bin(BinOp::Xor, x, y) => {
                     if let Some(d) = self.as_const(y) {
@@ -1731,6 +1733,20 @@ mod tests {
         let not = g.not(low);
         let _ = crate::shorten_all(&mut g, not, &mut HashMap::new());
         assert!(g.nodes.len() < 100_000);
+    }
+
+    /// The number of the next round is compared itself, whichever way the test was written.
+    #[test]
+    fn a_counter_after_its_step() {
+        let mut g = Graph::default();
+        let i = g.leaf(Leaf::Entry(Loc::Tmp(0, 64)), 64);
+        let n = g.leaf(Leaf::Entry(Loc::Reg(6)), 64);
+        let next = g.add_const(i, 1);
+        let want = g.cmp(CmpOp::Eq, next, n);
+        let (d, e) = (g.bin(BinOp::Sub, i, n), g.bin(BinOp::Sub, n, i));
+        let (one, minus) = (g.int(64, 1), g.int(64, u64::MAX.into()));
+        assert_eq!(g.cmp(CmpOp::Eq, d, minus), want);
+        assert_eq!(g.cmp(CmpOp::Eq, e, one), want);
     }
 
     #[test]

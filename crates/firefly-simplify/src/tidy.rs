@@ -3,8 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use firefly_ir::{Expr, Function, Loc, Stmt, Term};
+use firefly_ir::{BinOp, Expr, Function, Loc, Stmt, Term};
 
+use crate::graph::{Graph, Leaf, Node, V};
 use crate::ssa::order;
 
 fn retarget(t: &mut Term, to: impl Fn(usize) -> usize) {
@@ -101,9 +102,9 @@ fn join(f: &mut Function) {
     }
 }
 
-/// Puts the assignments on the way back of a loop before its test, if the test can be made on the new values
-/// and the other way does not need the old ones: `t = t + 1; if t < n goto loop`. Nothing is read from memory
-/// earlier than the original does: the test may be there to keep it from an address that is not valid.
+/// Puts the assignments on the way back of a loop before its test, if the test and what follows the loop can be told
+/// from the new values and get no longer by it: `t = t + 1; if t < n goto loop`. Nothing is read from memory that the
+/// test did not read already: it may be there to keep the loop from an address that is not valid.
 fn loops_end(f: &mut Function) {
     let entries = entries(f);
     let live = live_temporaries(f);
@@ -114,30 +115,100 @@ fn loops_end(f: &mut Function) {
             let block = &f.blocks[way];
             let Some(Term::Goto(head)) = block.term else { continue };
             let back = loops.get(b).is_some_and(|l| l.contains(&head));
-            if !back || entries[way] != 1 || way == other || way == b || block.stmts.len() > 8 {
+            if !back || entries[way] != 1 || way == other || way == b || block.stmts.len() > 12 {
                 continue;
             }
-            let mut sets: Vec<(Loc, Expr)> = Vec::new();
-            for s in &block.stmts {
-                match s {
-                    // Each on the old values, so that they mean the same in the test.
-                    Stmt::Set(l @ Loc::Tmp(..), e) if !live[other].contains(l) && !reads_any(e, &sets) && !loads(e) => {
-                        sets.push((*l, e.clone()));
-                    }
-                    _ => break,
+            let Some(new) = after(&block.stmts, &c) else { continue };
+            let old = |l: &Loc| new.iter().any(|n| n.0 == *l);
+            let mut read = vec![&c];
+            if live[other].iter().any(old) {
+                let out = &f.blocks[other];
+                let kept = |s: &Stmt| !matches!(s, Stmt::Set(l, _) | Stmt::Havoc(l) if old(l));
+                let ends = !next(f, other).iter().any(|t| live[*t].iter().any(old));
+                // Behind a store a load may give something else than before it.
+                let still =
+                    !new.iter().any(|n| loads(&n.1)) || !out.stmts.iter().any(|s| matches!(s, Stmt::Store { .. }));
+                let whole = ends && still && out.stmts.iter().all(kept);
+                if entries[other] != 1 || loops[other].contains(&head) || !whole {
+                    continue;
                 }
+                read.extend(out.stmts.iter().flat_map(read_by).chain(out.term.as_ref().and_then(read_at_end)));
             }
-            if sets.is_empty() || sets.len() < block.stmts.len() {
+            // What the test gets shorter by, the rest may get longer by.
+            let Some(told) = shorter(&read, &new) else { continue };
+            let mut told = told.into_iter();
+            let Some(test) = told.next() else { continue };
+            if nodes(&test) > nodes(&c) || matches!(test, Expr::Const(..)) {
                 continue;
             }
-            if let Some(c) = on_new(&c, &sets) {
-                let stmts = std::mem::take(&mut f.blocks[way].stmts);
-                f.blocks[b].stmts.extend(stmts);
-                f.blocks[b].term = Some(Term::If(c, x, y));
-                break;
-            }
+            let stmts = std::mem::take(&mut f.blocks[way].stmts);
+            f.blocks[b].stmts.extend(stmts);
+            f.blocks[b].term = Some(Term::If(test, x, y));
+            // Nothing is left of this if the other way reads none of the old values.
+            let out = &mut f.blocks[other];
+            let places = out.stmts.iter_mut().flat_map(read_by_mut);
+            let places = places.chain(out.term.as_mut().and_then(read_at_end_mut));
+            told.zip(places).for_each(|(new, e)| *e = new);
+            break;
         }
     }
+}
+
+/// What the temporaries hold after these assignments, in the values before them. `None`: something else is among them, or a
+/// load that the test does not do.
+fn after(stmts: &[Stmt], test: &Expr) -> Option<Vec<(Loc, Expr)>> {
+    let mut out: Vec<(Loc, Expr)> = Vec::new();
+    for s in stmts {
+        let Stmt::Set(l @ Loc::Tmp(..), e) = s else { return None };
+        let e = with(e, &out);
+        let mut fine = nodes(&e) < 200;
+        e.visit(&mut |e| fine &= !matches!(e, Expr::Load(..)) || contains(test, e));
+        if !fine {
+            return None;
+        }
+        out.retain(|o| o.0 != *l);
+        out.push((*l, e));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The same expressions on the new values, if they are not longer than before.
+fn shorter(old: &[&Expr], new: &[(Loc, Expr)]) -> Option<Vec<Expr>> {
+    let mut out = Vec::new();
+    for e in old {
+        out.push(if reads_any(e, new) { polished(&on_new(e, new)?)? } else { (*e).clone() });
+    }
+    let before: usize = old.iter().map(|e| nodes(e)).sum();
+    (out.iter().map(nodes).sum::<usize>() <= before).then_some(out)
+}
+
+/// Once through the rules for single values.
+fn polished(e: &Expr) -> Option<Expr> {
+    fn leaf(g: &Graph, v: V) -> Result<Expr, V> {
+        match g.node(v) {
+            Node::Leaf(Leaf::Entry(l)) => Ok(Expr::Loc(l)),
+            Node::Load(n, a, _) => Ok(Expr::load(n, g.write(a, &mut leaf)?)),
+            _ => Err(v),
+        }
+    }
+    let mut g = Graph::default();
+    let v = g.read(e, &mut |g, l| g.leaf(Leaf::Entry(l), l.width()), &mut |g, n, a| {
+        let memory = g.mem_entry();
+        g.load(n, a, memory)
+    });
+    g.write(v, &mut leaf).ok()
+}
+
+fn nodes(e: &Expr) -> usize {
+    let mut n = 0;
+    e.visit(&mut |_| n += 1);
+    n
+}
+
+fn contains(e: &Expr, part: &Expr) -> bool {
+    let mut yes = false;
+    e.visit(&mut |e| yes |= e == part);
+    yes
 }
 
 /// What a loop sets in every round and only what follows the loop reads is set on the way out.
@@ -267,24 +338,50 @@ fn reads_any(e: &Expr, sets: &[(Loc, Expr)]) -> bool {
     yes
 }
 
-/// The expression with the values that were assigned read from where they are now. `None`: it needs an old one.
+/// The expression with the values that were assigned read from where they are now. `None`: it needs an old one that
+/// nothing leads back to.
 fn on_new(e: &Expr, sets: &[(Loc, Expr)]) -> Option<Expr> {
     if let Some((l, _)) = sets.iter().find(|s| s.1 == *e && !matches!(e, Expr::Const(..))) {
         return Some(Expr::Loc(*l));
     }
-    let r = |e: &Expr| on_new(e, sets);
     Some(match e {
-        Expr::Loc(l) if sets.iter().any(|s| s.0 == *l) => return None,
+        Expr::Loc(l) => match sets.iter().find(|s| s.0 == *l) {
+            None => e.clone(),
+            // l was l + 1: before that it was l - 1.
+            Some((_, Expr::Bin(op, a, k))) if **a == *e && matches!(**k, Expr::Const(..)) => match op {
+                BinOp::Add => Expr::bin(BinOp::Sub, e.clone(), (**k).clone()),
+                BinOp::Sub => Expr::bin(BinOp::Add, e.clone(), (**k).clone()),
+                BinOp::Xor => Expr::bin(BinOp::Xor, e.clone(), (**k).clone()),
+                _ => return None,
+            },
+            Some(_) => return None,
+        },
+        _ => return over(e, &mut |e| on_new(e, sets)),
+    })
+}
+
+/// The expression with these places replaced, all at once.
+pub fn with(e: &Expr, by: &[(Loc, Expr)]) -> Expr {
+    let new = match e {
+        Expr::Loc(l) => by.iter().find(|b| b.0 == *l).map(|b| b.1.clone()),
+        _ => over(e, &mut |e| Some(with(e, by))),
+    };
+    new.unwrap_or_else(|| e.clone())
+}
+
+/// The same operation on other operands: `f` says what takes the place of each.
+pub fn over(e: &Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Option<Expr> {
+    Some(match e {
         Expr::Const(..) | Expr::Loc(_) => e.clone(),
-        Expr::Load(n, a) => Expr::load(*n, r(a)?),
-        Expr::Un(op, a) => Expr::un(*op, r(a)?),
-        Expr::Bin(op, a, b) => Expr::bin(*op, r(a)?, r(b)?),
-        Expr::Cmp(op, a, b) => Expr::cmp(*op, r(a)?, r(b)?),
-        Expr::Ite(c, a, b) => Expr::ite(r(c)?, r(a)?, r(b)?),
-        Expr::Zext(w, a) => Expr::zext(*w, r(a)?),
-        Expr::Sext(w, a) => Expr::sext(*w, r(a)?),
-        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, r(a)?),
-        Expr::Concat(a, b) => Expr::concat(r(a)?, r(b)?),
+        Expr::Load(n, a) => Expr::load(*n, f(a)?),
+        Expr::Un(op, a) => Expr::un(*op, f(a)?),
+        Expr::Bin(op, a, b) => Expr::bin(*op, f(a)?, f(b)?),
+        Expr::Cmp(op, a, b) => Expr::cmp(*op, f(a)?, f(b)?),
+        Expr::Ite(c, a, b) => Expr::ite(f(c)?, f(a)?, f(b)?),
+        Expr::Zext(w, a) => Expr::zext(*w, f(a)?),
+        Expr::Sext(w, a) => Expr::sext(*w, f(a)?),
+        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, f(a)?),
+        Expr::Concat(a, b) => Expr::concat(f(a)?, f(b)?),
     })
 }
 
@@ -298,6 +395,21 @@ pub fn read_by(s: &Stmt) -> Vec<&Expr> {
 }
 
 pub fn read_at_end(t: &Term) -> Option<&Expr> {
+    match t {
+        Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e) => Some(e),
+        Term::Goto(_) | Term::Trap(_) => None,
+    }
+}
+
+fn read_by_mut(s: &mut Stmt) -> Vec<&mut Expr> {
+    match s {
+        Stmt::Set(_, e) => vec![e],
+        Stmt::Store { addr, value, .. } => vec![addr, value],
+        Stmt::Havoc(_) => vec![],
+    }
+}
+
+fn read_at_end_mut(t: &mut Term) -> Option<&mut Expr> {
     match t {
         Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e) => Some(e),
         Term::Goto(_) | Term::Trap(_) => None,
@@ -511,17 +623,8 @@ fn rename_all(f: &mut Function, name: &mut impl FnMut(Loc) -> Loc) {
 
 fn rename(e: &Expr, name: &mut impl FnMut(Loc) -> Loc) -> Expr {
     match e {
-        Expr::Const(..) => e.clone(),
         Expr::Loc(l) => Expr::Loc(name(*l)),
-        Expr::Load(n, a) => Expr::load(*n, rename(a, name)),
-        Expr::Un(op, a) => Expr::un(*op, rename(a, name)),
-        Expr::Bin(op, a, b) => Expr::bin(*op, rename(a, name), rename(b, name)),
-        Expr::Cmp(op, a, b) => Expr::cmp(*op, rename(a, name), rename(b, name)),
-        Expr::Ite(c, a, b) => Expr::ite(rename(c, name), rename(a, name), rename(b, name)),
-        Expr::Zext(w, a) => Expr::zext(*w, rename(a, name)),
-        Expr::Sext(w, a) => Expr::sext(*w, rename(a, name)),
-        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, rename(a, name)),
-        Expr::Concat(a, b) => Expr::concat(rename(a, name), rename(b, name)),
+        _ => over(e, &mut |e| Some(rename(e, name))).unwrap_or_else(|| e.clone()),
     }
 }
 
@@ -530,22 +633,4 @@ pub fn reads(e: &Expr, l: Loc) -> bool {
     let mut yes = false;
     e.visit(&mut |e| yes |= *e == Expr::Loc(l));
     yes
-}
-
-/// The expression with `by` in the place of a location.
-pub fn put(e: &Expr, l: Loc, by: &Expr) -> Expr {
-    let r = |e: &Expr| put(e, l, by);
-    match e {
-        Expr::Loc(m) if *m == l => by.clone(),
-        Expr::Const(..) | Expr::Loc(_) => e.clone(),
-        Expr::Load(n, a) => Expr::load(*n, r(a)),
-        Expr::Un(op, a) => Expr::un(*op, r(a)),
-        Expr::Bin(op, a, b) => Expr::bin(*op, r(a), r(b)),
-        Expr::Cmp(op, a, b) => Expr::cmp(*op, r(a), r(b)),
-        Expr::Ite(c, a, b) => Expr::ite(r(c), r(a), r(b)),
-        Expr::Zext(w, a) => Expr::zext(*w, r(a)),
-        Expr::Sext(w, a) => Expr::sext(*w, r(a)),
-        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, r(a)),
-        Expr::Concat(a, b) => Expr::concat(r(a), r(b)),
-    }
 }

@@ -24,7 +24,7 @@ use firefly_ir::{Expr, Flag, Function, Loc, Seg, Stmt, Term, UnOp};
 use graph::{Graph, V};
 pub use narrow::class;
 pub use ssa::order;
-pub use tidy::{live_temporaries, loops, put, reads, sweep, sweep_for};
+pub use tidy::{live_temporaries, loops, reads, sweep, sweep_for, with};
 
 /// Answers whether a condition is the same in every state. It may say that it does not know.
 pub trait Oracle {
@@ -313,7 +313,7 @@ fn split(mut all: Vec<Expr>) -> (Expr, Vec<Expr>) {
 fn before(all: &mut [Expr], s: &Stmt) -> bool {
     match s {
         Stmt::Set(l, e) => {
-            let new: Vec<Expr> = all.iter().map(|x| tidy::put(x, *l, e)).collect();
+            let new: Vec<Expr> = all.iter().map(|x| tidy::with(x, &[(*l, e.clone())])).collect();
             let small = |e: &Expr| {
                 let mut n = 0;
                 e.visit(&mut |_| n += 1);

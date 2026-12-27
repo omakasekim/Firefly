@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use firefly_ir::interp::{End, State, World, mix, run};
 use firefly_ir::text::parse;
-use firefly_ir::{Abi, Function, Loc, RSP};
+use firefly_ir::{Abi, Block, Function, Loc, RSP, Term};
 use firefly_simplify::{Nobody, Options, Outcome, Pattern, simplify, size, sweep};
 
 /// What a caller and the functions called can see.
@@ -334,6 +334,39 @@ impl Maker {
         }
         out + &format!("bb{blocks}:\n  rsp = rbp + 8\n  ret mem64[rsp - 8]\n") + &behind
     }
+}
+
+/// The hash FNV-1a and the greatest common divisor as a compiler makes them. In the end each is one block that goes back
+/// to itself, with the next values set before the test.
+#[test]
+fn loops_as_people_write_them() {
+    let one = |f: &Function| {
+        let o = simplify(f, &Options::default(), &mut Nobody).unwrap().function;
+        same(f, &o);
+        let round = |b: &Block| matches!(b.term, Some(Term::If(_, x, y)) if o.blocks[x] == *b || o.blocks[y] == *b);
+        assert_eq!(o.blocks.iter().filter(|b| round(b)).count(), 1, "{o}");
+        o.to_string()
+    };
+    let f = function(
+        "bb0: rax = zx64(0x811c9dc5:32) if rsi[31:0] == 0 goto bb2 else bb1
+         bb1: rcx = 0 goto bb3
+         bb2: rsp = rsp + 8 ret mem64[rsp - 8]
+         bb3: rdx = zx64(mem8[rdi + rcx]) rax = zx64((rax[31:0] ^ rdx[31:0]) * 0x1000193) rcx = rcx + 1
+              if zx64(rsi[31:0]) == rcx goto bb2 else bb3",
+    );
+    let text = one(&f);
+    assert!(text.contains(" + 1\n"), "{text}");
+    let f = function(
+        "bb0: rax = zx64(rdi[31:0]) if rsi[31:0] == 0 goto bb3 else bb1
+         bb1: if rsi[31:0] == 0 goto bb4 else bb2
+         bb2: rdx = zx64(rax[31:0] %u rsi[31:0]) rax = zx64(rsi[31:0]) rsi = rdx
+              if rdx[31:0] == 0 goto bb3 else bb1
+         bb3: rsp = rsp + 8 ret mem64[rsp - 8]
+         bb4: trap 0",
+    );
+    // The divisor is never 0: neither at the start nor after a round that goes on.
+    let text = one(&f);
+    assert!(!text.contains("trap"), "{text}");
 }
 
 /// On Windows the 32 bytes above the return address belong to the callee; what lies higher stays.

@@ -14,7 +14,7 @@ use crate::frame::{Frame, clobber};
 use crate::graph::{Graph, Leaf, Node, V};
 use crate::narrow::{class, demand};
 use crate::ssa::{Effect, End, Ssa, Var, order};
-use crate::tidy::reads;
+use crate::tidy::{over, reads};
 
 /// A value that is larger gets a name if it is used twice, and one of this size if it is used three times.
 const SHORT: u32 = 5;
@@ -152,29 +152,21 @@ pub fn common_dominator(dom: &[usize], rank: &[usize], mut a: usize, mut b: usiz
 }
 
 fn replace(e: &Expr, l: Loc, by: &Expr) -> Expr {
-    let r = |e: &Expr| replace(e, l, by);
-    match e {
-        Expr::Loc(m) if *m == l => by.clone(),
-        Expr::Const(..) | Expr::Loc(_) => e.clone(),
-        // rsp + 8, where rsp is now rsp - 0x10, is one sum.
-        Expr::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => match (&**a, &**b, by) {
-            (Expr::Loc(m), Expr::Const(w, c), Expr::Bin(way @ (BinOp::Add | BinOp::Sub), base, d)) if *m == l => {
-                let Expr::Const(_, d) = **d else { return Expr::bin(*op, r(a), r(b)) };
-                let signed = |op: BinOp, c: u128| if op == BinOp::Add { c } else { c.wrapping_neg() };
-                plus((**base).clone(), *w, signed(*way, d).wrapping_add(signed(*op, *c)))
-            }
-            _ => Expr::bin(*op, r(a), r(b)),
-        },
-        Expr::Load(n, a) => Expr::load(*n, r(a)),
-        Expr::Un(op, a) => Expr::un(*op, r(a)),
-        Expr::Bin(op, a, b) => Expr::bin(*op, r(a), r(b)),
-        Expr::Cmp(op, a, b) => Expr::cmp(*op, r(a), r(b)),
-        Expr::Ite(c, a, b) => Expr::ite(r(c), r(a), r(b)),
-        Expr::Zext(w, a) => Expr::zext(*w, r(a)),
-        Expr::Sext(w, a) => Expr::sext(*w, r(a)),
-        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, r(a)),
-        Expr::Concat(a, b) => Expr::concat(r(a), r(b)),
+    // rsp + 8, where rsp is now rsp - 0x10, is one sum.
+    if let Expr::Bin(op @ (BinOp::Add | BinOp::Sub), a, c) = e
+        && **a == Expr::Loc(l)
+        && let Expr::Const(w, c) = **c
+        && let Expr::Bin(way @ (BinOp::Add | BinOp::Sub), base, d) = by
+        && let Expr::Const(_, d) = **d
+    {
+        let signed = |op: BinOp, c: u128| if op == BinOp::Add { c } else { c.wrapping_neg() };
+        return plus((**base).clone(), w, signed(*way, d).wrapping_add(signed(*op, c)));
     }
+    let new = match e {
+        Expr::Loc(m) => (*m == l).then(|| by.clone()),
+        _ => over(e, &mut |e| Some(replace(e, l, by))),
+    };
+    new.unwrap_or_else(|| e.clone())
 }
 
 /// `e + c`, or `e - c` where that is shorter.
