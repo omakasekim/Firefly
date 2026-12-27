@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use firefly_ir::{Abi, BinOp, Block, Expr, Function, Loc, REGS, RSP, Stmt, Term, Width};
-use firefly_simplify::{class, put, reads, sweep_for};
+use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Function, Loc, REGS, RSP, Stmt, Term, Width};
+use firefly_simplify::{class, reads, sweep_for, with};
 
 /// What is known of the functions that are called.
 #[derive(Clone, Debug, Default)]
@@ -64,9 +64,28 @@ pub struct Shown {
     pub variables: BTreeSet<Loc>,
     /// Whether something is read or written by way of rsp, so that its changes matter.
     pub stack: bool,
+    /// Places that hold addresses of values with so many bytes, and nothing else.
+    pointers: Pointers,
+    /// Places that hold what the function was given.
+    given: BTreeSet<Loc>,
 }
 
 impl Shown {
+    /// Whether a place holds what the function was given.
+    pub fn given(&self, l: Loc) -> bool {
+        self.given.contains(&l)
+    }
+
+    /// The bytes of the values that a place holds the address of, if it is a pointer.
+    pub fn points(&self, l: Loc) -> Option<u8> {
+        self.pointers.get(&l).copied()
+    }
+
+    /// An address as a pointer and the number of the element that so many bytes there are.
+    pub fn element(&self, bytes: u8, addr: &Expr) -> Option<(Loc, Expr)> {
+        element(addr, bytes, &|l| rank(l, self.f.abi, &self.pointers)).filter(|x| self.points(x.0) == Some(bytes))
+    }
+
     pub fn name(&self, l: Loc) -> String {
         match (self.labels.get(&l), l) {
             (Some(name), _) => name.clone(),
@@ -86,6 +105,18 @@ impl Shown {
 }
 
 const RAX: Loc = Loc::Reg(0);
+
+type Pointers = BTreeMap<Loc, u8>;
+
+/// The order in which places are taken for the address in a sum of which the others count elements: what the function was
+/// given comes first.
+fn rank(l: Loc, abi: Abi, pointers: &Pointers) -> Option<usize> {
+    match l {
+        Loc::Reg(r) => abi.args().iter().position(|a| *a == r),
+        Loc::Tmp(n, _) if pointers.contains_key(&l) => Some(8 + n as usize),
+        _ => None,
+    }
+}
 
 /// The callee of a block that ends in a call, if it is known.
 pub fn callee<'a>(b: &Block, names: &'a Names) -> Option<&'a Callee> {
@@ -221,7 +252,7 @@ fn return_early(f: &mut Function) {
             if let (Stmt::Set(RAX, e), Some(Stmt::Set(t @ Loc::Tmp(..), v))) = (&s, b.stmts.last())
                 && once(e, *t)
             {
-                s = Stmt::Set(RAX, put(e, *t, v));
+                s = Stmt::Set(RAX, with(e, &[(*t, v.clone())]));
                 b.stmts.pop();
             }
             b.stmts.push(s);
@@ -253,6 +284,8 @@ struct Use {
     bits: Width,
     /// As the address of values with so many bytes.
     items: BTreeSet<u8>,
+    /// Given back to the caller.
+    back: bool,
     /// While it held what it held at the entry.
     given: bool,
     /// When it held something else.
@@ -277,6 +310,7 @@ impl Holds {
 struct Uses<'a> {
     abi: Abi,
     names: &'a Names,
+    pointers: &'a Pointers,
     of: [Use; 16],
 }
 
@@ -297,14 +331,20 @@ impl Uses<'_> {
                 u.bits = u.bits.max(hi + 1);
             }
             Expr::Load(n, a) => self.address(*n, a, now),
+            Expr::Cmp(_, a, b) if let Some(n) = compared(e, self.abi, self.pointers) => {
+                self.address(n, a, now);
+                self.address(n, b, now);
+            }
             e => parts(e).into_iter().for_each(|p| self.read(p, now)),
         }
     }
 
     fn address(&mut self, bytes: u8, a: &Expr, now: Holds) {
-        match element(a, bytes, self.abi) {
-            Some((r, index)) => {
-                self.take(r, now).items.insert(bytes);
+        match element(a, bytes, &|l| rank(l, self.abi, self.pointers)) {
+            Some((l, index)) => {
+                if let Loc::Reg(r) = l {
+                    self.take(r, now).items.insert(bytes);
+                }
                 self.read(&index, now);
             }
             None => self.read(a, now),
@@ -318,9 +358,7 @@ impl Uses<'_> {
                 let u = self.take(*r, now);
                 u.bits = u.bits.max(w);
             }
-            (Expr::Loc(Loc::Reg(r)), Some(Kind::Pointer(n))) => {
-                self.take(*r, now).items.insert(n);
-            }
+            (e, Some(Kind::Pointer(n))) => self.address(n, e, now),
             _ => self.read(e, now),
         }
     }
@@ -350,6 +388,7 @@ impl Uses<'_> {
 
     fn block(&mut self, b: &Block, mut now: Holds, look: bool) -> Holds {
         let call = matches!(b.term, Some(Term::Call(..)));
+        let last = matches!(b.term, Some(Term::Ret(_))).then(|| at_end(b, RAX).map(|x| x.0)).flatten();
         let names = self.names;
         let shape = if call { callee(b, names).and_then(|c| c.shape.as_ref()) } else { None };
         let args = if call { &self.abi.args()[..given(b, self.abi, names)] } else { &[] };
@@ -363,7 +402,17 @@ impl Uses<'_> {
                             Loc::Reg(r) if args.contains(r) && ends.get(l) == Some(&n) => {
                                 self.pass(e, kind(*r), now);
                             }
-                            _ => self.read(e, now),
+                            // Many functions give back what they were given.
+                            Loc::Reg(0)
+                                if last == Some(n)
+                                    && let Expr::Loc(Loc::Reg(r)) = e =>
+                            {
+                                self.take(*r, now).back = true;
+                            }
+                            l => match self.pointers.get(l) {
+                                Some(bytes) => self.address(*bytes, e, now),
+                                None => self.read(e, now),
+                            },
                         }
                     }
                     if let Loc::Reg(r) = l {
@@ -396,25 +445,175 @@ impl Uses<'_> {
     }
 }
 
-/// An address as a register for arguments and the number of an element with so many bytes, counted from there.
-pub fn element(a: &Expr, bytes: u8, abi: Abi) -> Option<(u8, Expr)> {
-    /// The terms of a sum, each with whether it is added.
-    fn terms<'a>(e: &'a Expr, plus: bool, out: &mut Vec<(bool, &'a Expr)>) {
-        match e {
-            Expr::Bin(BinOp::Add, a, b) => [a, b].into_iter().for_each(|x| terms(x, plus, out)),
-            Expr::Bin(BinOp::Sub, a, b) => {
-                terms(a, plus, out);
-                terms(b, !plus, out);
+/// Whether two addresses of elements of the same size are compared, or one with 0, and the bytes of such an element.
+fn compared(e: &Expr, abi: Abi, pointers: &Pointers) -> Option<u8> {
+    let Expr::Cmp(op @ (CmpOp::Eq | CmpOp::Ne | CmpOp::Ult | CmpOp::Ule), a, b) = e else { return None };
+    // One of them is known to be a pointer; the other one has to fit.
+    let mut size = None;
+    [a, b].iter().for_each(|e| {
+        e.visit(&mut |e| {
+            if let Expr::Loc(l) = e {
+                size = size.or_else(|| pointers.get(l).copied());
             }
-            e => out.push((plus, e)),
+        });
+    });
+    let n = size?;
+    let zero = |e: &Expr| matches!(e, Expr::Const(_, 0)) && matches!(op, CmpOp::Eq | CmpOp::Ne);
+    let fixed = |e: &Expr| matches!(element(e, n, &|l| rank(l, abi, pointers)), Some((_, Expr::Const(..))));
+    ((fixed(a) || zero(a)) && (fixed(b) || zero(b))).then_some(n)
+}
+
+/// Temporaries that walk through memory: they hold addresses of values of one size, and nothing is done with them but
+/// to read and write there, to go on by whole values, to compare them with each other, and to give them back.
+fn walkers(f: &Function, names: &Names) -> Pointers {
+    let mut sizes: BTreeMap<Loc, BTreeSet<u8>> = BTreeMap::new();
+    let all: Pointers = set(f).filter(|l| matches!(l, Loc::Tmp(_, 64))).map(|l| (l, 0)).collect();
+    if all.is_empty() {
+        return all;
+    }
+    let mut look = |bytes: u8, addr: &Expr| {
+        let mut sum = Vec::new();
+        terms(addr, true, &mut sum);
+        // Of two temporaries nobody can say which is the address.
+        let one = sum.iter().filter(|t| matches!(t.1, Expr::Loc(Loc::Tmp(_, 64)))).count() == 1;
+        if let (true, Some((l @ Loc::Tmp(..), _))) = (one, element(addr, bytes, &|l| rank(l, f.abi, &all))) {
+            sizes.entry(l).or_default().insert(bytes);
+        }
+    };
+    for b in &f.blocks {
+        for s in &b.stmts {
+            let (read, addr) = match s {
+                Stmt::Set(_, e) => (vec![e], None),
+                Stmt::Store { bytes, addr, value } => (vec![addr, value], Some((*bytes, addr))),
+                Stmt::Havoc(_) => continue,
+            };
+            read.into_iter().for_each(|e| loads(e, &mut look));
+            addr.into_iter().for_each(|(n, a)| look(n, a));
+        }
+        last_read(b).into_iter().for_each(|e| loads(e, &mut look));
+    }
+    let mut out: Pointers =
+        sizes.iter().filter(|s| s.1.len() == 1).map(|(l, s)| (*l, *s.first().unwrap_or(&1))).collect();
+    // What is a number for one of them may make a number of another one.
+    for _ in 0..20 {
+        let mut check = Check { abi: f.abi, names, pointers: &out, numbers: BTreeSet::new() };
+        f.blocks.iter().for_each(|b| check.block(b));
+        let numbers = check.numbers;
+        if numbers.is_empty() {
+            return out;
+        }
+        out.retain(|l, _| !numbers.contains(l));
+    }
+    Pointers::new()
+}
+
+/// Calls `f` for every load in an expression.
+fn loads(e: &Expr, f: &mut impl FnMut(u8, &Expr)) {
+    e.visit(&mut |e| {
+        if let Expr::Load(n, a) = e {
+            f(*n, a);
+        }
+    });
+}
+
+/// Finds out which of the pointers are used as numbers after all.
+struct Check<'a> {
+    abi: Abi,
+    names: &'a Names,
+    pointers: &'a Pointers,
+    numbers: BTreeSet<Loc>,
+}
+
+impl Check<'_> {
+    fn number(&mut self, e: &Expr) {
+        match e {
+            Expr::Loc(l) if self.pointers.contains_key(l) => {
+                self.numbers.insert(*l);
+            }
+            Expr::Load(n, a) => self.address(*n, a),
+            Expr::Cmp(_, a, b) if let Some(n) = compared(e, self.abi, self.pointers) => {
+                self.address(n, a);
+                self.address(n, b);
+            }
+            e => parts(e).into_iter().for_each(|e| self.number(e)),
         }
     }
+
+    fn address(&mut self, bytes: u8, a: &Expr) {
+        match element(a, bytes, &|l| rank(l, self.abi, self.pointers)) {
+            Some((l, index)) if matches!(l, Loc::Reg(_)) || self.pointers.get(&l) == Some(&bytes) => {
+                self.number(&index);
+            }
+            _ => self.number(a),
+        }
+    }
+
+    /// Whether a value looks like an address: it was made of another one, comes from memory, or is large.
+    fn is_address(&self, bytes: u8, e: &Expr) -> bool {
+        match e {
+            Expr::Load(8, _) => true,
+            Expr::Const(_, c) => *c >= 0x1000,
+            e => match element(e, bytes, &|l| rank(l, self.abi, self.pointers)) {
+                Some((l, _)) => matches!(l, Loc::Reg(_)) || self.pointers.get(&l) == Some(&bytes),
+                None => false,
+            },
+        }
+    }
+
+    fn block(&mut self, b: &Block) {
+        let (abi, names) = (self.abi, self.names);
+        let kinds = callee(b, names).and_then(|c| c.shape.as_ref()).map_or(&[][..], |s| &s.arguments);
+        let kind = |l: &Loc| match l {
+            Loc::Reg(r) => kinds.get(abi.args().iter().position(|a| a == r)?),
+            _ => None,
+        };
+        let back = matches!(b.term, Some(Term::Ret(_))).then(|| at_end(b, RAX).map(|x| x.0)).flatten();
+        for (n, s) in b.stmts.iter().enumerate() {
+            match s {
+                Stmt::Set(l, e) => match (self.pointers.get(l), kind(l)) {
+                    (Some(bytes), _) => {
+                        self.address(*bytes, e);
+                        if !self.is_address(*bytes, e) {
+                            self.numbers.insert(*l);
+                        }
+                    }
+                    (_, Some(Kind::Pointer(bytes))) => self.address(*bytes, e),
+                    _ if back == Some(n) && matches!(e, Expr::Loc(_)) => {}
+                    _ => self.number(e),
+                },
+                Stmt::Store { bytes, addr, value } => {
+                    self.address(*bytes, addr);
+                    self.number(value);
+                }
+                Stmt::Havoc(l) => {
+                    self.numbers.extend(self.pointers.contains_key(l).then_some(*l));
+                }
+            }
+        }
+        if let Some(e) = last_read(b) {
+            self.number(e);
+        }
+    }
+}
+
+/// The terms of a sum, each with whether it is added.
+fn terms<'a>(e: &'a Expr, plus: bool, out: &mut Vec<(bool, &'a Expr)>) {
+    match e {
+        Expr::Bin(BinOp::Add, a, b) => [a, b].into_iter().for_each(|x| terms(x, plus, out)),
+        Expr::Bin(BinOp::Sub, a, b) => {
+            terms(a, plus, out);
+            terms(b, !plus, out);
+        }
+        e => out.push((plus, e)),
+    }
+}
+
+/// An address as a place that can hold one, and the number of an element with so many bytes, counted from there. `rank` says
+/// which places can; of several in a sum the one with the lowest rank is the address.
+fn element(a: &Expr, bytes: u8, rank: &dyn Fn(Loc) -> Option<usize>) -> Option<(Loc, Expr)> {
     let mut all = Vec::new();
     terms(a, true, &mut all);
-    let place = |e: &Expr| match e {
-        Expr::Loc(Loc::Reg(r)) => abi.args().iter().position(|a| a == r),
-        _ => None,
-    };
+    let place = |e: &Expr| if let Expr::Loc(l) = e { rank(*l).map(|n| (n, *l)) } else { None };
     let base = all.iter().filter(|t| t.0).filter_map(|t| place(t.1)).min()?;
     let n = i128::from(bytes);
     let (mut index, mut c, mut found): (Option<Expr>, i128, bool) = (None, 0, false);
@@ -457,7 +656,7 @@ pub fn element(a: &Expr, bytes: u8, abi: Abi) -> Option<(u8, Expr)> {
         Some(i) if c == 0 => i,
         Some(i) => Expr::bin(if c > 0 { BinOp::Add } else { BinOp::Sub }, i, number),
     };
-    Some((abi.args()[base], index))
+    Some((base.1, index))
 }
 
 /// Everything but a temporary has a bit of its own.
@@ -633,17 +832,23 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
         f.blocks.iter().map(|b| matches!(b.term, Some(Term::Call(_, t)) if read[t] & 1 == 1)).collect();
     let result = if results.contains(&RAX) { result(&f, names) } else { 0 };
 
-    let mut uses = Uses { abi: f.abi, names, of: Default::default() };
+    let mut pointers = walkers(&f, names);
+    let mut uses = Uses { abi: f.abi, names, pointers: &pointers, of: Default::default() };
     uses.function(&f);
     let args = f.abi.args();
     let count = args.iter().rposition(|r| uses.of[usize::from(*r)].given);
-    let kind = |u: &Use| match (u.whole || u.later, u.bits, u.items.len()) {
+    let kind = |u: &Use| match (u.whole || u.later || u.back && u.items.is_empty(), u.bits, u.items.len()) {
         (false, 0, 1) => Kind::Pointer(*u.items.first().unwrap_or(&1)),
         (false, n, 0) if n > 0 => Kind::Number(class(n.max(8))),
         _ => Kind::Number(64),
     };
     let arguments: Vec<Kind> =
         args.iter().take(count.map_or(0, |n| n + 1)).map(|r| kind(&uses.of[usize::from(*r)])).collect();
+    let rax = uses.of[0].clone();
+    pointers.extend(args.iter().zip(&arguments).filter_map(|(r, k)| match k {
+        Kind::Pointer(n) => Some((Loc::Reg(*r), *n)),
+        Kind::Number(_) => None,
+    }));
 
     // Two temporaries can have the same number and other widths.
     let mut widths: BTreeMap<u32, BTreeSet<Width>> = BTreeMap::new();
@@ -664,12 +869,12 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
         labels.insert(to, lower(r, w));
         to
     };
+    let mut from_caller = BTreeSet::new();
     for (r, k) in args.iter().zip(&arguments) {
-        if let Kind::Number(w) = k
-            && *w < 64
-        {
-            name(&mut f, *r, *w);
-        }
+        from_caller.insert(match k {
+            Kind::Number(w) if *w < 64 => name(&mut f, *r, *w),
+            _ => Loc::Reg(*r),
+        });
     }
     // What calls return is read from rax, unless the function uses rax for itself.
     let mut returned = RAX;
@@ -678,13 +883,19 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
         let set = b.stmts.iter().any(|s| matches!(s, Stmt::Set(RAX, _) | Stmt::Havoc(RAX)));
         if ret { result > 0 && at_end(b, RAX).is_none() } else { set }
     });
-    let rax = &uses.of[0];
     if !own && !rax.whole && rax.bits > 0 && wanted.contains(&true) {
         returned = name(&mut f, 0, class(rax.bits.max(8)));
     }
     let from_outside = read_later(&f, names, 0)[0];
     let stack = uses_stack(&f);
-    let roles: Vec<Vec<Role>> = f.blocks.iter().map(|b| roles(b, f.abi, names, result, stack)).collect();
+    let mut roles: Vec<Vec<Role>> = f.blocks.iter().map(|b| roles(b, f.abi, names, result, stack)).collect();
+    // A copy of an argument that is kept over a call: in the text the argument is still there itself.
+    for (n, copy, of) in copies(&f, &roles, &from_caller, &pointers) {
+        roles[0][n] = Role::Elsewhere;
+        let own = if let Loc::Reg(r) = of { Some(REGS[usize::from(r)].to_string()) } else { labels.get(&of).cloned() };
+        labels.extend(own.map(|name| (copy, name)));
+        from_caller.insert(copy);
+    }
     let mut variables = BTreeSet::new();
     for (b, roles) in f.blocks.iter().zip(&roles) {
         for (s, _) in b.stmts.iter().zip(roles).filter(|x| *x.1 == Role::Statement) {
@@ -703,7 +914,38 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
     if wanted.contains(&true) {
         variables.insert(returned);
     }
-    Shown { f, shape: Shape { arguments, result }, labels, wanted, returned, roles, variables, stack }
+    let shape = Shape { arguments, result };
+    Shown { f, shape, labels, wanted, returned, roles, variables, stack, pointers, given: from_caller }
+}
+
+/// Statements of the first block that copy what the function was given to a place that is set nowhere else: their
+/// numbers, the places, and what is in them.
+fn copies(f: &Function, roles: &[Vec<Role>], given: &BTreeSet<Loc>, pointers: &Pointers) -> Vec<(usize, Loc, Loc)> {
+    if !before(f)[0].is_empty() {
+        return Vec::new();
+    }
+    let mut times: HashMap<Loc, usize> = HashMap::new();
+    set(f).for_each(|l| *times.entry(l).or_default() += 1);
+    // An argument that the text gives another value.
+    let written = f.blocks.iter().zip(roles).flat_map(|(b, roles)| b.stmts.iter().zip(roles));
+    let changed: HashSet<Loc> = written
+        .filter(|(_, role)| **role == Role::Statement)
+        .filter_map(|(s, _)| if let Stmt::Set(l, _) | Stmt::Havoc(l) = s { Some(*l) } else { None })
+        .collect();
+    let first = &f.blocks[0].stmts;
+    let copy = |(n, s): (usize, &Stmt)| match s {
+        Stmt::Set(to @ Loc::Tmp(..), Expr::Loc(of)) if given.contains(of) && !changed.contains(of) => {
+            let same = pointers.get(to) == pointers.get(of) && times.get(to) == Some(&1);
+            let early = first[..n].iter().any(|s| match s {
+                Stmt::Set(l, e) => l == of || reads(e, *to),
+                Stmt::Store { addr, value, .. } => reads(addr, *to) || reads(value, *to),
+                Stmt::Havoc(l) => l == of,
+            });
+            (same && !early && roles[0][n] == Role::Statement).then_some((n, *to, *of))
+        }
+        _ => None,
+    };
+    first.iter().enumerate().filter_map(copy).collect()
 }
 
 /// All places that a function sets.

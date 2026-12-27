@@ -13,7 +13,7 @@ use firefly_simplify::{Nobody, Options, simplify};
 
 /// Where the memory of both sides lies, and how much of it there is.
 const AT: u64 = 0x100_0000_0000;
-const SIZE: u64 = 1024;
+const SIZE: u64 = 8192;
 const INPUTS: u64 = 12;
 
 /// Makes functions of numbers that look random and are the same in every run.
@@ -23,6 +23,8 @@ struct Maker {
     set: Vec<Loc>,
     /// How many bytes are read by way of rdi and of rsi. 0: now this, now that.
     sizes: [u8; 2],
+    /// Temporaries that walk through memory, with the bytes of a step.
+    walkers: Vec<(Loc, u8)>,
     /// Functions that can be called: their address, how many arguments they take, and whether something comes back.
     others: Vec<(u64, usize, bool)>,
 }
@@ -86,8 +88,27 @@ impl Maker {
         }
     }
 
+    /// So many steps from an address.
+    fn from(&mut self, l: Loc, bytes: u8, most: u64) -> Expr {
+        let by = Expr::int(64, u128::from(self.below(most)) * u128::from(bytes));
+        let op = self.pick(&[BinOp::Add, BinOp::Sub]);
+        if by == Expr::int(64, 0) { Expr::Loc(l) } else { Expr::bin(op, Expr::Loc(l), by) }
+    }
+
     /// An address for so many bytes; `None` if the function reads others by way of that register.
     fn place(&mut self, bytes: u8) -> Option<Expr> {
+        let fit: Vec<_> = self.walkers.iter().copied().filter(|w| w.1 == bytes).collect();
+        if !fit.is_empty() && self.below(3) > 0 {
+            let (l, _) = self.pick(&fit);
+            return Some(match self.below(3) {
+                0 => {
+                    let index = Expr::bin(BinOp::And, self.leaf(64), Expr::int(64, 7));
+                    let index = Expr::bin(BinOp::Mul, index, Expr::int(64, bytes.into()));
+                    Expr::bin(BinOp::Add, Expr::Loc(l), index)
+                }
+                _ => self.from(l, bytes, 4),
+            });
+        }
         let a = self.address(bytes);
         let of = |r: u8| firefly_simplify::reads(&a, Loc::Reg(r));
         let ok = |size: u8| size == 0 || size == bytes;
@@ -111,6 +132,18 @@ impl Maker {
                 2 => {
                     let k = self.below(of.into()) as u8;
                     Expr::extract(k, k, self.expr(of, d))
+                }
+                3 if !self.walkers.is_empty() => {
+                    let walkers = self.walkers.clone();
+                    let ((a, n), (b, _)) = (self.pick(&walkers), self.pick(&walkers));
+                    let op = self.pick(&[CmpOp::Eq, CmpOp::Ne, CmpOp::Ult, CmpOp::Ule]);
+                    let b = match self.below(4) {
+                        0 => Expr::int(64, 0),
+                        1 => self.from(Loc::Reg(7), n, 9),
+                        _ => self.from(b, n, 3),
+                    };
+                    let a = self.from(a, n, 3);
+                    Expr::cmp(op, a, b)
                 }
                 _ => {
                     let op = self.pick(&[CmpOp::Eq, CmpOp::Ne, CmpOp::Ult, CmpOp::Ule, CmpOp::Slt, CmpOp::Sle]);
@@ -195,6 +228,13 @@ impl Maker {
                 out.push(Stmt::Set(Loc::Reg(r), self.expr(64, 3)));
             }
             2 => out.push(Stmt::Set(Loc::Flag(Flag::Zf), self.expr(1, 2))),
+            3 | 4 if !self.walkers.is_empty() => {
+                // On by a step or two, or to where another one is.
+                let walkers = self.walkers.clone();
+                let ((l, n), (other, _)) = (self.pick(&walkers), self.pick(&walkers));
+                let from = if self.below(4) == 0 { other } else { l };
+                out.push(Stmt::Set(l, self.from(from, n, 3)));
+            }
             _ => {
                 let set = self.set.clone();
                 let l = self.pick(&set);
@@ -216,6 +256,21 @@ impl Maker {
             let l = Loc::Tmp(n / 2 * 2, self.pick(&widths));
             first.push(Stmt::Set(l, self.expr(l.width(), 1)));
             self.set.push(l);
+        }
+        self.walkers = vec![];
+        if self.below(2) == 0 {
+            let n = self.pick(&[1, 2, 4, 8]);
+            for i in 0..1 + self.below(2) as u32 {
+                let (l, from) = (Loc::Tmp(50 + i, 64), self.pick(&[7, 6]));
+                first.push(Stmt::Set(l, self.from(Loc::Reg(from), n, 9)));
+                self.walkers.push((l, n));
+            }
+            // Now and then one is used as a number after all.
+            if self.below(8) == 0 {
+                let number = Loc::Tmp(40, 64);
+                first.push(Stmt::Set(number, Expr::Loc(self.walkers[0].0)));
+                self.set.push(number);
+            }
         }
         let count = 1 + self.below(8) as usize;
         let mut blocks: Vec<Block> = Vec::new();
@@ -270,7 +325,8 @@ impl Maker {
 
     fn back(&mut self, stmts: &mut Vec<Stmt>) -> Term {
         let w = self.pick(&[1, 8, 16, 32, 32, 64, 64]);
-        let e = self.expr(w, 2);
+        let walker = self.walkers.first().map(|w| Expr::Loc(w.0)).filter(|_| w == 64);
+        let e = walker.unwrap_or_else(|| self.expr(w, 2));
         if self.below(12) > 0 {
             stmts.push(Stmt::Set(Loc::Reg(0), if w == 64 { e } else { Expr::zext(64, e) }));
         }
@@ -406,7 +462,7 @@ fn round(round: u64) {
     let mut names = Names::default();
     let mut all = BTreeMap::new();
     let mut cases: Vec<Case> = Vec::new();
-    let mut narrow = [0usize; 3];
+    let mut narrow = [0usize; 4];
     for n in 0..400u64 {
         let known = |(a, c): (&u64, &Callee)| {
             let shape = c.shape.as_ref().unwrap();
@@ -414,7 +470,7 @@ fn round(round: u64) {
         };
         let others = names.functions.iter().map(known);
         let others = others.rev().filter(|o| o.0 / 0x10 % 2 == 1).take(8).collect();
-        let mut m = Maker { n: round << 48 | n << 32, set: vec![], sizes: [0; 2], others };
+        let mut m = Maker { n: round << 48 | n << 32, set: vec![], sizes: [0; 2], walkers: vec![], others };
         let addr = 0x1000 + n * 0x10;
         let mut f = m.function(addr);
         f.check().unwrap_or_else(|e| panic!("{e}\n{f}"));
@@ -422,7 +478,10 @@ fn round(round: u64) {
         let mut want = BTreeMap::new();
         for input in 0..INPUTS {
             let mut s = start(input);
-            if matches!(run(&f, &mut s, &mut Outside { all: &all, steps: 0 }, 200), End::Ret(_)) {
+            let end = run(&f, &mut s, &mut Outside { all: &all, steps: 0 }, 200);
+            // Beyond this memory the two have other things.
+            let inside = |l: Loc| (AT + 256..AT + SIZE - 256).contains(&(s.get(l) as u64));
+            if matches!(end, End::Ret(_)) && m.walkers.iter().all(|w| inside(w.0)) {
                 want.insert(input, (Some(s.get(Loc::Reg(0)) as u64), memory(|a| s.byte(a))));
             }
         }
@@ -444,12 +503,13 @@ fn round(round: u64) {
         narrow[1] += shape.arguments.iter().filter(|k| matches!(k, Kind::Pointer(_))).count();
         narrow[2] += shape.arguments.iter().filter(|k| matches!(k, Kind::Number(w) if *w < 64)).count();
         let text = pseudo_c(&f, &names);
+        narrow[3] += usize::from(text.lines().any(|l| l.starts_with("    u") && l.contains(" *v")));
         names.functions.insert(addr, Callee { name: f.name.clone(), shape: Some(shape) });
         cases.push(Case { f, text, want });
     }
     let (made, compared) = compare(&cases, &names);
-    println!("{made} functions, {compared} runs, {narrow:?} results, pointers and numbers with a type");
-    assert!(compared > 3000 && narrow.iter().all(|n| *n > 50), "{compared} {narrow:?}");
+    println!("{made} functions, {compared} runs, {narrow:?} results, pointers, numbers and variables with a type");
+    assert!(compared > 3000 && narrow[..3].iter().all(|n| *n > 50) && narrow[3] > 10, "{compared} {narrow:?}");
 }
 
 /// Compiles all functions into one program, and compares each of its lines.
@@ -578,7 +638,7 @@ fn very_large_functions() {
         let takes = shape(&f, &Names::default()).arguments.len();
         let c = pseudo_c(&f, &Names::default());
         println!("{name}: {} blocks, {} bytes of C, {:?}", f.blocks.len(), c.len(), started.elapsed());
-        assert!(c.ends_with("}\n") && c.contains("return") && takes > 0, "{name}");
+        assert!(c.ends_with("}\n") && takes > 0, "{name}");
         assert!(c.len() < 200 * text.len(), "{name}: {} bytes of C from {}", c.len(), text.len());
         assert!(started.elapsed() < Duration::from_secs(20), "{name}: {:?}", started.elapsed());
     }

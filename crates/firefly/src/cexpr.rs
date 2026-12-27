@@ -28,7 +28,11 @@ use prec::*;
 /// How the function around an expression names its places.
 pub trait Places {
     fn loc(&self, l: Loc) -> String;
-    /// The array and the number of the element that so many bytes at an address are, if they are one.
+    /// Whether a place is a pointer in the text and not a number.
+    fn points(&self, l: Loc) -> bool;
+    /// Whether a place holds what the function was given.
+    fn given(&self, l: Loc) -> bool;
+    /// The pointer and the number of the element that so many bytes at an address are, if they are one.
     fn item(&self, bytes: u8, addr: &Expr) -> Option<(String, Expr)>;
 }
 
@@ -294,6 +298,54 @@ impl Printer<'_> {
         }
     }
 
+    /// The address of values with so many bytes.
+    pub fn address(&self, e: &Expr, bytes: u8) -> String {
+        match self.pointer(e, bytes) {
+            Some(t) => t.s,
+            None => format!("({} *){}", unsigned(bytes * 8), self.operand(e)),
+        }
+    }
+
+    /// The address of an element, told from a pointer: `p + 1`.
+    fn pointer(&self, e: &Expr, bytes: u8) -> Option<Text> {
+        let (name, index) = self.0.item(bytes, e)?;
+        let (s, p) = match index {
+            Expr::Const(_, 0) => (name, ATOM),
+            Expr::Const(w, c) if eval::signed(w, c) < 0 => {
+                (format!("{name} - {}", decimal(w, c.wrapping_neg() & mask(w))), ADD)
+            }
+            Expr::Const(w, c) => (format!("{name} + {}", decimal(w, c)), ADD),
+            i => (format!("{name} + {}", at(&self.text(&i).stripped(), MUL)), ADD),
+        };
+        Some(Text { s, p, bits: 64, signed: false, max: None, bare: None })
+    }
+
+    /// What stands behind a pointer that goes on by some elements: `++`.
+    pub fn step(&self, by: &Expr) -> String {
+        match by {
+            Expr::Const(_, 1) => "++".into(),
+            Expr::Const(w, c) if *c == mask(*w) => "--".into(),
+            Expr::Const(w, c) if eval::signed(*w, *c) < 0 => {
+                format!(" -= {}", decimal(*w, c.wrapping_neg() & mask(*w)))
+            }
+            Expr::Const(w, c) => format!(" += {}", decimal(*w, *c)),
+            i => format!(" += {}", self.text(i).stripped().s),
+        }
+    }
+
+    /// Two addresses that are compared as such: elements of the same size, or one and 0.
+    fn pointers(&self, op: CmpOp, a: &Expr, b: &Expr) -> Option<(Text, Text)> {
+        let fixed = |e: &Expr, n: u8| {
+            let zero = matches!((op, e), (CmpOp::Eq | CmpOp::Ne, Expr::Const(_, 0)));
+            let known = zero || matches!(self.0.item(n, e), Some((_, Expr::Const(..))));
+            known.then(|| self.pointer(e, n).unwrap_or_else(|| Text::constant(0)))
+        };
+        if matches!(op, CmpOp::Slt | CmpOp::Sle) || matches!((a, b), (Expr::Const(..), Expr::Const(..))) {
+            return None;
+        }
+        [1, 2, 4, 8, 16].into_iter().find_map(|n| fixed(a, n).zip(fixed(b, n)))
+    }
+
     /// Something of one bit of which only counts whether it is 0, or its opposite.
     fn truth(&self, e: &Expr, not: bool) -> Text {
         let t = match e {
@@ -325,12 +377,23 @@ impl Printer<'_> {
 
     fn compare(&self, op: CmpOp, a: &Expr, b: &Expr) -> Text {
         let w = a.width().unwrap_or(64);
+        // As people write it: first what the function computes, then what it was given, a number last.
+        let still = |e: &Expr| {
+            let mut computed = false;
+            e.visit(&mut |e| computed |= matches!(e, Expr::Load(..)) || matches!(e, Expr::Loc(l) if !self.0.given(*l)));
+            if matches!(e, Expr::Const(..)) { 2 } else { u8::from(!computed) }
+        };
+        let turned = still(a) > still(b);
         let (sign, p) = match op {
             CmpOp::Eq => ("==", EQUAL),
             CmpOp::Ne => ("!=", EQUAL),
-            CmpOp::Ult | CmpOp::Slt => ("<", LESS),
-            CmpOp::Ule | CmpOp::Sle => ("<=", LESS),
+            CmpOp::Ult | CmpOp::Slt => (if turned { ">" } else { "<" }, LESS),
+            CmpOp::Ule | CmpOp::Sle => (if turned { ">=" } else { "<=" }, LESS),
         };
+        let (a, b) = if turned { (b, a) } else { (a, b) };
+        if let Some((x, y)) = self.pointers(op, a, b) {
+            return test(pair(&x, sign, &y, p), p);
+        }
         let (x, y) = match op {
             // The only negative number of one bit is 1.
             CmpOp::Slt | CmpOp::Sle if w == 1 => (self.text(b), self.text(a)),
@@ -566,6 +629,7 @@ impl Printer<'_> {
             Expr::Un(UnOp::Neg, a) if w == 1 => self.text(a),
             Expr::Bin(op, a, b) if w == 1 => self.one_bit(*op, a, b),
             Expr::Const(_, c) => Text::constant(*c),
+            Expr::Loc(l) if self.0.points(*l) => Text { p: UNARY, ..Text::atom(format!("(u64){}", self.0.loc(*l)), w) },
             Expr::Loc(l) => Text::atom(self.0.loc(*l), w),
             Expr::Load(n, a) => Text { p: UNARY, ..Text::atom(self.memory(*n, a), w) },
             Expr::Un(op, a) => {

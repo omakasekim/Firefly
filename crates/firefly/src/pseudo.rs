@@ -12,7 +12,7 @@ use firefly_simplify::{dominators, loops, order};
 
 use crate::cexpr::{Places, Printer, number, unsigned};
 pub use crate::shape::{Callee, Kind, Names, Shape, shape};
-use crate::shape::{Role, Shown, at_end, callee, element, given, shown};
+use crate::shape::{Role, Shown, at_end, callee, given, shown};
 
 struct Writer<'a> {
     f: &'a Function,
@@ -144,7 +144,7 @@ fn write(f: &Function, names: &Names) -> String {
     head
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     fn head(&self) -> String {
         let name = self.names.own.as_deref().unwrap_or(&self.f.name);
         let shape = &self.shown.shape;
@@ -162,14 +162,18 @@ impl Writer<'_> {
         let mut s = format!("{kind} {name}({args})\n{{\n");
         let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for l in &self.shown.variables {
-            all.entry(unsigned(l.width())).or_default().push(self.shown.name(*l));
+            let (kind, name) = match self.shown.points(*l) {
+                Some(bytes) => (unsigned(bytes * 8) + " ", format!("*{}", self.shown.name(*l))),
+                None => (unsigned(l.width()), self.shown.name(*l)),
+            };
+            all.entry(kind).or_default().push(name);
         }
         let mut all: Vec<_> = all.into_iter().collect();
         // Small ones first.
         all.sort_by_key(|(t, _)| (t.len(), t.clone()));
         all.sort_by_key(|(t, _)| t != "bool");
         for (t, names) in &all {
-            let _ = writeln!(s, "    {t} {};", names.join(", "));
+            let _ = writeln!(s, "    {} {};", t.trim_end(), names.join(", "));
         }
         if !all.is_empty() {
             s.push('\n');
@@ -200,13 +204,26 @@ impl Writer<'_> {
             self.with_joins(b, next, false);
             return;
         }
-        // What the loop leaves to is written behind it: of several exits the one that comes last.
+        // What the loop leaves to is written behind it: best what a test at its start or its end leaves to, or else the
+        // one of several exits that comes last.
         let inside: Vec<usize> = (0..self.f.blocks.len()).filter(|x| self.loops[*x].contains(&b)).collect();
+        let last = self.last_test(b, &inside);
         let exits = inside.iter().flat_map(|x| self.f.blocks[*x].term.iter().flat_map(Term::targets));
-        let behind = exits
+        let exits: Vec<usize> = exits
             .filter(|t| !self.loops[*t].contains(&b) && !self.done.contains(t) && !self.behind.contains(t))
             .filter(|t| self.rank[*t] != usize::MAX && Some(*t) != next && self.below(b, *t))
-            .max_by_key(|t| self.rank[*t]);
+            .collect();
+        let start = match &self.f.blocks[b] {
+            Block { stmts, term: Some(Term::If(_, x, y)), .. } if stmts.is_empty() => {
+                [*x, *y].into_iter().find(|t| !self.loops[*t].contains(&b))
+            }
+            _ => None,
+        };
+        let behind = match start.or(last.map(|l| l.0)) {
+            Some(t) if Some(t) == next => None,
+            Some(t) if exits.contains(&t) => Some(t),
+            _ => exits.into_iter().max_by_key(|t| self.rank[*t]),
+        };
         let after = behind.or(next);
         if let Some(x) = behind {
             self.behind.insert(x);
@@ -241,11 +258,25 @@ impl Writer<'_> {
             let c = self.c().condition(c, not);
             self.line(&format!("}} while ({c});"));
         } else {
-            self.line("for (;;) {");
             self.indent += 1;
-            self.with_joins(b, Some(b), true);
+            let body = self.aside(|w| w.with_joins(b, Some(b), true));
+            let space = "    ".repeat(self.indent.min(24));
             self.indent -= 1;
-            self.line("}");
+            // do { ... } while (c) for several: nothing but the test at the end goes back to the head.
+            let last = last.filter(|l| Some(l.0) == after).and_then(|(_, c, not)| {
+                let leave = self.c().condition(c, !not);
+                let test = format!("{space}if ({leave}) {{\n{space}    break;\n{space}}}\n");
+                Some((body.strip_suffix(&test)?, self.c().condition(c, not)))
+            });
+            if let Some((start, c)) = last {
+                self.line("do {");
+                self.out += start;
+                self.line(&format!("}} while ({c});"));
+            } else {
+                self.line("for (;;) {");
+                self.out += &body;
+                self.line("}");
+            }
         }
         self.around.pop();
         // Other blocks that the head dominates and that are not in the loop.
@@ -258,6 +289,18 @@ impl Writer<'_> {
             self.behind.remove(x);
             self.tree(*x, rest.get(i + 1).copied().or(next));
         }
+    }
+
+    /// For a loop in which only one block goes back to the head, and only by a test that else leaves the loop: where that leaves
+    /// to, the test, and whether another round comes if it is false.
+    fn last_test(&self, head: usize, inside: &[usize]) -> Option<(usize, &'a Expr, bool)> {
+        let f = self.f;
+        let back = |x: &&usize| f.blocks[**x].term.iter().flat_map(Term::targets).any(|t| t == head);
+        let mut back = inside.iter().filter(back);
+        let (Some(b), None) = (back.next(), back.next()) else { return None };
+        let Some(Term::If(c, x, y)) = &f.blocks[*b].term else { return None };
+        let (out, not) = if *x == head { (*y, false) } else { (*x, true) };
+        (!self.loops[out].contains(&head)).then_some((out, c, not))
     }
 
     fn below(&self, top: usize, b: usize) -> bool {
@@ -479,13 +522,27 @@ impl Writer<'_> {
                         if matches!(l, Loc::Reg(2) | Loc::Xmm(_)) { "left in" } else { "changed for the caller:" };
                     format!("/* {what} {l}: {} */", self.c().value(e))
                 }
-                (_, Stmt::Set(l, e)) => self.assign(&self.shown.name(*l), &Expr::Loc(*l), e, l.width()),
+                (_, Stmt::Set(l, e)) => match self.shown.points(*l) {
+                    Some(bytes) => self.go(*l, e, bytes),
+                    None => self.assign(&self.shown.name(*l), &Expr::Loc(*l), e, l.width()),
+                },
                 (_, Stmt::Store { bytes, addr, value }) => {
                     self.assign(&self.c().memory(*bytes, addr), &Expr::load(*bytes, addr.clone()), value, bytes * 8)
                 }
                 (_, Stmt::Havoc(l)) => format!("{} = undefined();", self.shown.name(*l)),
             };
             self.line(&line);
+        }
+    }
+
+    /// A pointer that goes on, or to somewhere else.
+    fn go(&self, l: Loc, e: &Expr, bytes: u8) -> String {
+        let name = self.shown.name(l);
+        match self.shown.element(bytes, e) {
+            Some((from, by)) if from == l && !matches!(by, Expr::Const(_, 0)) => {
+                format!("{name}{};", self.c().step(&by))
+            }
+            _ => format!("{name} = {};", self.c().address(e, bytes)),
         }
     }
 
@@ -506,23 +563,17 @@ impl Writer<'_> {
         let block = &self.f.blocks[b];
         let known = callee(block, self.names);
         let kinds = known.and_then(|c| c.shape.as_ref()).map_or(&[][..], |s| &s.arguments);
-        let mine = &self.shown.shape.arguments;
         let given = self.f.abi.args().iter().take(given(block, self.f.abi, self.names)).enumerate().map(|(i, r)| {
             let set = at_end(block, Loc::Reg(*r)).map(|x| x.1);
-            let same = match set {
-                None => Some(i),
-                Some(Expr::Loc(Loc::Reg(x))) => self.f.abi.args().iter().position(|a| a == x),
-                Some(_) => None,
-            };
+            let own = Loc::Reg(*r);
             match (set, kinds.get(i)) {
-                // A pointer that is handed on.
-                (_, Some(Kind::Pointer(n))) if same.and_then(|i| mine.get(i)) == Some(&Kind::Pointer(*n)) => {
-                    self.shown.argument(self.f.abi.args()[same.unwrap_or(i)])
-                }
-                (Some(e), Some(Kind::Pointer(n))) => format!("({} *){}", unsigned(n * 8), self.c().operand(e)),
+                (Some(e), Some(Kind::Pointer(n))) => self.c().address(e, *n),
+                // What the function was given is handed on.
+                (None, Some(Kind::Pointer(n))) if self.shown.points(own) == Some(*n) => self.shown.name(own),
                 (None, Some(Kind::Pointer(n))) => format!("({} *){}", unsigned(n * 8), self.shown.argument(*r)),
                 (Some(e), Some(Kind::Number(w))) => self.c().fit(e, *w),
                 (Some(e), None) => self.c().fit(e, 64),
+                (None, _) if self.shown.points(own).is_some() => self.c().fit(&Expr::Loc(own), 64),
                 (None, _) => self.shown.argument(*r),
             }
         });
@@ -541,11 +592,17 @@ impl Places for Writer<'_> {
         self.shown.name(l)
     }
 
+    fn points(&self, l: Loc) -> bool {
+        self.shown.points(l).is_some()
+    }
+
+    fn given(&self, l: Loc) -> bool {
+        self.shown.given(l)
+    }
+
     fn item(&self, bytes: u8, addr: &Expr) -> Option<(String, Expr)> {
-        let (r, index) = element(addr, bytes, self.f.abi)?;
-        let at = self.f.abi.args().iter().position(|a| *a == r)?;
-        let kind = self.shown.shape.arguments.get(at)?;
-        (*kind == Kind::Pointer(bytes)).then(|| (self.shown.name(Loc::Reg(r)), index))
+        let (l, index) = self.shown.element(bytes, addr)?;
+        Some((self.shown.name(l), index))
     }
 }
 
@@ -631,6 +688,9 @@ mod tests {
             ("zx64(~(rdi[7:0]))", "(u8)~dil"),
             ("zx64(rdi[31:0] >>s 3)", "(u32)((i32)edi >> 3)"),
             ("ite(rdi <s 0x80000000, 1, 2)", "(i64)rdi < 2147483648 ? 1 : 2"),
+            ("ite(5 <u rdi, 1, 2)", "rdi > 5 ? 1 : 2"),
+            ("ite(5 <=s rdi[31:0], 1, 2)", "(i32)edi >= 5 ? 1 : 2"),
+            ("ite(rsi == mem64[rdi], 1, 2)", "*rdi == rsi ? 1 : 2"),
             ("ite((rdi & 4) == 0, 1, 2)", "(rdi & 4) == 0 ? 1 : 2"),
         ] {
             let text = c(&format!("bb0: rax = {e} {RET}"));
@@ -710,8 +770,79 @@ mod tests {
              bb3: rax = 0 {RET}
              bb4: rax = t0:64 {RET}"
         ));
-        assert!(text.contains("for (;;) {") && !text.contains("goto"), "{text}");
+        assert!(text.contains("} while (v0 != 0x63);") && !text.contains("goto"), "{text}");
         assert_eq!(text.matches("return").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn an_argument_that_is_kept_over_a_call() {
+        let text = c(&format!(
+            "bb0: t0:32 = rsi[31:0] t1:64 = rdi rdi = 1 rsi = 2 call 0x2000 then bb1
+             bb1: rax = zx64(rax[31:0] + t0:32) mem32[t1:64 + 4] = 7 {RET}"
+        ));
+        assert!(text.contains("u32 f(u32 *rdi, u32 esi)") && !text.contains("v0"), "{text}");
+        assert!(text.contains("sub_2000(1, 2)") && text.contains("rdi[1] = 7;"), "{text}");
+        assert!(text.contains("return eax + esi;"), "{text}");
+    }
+
+    #[test]
+    fn a_pointer_that_walks() {
+        let text = c(&format!(
+            "bb0: t0:64 = rdi t1:32 = 0 goto bb1
+             bb1: t1:32 = t1:32 + mem32[t0:64] t0:64 = t0:64 + 4 if t0:64 != rdi + 40 goto bb1 else bb2
+             bb2: rax = zx64(t1:32) {RET}"
+        ));
+        assert_eq!(
+            text,
+            "u32 f(u32 *rdi)
+{
+    u32 v1;
+    u32 *v0;
+
+    v0 = rdi;
+    v1 = 0;
+    do {
+        v1 += *v0;
+        v0++;
+    } while (v0 != rdi + 10);
+    return v1;
+}
+"
+        );
+        // As soon as one is used as a number, it is one.
+        let text = c(&format!(
+            "bb0: t0:64 = rdi goto bb1
+             bb1: t0:64 = t0:64 + 4 if mem32[t0:64] != 0 goto bb1 else bb2
+             bb2: rax = t0:64 * 3 {RET}"
+        ));
+        assert!(text.contains("*(u32 *)v0") && text.contains("return v0 * 3;"), "{text}");
+    }
+
+    #[test]
+    fn a_loop_of_several_blocks() {
+        let text = c(&format!(
+            "bb0: t0:64 = 1 goto bb1
+             bb1: if mem32[rdi + t0:64 * 4] <s 5 goto bb2 else bb3
+             bb2: mem32[rdi + t0:64 * 4] = 5 goto bb3
+             bb3: t0:64 = t0:64 + 1 if rsi == t0:64 goto bb4 else bb1
+             bb4: {RET}"
+        ));
+        assert_eq!(
+            text,
+            "void f(u32 *rdi, u64 rsi)
+{
+    u64 v0;
+
+    v0 = 1;
+    do {
+        if ((i32)rdi[v0] < 5) {
+            rdi[v0] = 5;
+        }
+        v0++;
+    } while (v0 != rsi);
+}
+"
+        );
     }
 
     /// Every statement of the function is in the text exactly once, whatever the graph looks like.
