@@ -64,6 +64,8 @@ pub struct Block {
     pub after: Vec<V>,
     /// The joins at the start, as variable and value.
     pub joins: Vec<(usize, V)>,
+    /// What is read from memory here.
+    pub reads: Vec<V>,
 }
 
 pub struct Ssa {
@@ -82,6 +84,8 @@ struct Run<'a> {
     index: HashMap<Var, usize>,
     parts: BTreeMap<i64, usize>,
     widths: &'a Widths,
+    /// What the block that is run now has read.
+    reads: Vec<V>,
 }
 
 /// Facts: conditions whose value is known in a block.
@@ -150,7 +154,7 @@ pub fn build(f: &Function, g: &mut Graph, frame: &Frame, keep_arguments: bool, w
     g.private_frame = frame.private;
     g.home = home(f.abi, 0).map_or(0, |h| h.1);
     let keep = if keep_arguments { frame.lowest_call } else { None };
-    let mut run = Run { f, g, frame, keep, vars, index, parts, widths };
+    let mut run = Run { f, g, frame, keep, vars, index, parts, widths, reads: Vec::new() };
     let blocks = run.fixpoint()?;
     Some(Ssa { index: run.index, blocks })
 }
@@ -228,7 +232,7 @@ impl Run<'_> {
     }
 
     fn eval(&mut self, e: &Expr, s: &[V]) -> V {
-        let (index, parts) = (&self.index, &self.parts);
+        let (index, parts, reads) = (&self.index, &self.parts, &mut self.reads);
         let mut load = |g: &mut Graph, bytes: u8, addr: V| {
             if let Some(own) = parts_of(g, parts, addr, bytes) {
                 let values = own.iter().map(|p| s[index[&Var::Part(*p)]]);
@@ -236,7 +240,11 @@ impl Run<'_> {
                     return v;
                 }
             }
-            g.load(bytes, addr, s[index[&Var::Memory]])
+            let v = g.load(bytes, addr, s[index[&Var::Memory]]);
+            if let Node::Load(..) = g.node(v) {
+                reads.push(v);
+            }
+            v
         };
         self.g.read(e, &mut |_, l| s[index[&Var::Loc(l)]], &mut load)
     }
@@ -244,6 +252,7 @@ impl Run<'_> {
     /// Runs a block on the values at its start.
     fn block(&mut self, i: usize, mut s: Vec<V>, facts: &Facts) -> Block {
         let f = self.f;
+        self.reads.clear();
         let mem = self.index[&Var::Memory];
         let mut memory = vec![s[mem]];
         let mut effects = Vec::new();
@@ -323,7 +332,7 @@ impl Run<'_> {
             None => End::Trap(0),
         };
         let after = after.unwrap_or_else(|| s.clone());
-        Block { memory, effects, end, out: s, after, joins: Vec::new() }
+        Block { memory, effects, end, out: s, after, joins: Vec::new(), reads: std::mem::take(&mut self.reads) }
     }
 
     fn decided(&mut self, c: V, facts: &Facts) -> Option<bool> {

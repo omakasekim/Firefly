@@ -483,6 +483,21 @@ fn a_test_before_a_load_stays_before_it() {
     assert!(!first.contains("mem32"), "{g}");
 }
 
+/// What is read before a loop is not read in each round or after it instead.
+#[test]
+fn memory_is_read_when_the_function_reads_it() {
+    let f = function(
+        "bb0: t0:32 = mem32[rsi] t1:32 = mem32[rsi + 4] rax = 0 rcx = 0 goto bb1
+         bb1: rax = rax + (zx64(t0:32) ^ rcx) rcx = rcx + 1 if rcx == zx64(rdx[31:0]) goto bb2 else bb1
+         bb2: rax = rax ^ zx64(t1:32) rcx = mem64[rsi + 8] rax = rax + rcx rsp = rsp + 8 ret mem64[rsp - 8]",
+    );
+    let o = simplify(&f, &Options::default(), &mut Nobody).unwrap().function;
+    same(&f, &o);
+    let reads = |b: &Block| b.stmts.iter().map(ToString::to_string).filter(|s| s.contains("mem32[rsi")).count();
+    assert_eq!((reads(&o.blocks[0]), o.to_string().matches("mem32[rsi").count()), (2, 2), "{o}");
+    assert!(!o.blocks[0].stmts.iter().any(|s| s.to_string().contains("rsi + 8]")), "{o}");
+}
+
 /// What lies below rsp at a call belongs to the callee: the return address of a tail call is read before it.
 #[test]
 fn the_return_address_of_a_tail_call() {

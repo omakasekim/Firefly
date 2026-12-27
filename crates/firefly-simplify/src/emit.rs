@@ -53,6 +53,8 @@ struct Emit<'a> {
     thin: HashMap<V, Width>,
     /// The values that get their name at a place, in order.
     at: BTreeMap<Place, Vec<V>>,
+    /// The blocks in which the function itself reads a value from memory.
+    read_in: HashMap<V, Vec<usize>>,
     next: u32,
 }
 
@@ -107,6 +109,7 @@ pub fn emit(f: &Function, g: &mut Graph, ssa: &Ssa, frame: &Frame, options: &Opt
         names: HashMap::new(),
         thin: HashMap::new(),
         at: BTreeMap::new(),
+        read_in: HashMap::new(),
         next: 0,
     };
     e.prepare();
@@ -510,6 +513,37 @@ impl Emit<'_> {
         }
     }
 
+    /// Whether a loop begins between where the function reads `v` from memory and block `b`. Memory is not read in or
+    /// after a loop if the function has read it before: it would be read in each round, or at a time at which the function
+    /// may not use it any more.
+    fn late(&self, v: V, b: usize) -> bool {
+        const FAR: usize = 100;
+        let Some(made) = self.read_in.get(&v) else { return false };
+        let (mut seen, mut work) = (HashSet::from([b]), vec![b]);
+        while let Some(b) = work.pop() {
+            if made.contains(&b) {
+                continue;
+            }
+            if seen.len() > FAR || self.preds[b].iter().any(|p| self.rank[*p] >= self.rank[b]) {
+                return true;
+            }
+            work.extend(self.preds[b].iter().filter(|p| seen.insert(**p)));
+        }
+        false
+    }
+
+    /// Where the function itself reads the load `v`, on every way to block `b`.
+    fn made(&self, v: V, mut b: usize) -> Option<Place> {
+        let made = self.read_in.get(&v)?;
+        while !made.contains(&b) {
+            if b == 0 {
+                return None;
+            }
+            b = self.dominator[b];
+        }
+        self.climb(v, (b, self.end_of(b)))
+    }
+
     /// Whether a value that is written so many times is easier to read as a temporary.
     fn worth_a_name(&self, v: V, times: u32) -> bool {
         let cost = self.g.cost(v);
@@ -522,6 +556,14 @@ impl Emit<'_> {
         let mut uses: BTreeMap<V, Vec<Place>> = BTreeMap::new();
         let mut count: HashMap<V, u32> = HashMap::new();
         let mut roots = self.roots();
+        for b in self.order.clone() {
+            for v in self.block(b).reads.clone() {
+                let short = self.short.get(&v).copied().filter(|s| *s != v);
+                for v in [v].into_iter().chain(short) {
+                    self.read_in.entry(v).or_default().push(b);
+                }
+            }
+        }
         // What is in its register already is not written.
         roots.retain(|(v, p, l)| l.is_none_or(|l| self.hold_at(*p).get(&l) != Some(v)));
         let mut roots: Vec<(V, Place)> = roots.into_iter().map(|r| (r.0, r.1)).collect();
@@ -572,11 +614,11 @@ impl Emit<'_> {
                     }
                 }
                 Node::Load(..) => {
-                    let mut p = self.meet(&places);
-                    if self.worth_a_name(v, count[&v]) || !places.iter().all(|p| self.g.loads_same(v, self.memory(*p)))
-                    {
-                        p = self.climb(v, p)?;
-                        place = Some(p);
+                    let here = |p: &Place| self.g.loads_same(v, self.memory(*p)) && !self.late(v, p.0);
+                    if self.worth_a_name(v, count[&v]) || !places.iter().all(here) {
+                        let p = self.climb(v, self.meet(&places))?;
+                        let before = if self.late(v, p.0) { self.made(v, p.0) } else { None };
+                        place = Some(before.unwrap_or(p));
                     }
                 }
                 _ => {
