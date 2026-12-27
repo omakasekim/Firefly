@@ -20,17 +20,21 @@ STATE = 128 + 8 + 256 + SIZE
 def main(source, target):
     data = open(source, "rb").read()
     out = open(target, "wb")
-    uc = Uc(UC_ARCH_X86, UC_MODE_64)
-    uc.ctl_set_cpu_model(x.UC_CPU_X86_MAX if hasattr(x, "UC_CPU_X86_MAX") else x.UC_CPU_X86_EPYC_ROME)
-    uc.mem_map(CODE, 0x2000, UC_PROT_ALL)
-    uc.mem_map(MEM - 0x10000, 0x20000)
     trap = [None]
 
     def interrupt(uc, number, _):
         trap[0] = number
         uc.emu_stop()
 
-    uc.hook_add(UC_HOOK_INTR, interrupt)
+    def machine():
+        uc = Uc(UC_ARCH_X86, UC_MODE_64)
+        uc.ctl_set_cpu_model(x.UC_CPU_X86_EPYC_ROME)
+        uc.mem_map(CODE, 0x2000, UC_PROT_ALL)
+        uc.mem_map(MEM - 0x10000, 0x20000)
+        uc.hook_add(UC_HOOK_INTR, interrupt)
+        return uc
+
+    uc = machine()
     regs = GPR + [x.UC_X86_REG_EFLAGS] + XMM
     at = 0
     while at < len(data):
@@ -64,6 +68,10 @@ def main(source, target):
             for v in values[17:]:
                 out.write(v.to_bytes(16, "little"))
             out.write(uc.mem_read(MEM, SIZE))
+            if status != 256:
+                # It would take the next exception for one inside the handler of this one.
+                uc = machine()
+                uc.mem_write(CODE, code + b"\xf4" * (32 - length))
 
 
 main(sys.argv[1], sys.argv[2])

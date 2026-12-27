@@ -1344,6 +1344,9 @@ impl B<'_> {
             }
             Movzx | Movsx | Movsxd => {
                 let w = self.width(0)?;
+                if i.mnemonic() == Movsxd && w != 64 {
+                    return Err("movsxd to less than 64 bits, on which implementations differ".into());
+                }
                 let v = self.read(1, w)?;
                 let v = if i.mnemonic() == Movzx { zx(w, &v) } else { sx(w, &v) };
                 self.write(0, &v)
@@ -1472,6 +1475,17 @@ impl B<'_> {
             }
             Cmpxchg => {
                 let w = self.width(0)?;
+                // The manuals leave open which upper halves a 32-bit one clears, and implementations differ.
+                if w == 32 {
+                    if !self.is_mem(0) {
+                        return Err("a 32-bit cmpxchg of registers, on which implementations differ".into());
+                    }
+                    let cond = eq(&ext(63, 32, &reg(0)), &c(32, 0));
+                    self.needs.push(Need {
+                        cond,
+                        what: "the upper half of rax may not be 0, on which implementations of cmpxchg differ",
+                    });
+                }
                 let old = self.read(0, w)?;
                 let old = self.t(old);
                 let new = self.read(1, w)?;
@@ -1537,6 +1551,9 @@ impl B<'_> {
                 self.write(0, &r)
             }
             Bextr | Bzhi => {
+                if i.op2_kind() != OpKind::Register {
+                    return Err("the AMD form of bextr".into());
+                }
                 let w = self.width(0)?;
                 let (a, k) = (self.read(1, w)?, self.read(2, w)?);
                 let low = zx(w, &ext(7, 0, &k));
@@ -1738,6 +1755,9 @@ impl B<'_> {
                 Ok(())
             }
             Ret => {
+                if i.op_count() == 1 && i.immediate16() > 0x7fff {
+                    return Err("a return that drops 32 KiB or more, on which implementations differ".into());
+                }
                 if !matches!(i.code(), iced_x86::Code::Retnq | iced_x86::Code::Retnq_imm16) {
                     return Err(unknown());
                 }

@@ -41,6 +41,41 @@ pub enum Kind {
     Other,
 }
 
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Format::Elf => "ELF",
+            Format::MachO => "Mach-O",
+            Format::Pe => "PE",
+            Format::Raw => "raw",
+        })
+    }
+}
+
+impl fmt::Display for Arch {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Arch::X86_64 => f.write_str("x86-64"),
+            Arch::X86 => f.write_str("x86"),
+            Arch::Arm64 => f.write_str("arm64"),
+            Arch::Other(n) => write!(f, "machine {n:#x}"),
+        }
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Kind::Executable => "executable",
+            Kind::Library => "library",
+            Kind::Object => "object file",
+            Kind::Driver => "driver",
+            Kind::Raw => "code",
+            Kind::Other => "file",
+        })
+    }
+}
+
 /// A range of memory the loader fills.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Segment {
@@ -118,6 +153,19 @@ pub enum How {
     Call,
     /// `.init_array`, TLS callbacks.
     Init,
+}
+
+impl fmt::Display for How {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            How::Symbol => "symbol",
+            How::Export => "export",
+            How::Entry => "entry",
+            How::Unwind => "unwind table",
+            How::Call => "call",
+            How::Init => "initialiser",
+        })
+    }
 }
 
 /// What the loader writes over the bytes of the file.

@@ -1,0 +1,1359 @@
+{
+ "samples": [
+  {
+   "file": "plain-O0.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O0",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O1.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O2.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O2",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O3.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O3",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O0.macho",
+   "format": "macho",
+   "source": "src/functions.c",
+   "optimisation": "O0",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O1.macho",
+   "format": "macho",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O2.macho",
+   "format": "macho",
+   "source": "src/functions.c",
+   "optimisation": "O2",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O3.macho",
+   "format": "macho",
+   "source": "src/functions.c",
+   "optimisation": "O3",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O0.exe",
+   "format": "pe",
+   "source": "src/functions.c",
+   "optimisation": "O0",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O1.exe",
+   "format": "pe",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O2.exe",
+   "format": "pe",
+   "source": "src/functions.c",
+   "optimisation": "O2",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "plain-O3.exe",
+   "format": "pe",
+   "source": "src/functions.c",
+   "optimisation": "O3",
+   "passes": [],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {},
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {},
+    "find": {},
+    "license_check": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "mba.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "mba"
+   ],
+   "functions": {
+    "gcd": {},
+    "mix": {
+     "mba": 7
+    },
+    "clamp": {},
+    "classify": {
+     "mba": 2
+    },
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {
+     "mba": 1
+    },
+    "ror13": {
+     "mba": 1
+    },
+    "adler": {
+     "mba": 5
+    },
+    "crc": {
+     "mba": 3
+    },
+    "decode": {},
+    "tea": {
+     "mba": 10
+    },
+    "sort": {},
+    "find": {
+     "mba": 1
+    },
+    "license_check": {
+     "mba": 2
+    },
+    "self_test": {
+     "mba": 1
+    }
+   }
+  },
+  {
+   "file": "opaque.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "opaque"
+   ],
+   "functions": {
+    "gcd": {
+     "opaque": 4
+    },
+    "mix": {
+     "opaque": 5
+    },
+    "clamp": {
+     "opaque": 1
+    },
+    "classify": {
+     "opaque": 9
+    },
+    "count_bits": {
+     "opaque": 2
+    },
+    "length": {
+     "opaque": 3
+    },
+    "fnv1a": {
+     "opaque": 2
+    },
+    "ror13": {
+     "opaque": 3
+    },
+    "adler": {
+     "opaque": 10
+    },
+    "crc": {
+     "opaque": 9
+    },
+    "decode": {},
+    "tea": {
+     "opaque": 11
+    },
+    "sort": {
+     "opaque": 2
+    },
+    "find": {
+     "opaque": 4
+    },
+    "license_check": {
+     "opaque": 8
+    },
+    "self_test": {
+     "opaque": 39
+    }
+   }
+  },
+  {
+   "file": "junk.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "junk"
+   ],
+   "functions": {
+    "gcd": {
+     "junk": 5
+    },
+    "mix": {
+     "junk": 9
+    },
+    "clamp": {
+     "junk": 1
+    },
+    "classify": {
+     "junk": 11
+    },
+    "count_bits": {
+     "junk": 3
+    },
+    "length": {
+     "junk": 1
+    },
+    "fnv1a": {
+     "junk": 2
+    },
+    "ror13": {
+     "junk": 4
+    },
+    "adler": {
+     "junk": 7
+    },
+    "crc": {
+     "junk": 7
+    },
+    "decode": {
+     "junk": 3
+    },
+    "tea": {
+     "junk": 14
+    },
+    "sort": {
+     "junk": 6
+    },
+    "find": {
+     "junk": 4
+    },
+    "license_check": {
+     "junk": 6
+    },
+    "self_test": {
+     "junk": 57
+    }
+   }
+  },
+  {
+   "file": "flatten.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "flatten"
+   ],
+   "functions": {
+    "gcd": {
+     "flatten": 4
+    },
+    "mix": {},
+    "clamp": {},
+    "classify": {
+     "flatten": 17
+    },
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {
+     "flatten": 4
+    },
+    "ror13": {
+     "flatten": 4
+    },
+    "adler": {
+     "flatten": 4
+    },
+    "crc": {
+     "flatten": 6
+    },
+    "decode": {
+     "flatten": 3
+    },
+    "tea": {},
+    "sort": {
+     "flatten": 7
+    },
+    "find": {
+     "flatten": 8
+    },
+    "license_check": {},
+    "self_test": {
+     "flatten": 35
+    }
+   }
+  },
+  {
+   "file": "table.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "table"
+   ],
+   "functions": {
+    "gcd": {
+     "table": 4
+    },
+    "mix": {},
+    "clamp": {},
+    "classify": {
+     "table": 17
+    },
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {
+     "table": 4
+    },
+    "ror13": {
+     "table": 4
+    },
+    "adler": {
+     "table": 4
+    },
+    "crc": {
+     "table": 6
+    },
+    "decode": {
+     "table": 3
+    },
+    "tea": {},
+    "sort": {
+     "table": 7
+    },
+    "find": {
+     "table": 8
+    },
+    "license_check": {},
+    "self_test": {
+     "table": 35
+    }
+   }
+  },
+  {
+   "file": "pushret.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "pushret"
+   ],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {
+     "pushret": 3
+    },
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {},
+    "ror13": {},
+    "adler": {},
+    "crc": {},
+    "decode": {},
+    "tea": {},
+    "sort": {
+     "pushret": 2
+    },
+    "find": {
+     "pushret": 1
+    },
+    "license_check": {},
+    "self_test": {
+     "pushret": 1
+    }
+   }
+  },
+  {
+   "file": "overlap.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "overlap"
+   ],
+   "functions": {
+    "gcd": {
+     "overlap": 2
+    },
+    "mix": {
+     "overlap": 6
+    },
+    "clamp": {
+     "overlap": 2
+    },
+    "classify": {
+     "overlap": 3
+    },
+    "count_bits": {
+     "overlap": 1
+    },
+    "length": {
+     "overlap": 1
+    },
+    "fnv1a": {
+     "overlap": 1
+    },
+    "ror13": {
+     "overlap": 3
+    },
+    "adler": {
+     "overlap": 8
+    },
+    "crc": {
+     "overlap": 5
+    },
+    "decode": {
+     "overlap": 3
+    },
+    "tea": {
+     "overlap": 6
+    },
+    "sort": {
+     "overlap": 1
+    },
+    "find": {
+     "overlap": 4
+    },
+    "license_check": {
+     "overlap": 4
+    },
+    "self_test": {
+     "overlap": 41
+    }
+   }
+  },
+  {
+   "file": "constants.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "constants"
+   ],
+   "functions": {
+    "gcd": {},
+    "mix": {},
+    "clamp": {},
+    "classify": {
+     "constants": 1
+    },
+    "count_bits": {},
+    "length": {},
+    "fnv1a": {
+     "constants": 2
+    },
+    "ror13": {},
+    "adler": {
+     "constants": 3
+    },
+    "crc": {
+     "constants": 2
+    },
+    "decode": {},
+    "tea": {
+     "constants": 2
+    },
+    "sort": {
+     "constants": 1
+    },
+    "find": {
+     "constants": 1
+    },
+    "license_check": {
+     "constants": 2
+    },
+    "self_test": {
+     "constants": 62
+    }
+   }
+  },
+  {
+   "file": "mba-opaque.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O2",
+   "passes": [
+    "mba",
+    "opaque"
+   ],
+   "functions": {
+    "gcd": {
+     "opaque": 3
+    },
+    "mix": {
+     "mba": 7,
+     "opaque": 8
+    },
+    "clamp": {
+     "opaque": 1
+    },
+    "classify": {
+     "mba": 2,
+     "opaque": 17
+    },
+    "count_bits": {},
+    "length": {
+     "opaque": 1
+    },
+    "fnv1a": {
+     "mba": 9,
+     "opaque": 22
+    },
+    "ror13": {
+     "mba": 1,
+     "opaque": 3
+    },
+    "adler": {
+     "mba": 15,
+     "opaque": 39
+    },
+    "crc": {
+     "mba": 18,
+     "opaque": 29
+    },
+    "decode": {
+     "mba": 2,
+     "opaque": 9
+    },
+    "tea": {
+     "mba": 10,
+     "opaque": 24
+    },
+    "sort": {
+     "mba": 4,
+     "opaque": 14
+    },
+    "find": {
+     "mba": 2,
+     "opaque": 5
+    },
+    "license_check": {
+     "mba": 2,
+     "opaque": 6
+    },
+    "self_test": {
+     "mba": 1,
+     "opaque": 52
+    }
+   }
+  },
+  {
+   "file": "all.elf",
+   "format": "elf",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "mba",
+    "opaque",
+    "constants",
+    "flatten",
+    "junk",
+    "pushret",
+    "overlap"
+   ],
+   "functions": {
+    "gcd": {
+     "opaque": 4,
+     "constants": 1,
+     "flatten": 12,
+     "junk": 26,
+     "pushret": 20,
+     "overlap": 49
+    },
+    "mix": {
+     "mba": 7,
+     "opaque": 16,
+     "constants": 6,
+     "flatten": 18,
+     "junk": 94,
+     "pushret": 41,
+     "overlap": 148
+    },
+    "clamp": {
+     "junk": 2,
+     "overlap": 1
+    },
+    "classify": {
+     "mba": 2,
+     "opaque": 11,
+     "constants": 5,
+     "flatten": 35,
+     "junk": 116,
+     "pushret": 65,
+     "overlap": 168
+    },
+    "count_bits": {
+     "opaque": 1,
+     "flatten": 4,
+     "junk": 15,
+     "pushret": 8,
+     "overlap": 19
+    },
+    "length": {
+     "opaque": 4,
+     "flatten": 10,
+     "junk": 27,
+     "pushret": 17,
+     "overlap": 46
+    },
+    "fnv1a": {
+     "mba": 1,
+     "opaque": 6,
+     "constants": 7,
+     "flatten": 12,
+     "junk": 43,
+     "pushret": 23,
+     "overlap": 65
+    },
+    "ror13": {
+     "mba": 1,
+     "opaque": 4,
+     "constants": 2,
+     "flatten": 10,
+     "junk": 28,
+     "pushret": 19,
+     "overlap": 43
+    },
+    "adler": {
+     "mba": 5,
+     "opaque": 17,
+     "constants": 9,
+     "flatten": 20,
+     "junk": 98,
+     "pushret": 49,
+     "overlap": 167
+    },
+    "crc": {
+     "mba": 3,
+     "opaque": 10,
+     "constants": 4,
+     "flatten": 20,
+     "junk": 70,
+     "pushret": 39,
+     "overlap": 106
+    },
+    "decode": {
+     "opaque": 1,
+     "flatten": 5,
+     "junk": 14,
+     "pushret": 10,
+     "overlap": 22
+    },
+    "tea": {
+     "mba": 10,
+     "opaque": 21,
+     "constants": 7,
+     "flatten": 32,
+     "junk": 139,
+     "pushret": 67,
+     "overlap": 216
+    },
+    "sort": {
+     "opaque": 2,
+     "constants": 2,
+     "flatten": 11,
+     "junk": 22,
+     "pushret": 19,
+     "overlap": 33
+    },
+    "find": {
+     "mba": 1,
+     "opaque": 6,
+     "constants": 2,
+     "flatten": 16,
+     "junk": 52,
+     "pushret": 28,
+     "overlap": 76
+    },
+    "license_check": {
+     "mba": 2,
+     "opaque": 8,
+     "constants": 5,
+     "flatten": 8,
+     "junk": 46,
+     "pushret": 23,
+     "overlap": 69
+    },
+    "self_test": {
+     "mba": 1,
+     "opaque": 29,
+     "constants": 75,
+     "flatten": 87,
+     "junk": 313,
+     "pushret": 168,
+     "overlap": 481
+    }
+   }
+  },
+  {
+   "file": "suspect.elf",
+   "format": "elf",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "start_hash": {},
+    "quarter": {},
+    "start_chacha": {},
+    "rc4_start": {},
+    "stack_string": {},
+    "wide_stack_string": {},
+    "resolve": {},
+    "unhide": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "all.macho",
+   "format": "macho",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "mba",
+    "opaque",
+    "constants",
+    "flatten",
+    "junk",
+    "pushret",
+    "overlap"
+   ],
+   "functions": {
+    "gcd": {
+     "opaque": 6,
+     "constants": 2,
+     "flatten": 17,
+     "junk": 49,
+     "pushret": 29,
+     "overlap": 72
+    },
+    "mix": {
+     "mba": 7,
+     "opaque": 13,
+     "constants": 6,
+     "flatten": 16,
+     "junk": 88,
+     "pushret": 32,
+     "overlap": 109
+    },
+    "clamp": {
+     "opaque": 1,
+     "constants": 1,
+     "junk": 4,
+     "pushret": 1,
+     "overlap": 9
+    },
+    "classify": {
+     "mba": 2,
+     "opaque": 9,
+     "constants": 3,
+     "flatten": 25,
+     "junk": 89,
+     "pushret": 51,
+     "overlap": 112
+    },
+    "count_bits": {
+     "opaque": 3,
+     "constants": 1,
+     "flatten": 8,
+     "junk": 28,
+     "pushret": 11,
+     "overlap": 33
+    },
+    "length": {
+     "opaque": 5,
+     "constants": 1,
+     "flatten": 10,
+     "junk": 36,
+     "pushret": 16,
+     "overlap": 56
+    },
+    "fnv1a": {
+     "mba": 1,
+     "opaque": 4,
+     "constants": 4,
+     "flatten": 12,
+     "junk": 35,
+     "pushret": 20,
+     "overlap": 67
+    },
+    "ror13": {
+     "mba": 1,
+     "opaque": 2,
+     "flatten": 4,
+     "junk": 16,
+     "pushret": 8,
+     "overlap": 23
+    },
+    "adler": {
+     "mba": 5,
+     "opaque": 21,
+     "constants": 14,
+     "flatten": 26,
+     "junk": 155,
+     "pushret": 60,
+     "overlap": 203
+    },
+    "crc": {
+     "mba": 3,
+     "opaque": 8,
+     "constants": 7,
+     "flatten": 12,
+     "junk": 46,
+     "pushret": 27,
+     "overlap": 81
+    },
+    "decode": {
+     "opaque": 4,
+     "flatten": 9,
+     "junk": 37,
+     "pushret": 16,
+     "overlap": 51
+    },
+    "tea": {
+     "mba": 10,
+     "opaque": 29,
+     "constants": 12,
+     "flatten": 36,
+     "junk": 167,
+     "pushret": 81,
+     "overlap": 266
+    },
+    "sort": {
+     "opaque": 8,
+     "constants": 4,
+     "flatten": 21,
+     "junk": 76,
+     "pushret": 35,
+     "overlap": 119
+    },
+    "find": {
+     "mba": 1,
+     "opaque": 8,
+     "constants": 4,
+     "flatten": 24,
+     "junk": 55,
+     "pushret": 42,
+     "overlap": 101
+    },
+    "license_check": {
+     "mba": 2,
+     "opaque": 8,
+     "constants": 3,
+     "flatten": 8,
+     "junk": 49,
+     "pushret": 18,
+     "overlap": 66
+    },
+    "self_test": {
+     "mba": 1,
+     "opaque": 36,
+     "constants": 77,
+     "flatten": 105,
+     "junk": 395,
+     "pushret": 198,
+     "overlap": 576
+    }
+   }
+  },
+  {
+   "file": "suspect.macho",
+   "format": "macho",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "start_hash": {},
+    "quarter": {},
+    "start_chacha": {},
+    "rc4_start": {},
+    "stack_string": {},
+    "wide_stack_string": {},
+    "resolve": {},
+    "unhide": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "all.exe",
+   "format": "pe",
+   "source": "src/functions.c",
+   "optimisation": "O1",
+   "passes": [
+    "mba",
+    "opaque",
+    "constants",
+    "flatten",
+    "junk",
+    "pushret",
+    "overlap"
+   ],
+   "functions": {
+    "gcd": {
+     "opaque": 2,
+     "flatten": 7,
+     "junk": 21,
+     "pushret": 10,
+     "overlap": 26
+    },
+    "mix": {
+     "mba": 7,
+     "opaque": 16,
+     "constants": 10,
+     "flatten": 24,
+     "junk": 91,
+     "pushret": 41,
+     "overlap": 146
+    },
+    "clamp": {
+     "opaque": 3,
+     "constants": 1,
+     "flatten": 6,
+     "junk": 25,
+     "pushret": 9,
+     "overlap": 27
+    },
+    "classify": {
+     "mba": 2,
+     "opaque": 16,
+     "constants": 6,
+     "flatten": 41,
+     "junk": 115,
+     "pushret": 77,
+     "overlap": 183
+    },
+    "count_bits": {
+     "opaque": 3,
+     "flatten": 8,
+     "junk": 21,
+     "pushret": 12,
+     "overlap": 38
+    },
+    "length": {
+     "opaque": 2,
+     "flatten": 6,
+     "junk": 12,
+     "pushret": 12,
+     "overlap": 29
+    },
+    "fnv1a": {
+     "mba": 1,
+     "opaque": 5,
+     "constants": 6,
+     "flatten": 12,
+     "junk": 39,
+     "pushret": 16,
+     "overlap": 47
+    },
+    "ror13": {
+     "mba": 1,
+     "opaque": 7,
+     "constants": 2,
+     "flatten": 12,
+     "junk": 48,
+     "pushret": 24,
+     "overlap": 82
+    },
+    "adler": {
+     "mba": 5,
+     "opaque": 12,
+     "constants": 8,
+     "flatten": 16,
+     "junk": 89,
+     "pushret": 36,
+     "overlap": 143
+    },
+    "crc": {
+     "mba": 3,
+     "opaque": 6,
+     "constants": 4,
+     "flatten": 12,
+     "junk": 45,
+     "pushret": 23,
+     "overlap": 74
+    },
+    "decode": {
+     "opaque": 5,
+     "flatten": 13,
+     "junk": 27,
+     "pushret": 22,
+     "overlap": 48
+    },
+    "tea": {
+     "mba": 10,
+     "opaque": 22,
+     "constants": 8,
+     "flatten": 24,
+     "junk": 125,
+     "pushret": 57,
+     "overlap": 182
+    },
+    "sort": {
+     "opaque": 4,
+     "constants": 2,
+     "flatten": 15,
+     "junk": 42,
+     "pushret": 27,
+     "overlap": 57
+    },
+    "find": {
+     "mba": 2,
+     "opaque": 8,
+     "constants": 5,
+     "flatten": 22,
+     "junk": 70,
+     "pushret": 36,
+     "overlap": 100
+    },
+    "license_check": {
+     "mba": 2,
+     "opaque": 8,
+     "constants": 9,
+     "flatten": 14,
+     "junk": 56,
+     "pushret": 27,
+     "overlap": 85
+    },
+    "self_test": {
+     "mba": 1,
+     "opaque": 32,
+     "constants": 70,
+     "flatten": 97,
+     "junk": 316,
+     "pushret": 180,
+     "overlap": 475
+    }
+   }
+  },
+  {
+   "file": "suspect.exe",
+   "format": "pe",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "start_hash": {},
+    "quarter": {},
+    "start_chacha": {},
+    "rc4_start": {},
+    "stack_string": {},
+    "wide_stack_string": {},
+    "resolve": {},
+    "unhide": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "suspect-all.exe",
+   "format": "pe",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [
+    "mba",
+    "opaque",
+    "constants",
+    "flatten",
+    "junk",
+    "pushret",
+    "overlap"
+   ],
+   "functions": {
+    "start_hash": {
+     "opaque": 1,
+     "flatten": 4,
+     "junk": 13,
+     "pushret": 5,
+     "overlap": 23
+    },
+    "quarter": {
+     "mba": 2,
+     "opaque": 8,
+     "constants": 3,
+     "flatten": 12,
+     "junk": 48,
+     "pushret": 18,
+     "overlap": 69
+    },
+    "start_chacha": {
+     "opaque": 1,
+     "junk": 8,
+     "pushret": 1,
+     "overlap": 7
+    },
+    "rc4_start": {
+     "opaque": 7,
+     "constants": 3,
+     "flatten": 18,
+     "junk": 62,
+     "pushret": 32,
+     "overlap": 96
+    },
+    "stack_string": {
+     "opaque": 5,
+     "constants": 2,
+     "junk": 32,
+     "pushret": 3,
+     "overlap": 38
+    },
+    "wide_stack_string": {
+     "opaque": 1,
+     "junk": 5,
+     "pushret": 1,
+     "overlap": 7
+    },
+    "resolve": {
+     "opaque": 3,
+     "constants": 4,
+     "flatten": 12,
+     "junk": 32,
+     "pushret": 13,
+     "overlap": 38
+    },
+    "unhide": {
+     "opaque": 1,
+     "flatten": 4,
+     "junk": 13,
+     "pushret": 6,
+     "overlap": 19
+    },
+    "self_test": {
+     "mba": 3,
+     "opaque": 18,
+     "constants": 15,
+     "flatten": 31,
+     "junk": 134,
+     "pushret": 67,
+     "overlap": 208
+    }
+   }
+  }
+ ]
+}

@@ -188,6 +188,17 @@ pub fn lift(image: &Image, addr: u64, limits: &Limits) -> Result<Lifted, Refusal
 
 /// The nodes that can be reached, with their final form.
 pub(crate) fn nodes(x: &mut Explorer, addr: u64) -> Result<BTreeMap<Key, Node>, Refusal> {
+    // A jump may ask for the index of a load in a node that is already written.
+    loop {
+        let kept = x.kept.len();
+        let nodes = write(x, addr)?;
+        if x.kept.len() == kept {
+            return Ok(nodes);
+        }
+    }
+}
+
+fn write(x: &mut Explorer, addr: u64) -> Result<BTreeMap<Key, Node>, Refusal> {
     // What the exploration noted on the way may not hold in the end.
     x.used = explore::Used::default();
     x.holes.clear();
@@ -214,20 +225,26 @@ fn build(image: &Image, addr: u64, mut x: Explorer) -> Result<Lifted, Refusal> {
     // The entry first, then by address.
     let first = Key::At(addr, 0);
     let mut number: BTreeMap<Key, usize> = BTreeMap::new();
+    // The auxiliary carry flag is nobody's to rely on at the entry and after a call.
+    let af = x.want_af;
+    let arbitrary = || vec![Stmt::Havoc(insn::AF)];
     for k in std::iter::once(&first).chain(nodes.keys().filter(|k| **k != first)) {
-        number.insert(*k, number.len());
+        number.insert(*k, number.len() + usize::from(af));
     }
     let mut keys: Vec<(&Key, &usize)> = number.iter().collect();
     keys.sort_by_key(|k| k.1);
     // Blocks without a place in the program come behind: the ends of tail calls and of switches.
     let mut extra: Vec<Block> = Vec::new();
-    let base = number.len();
+    let base = number.len() + usize::from(af);
     let stray = nodes.values().any(|n| matches!(n.out, Out::Switch(..))).then(|| {
         extra.push(Block { addr: None, stmts: vec![], term: Some(Term::Trap(TRAP_HOLE)) });
         base
     });
     let mut last_tmp = u32::MAX;
     let mut blocks = Vec::new();
+    if af {
+        blocks.push(Block { addr: None, stmts: arbitrary(), term: Some(Term::Goto(1)) });
+    }
     for (k, _) in keys {
         let n = &nodes[k];
         let mut stmts = n.stmts.clone();
@@ -249,6 +266,9 @@ fn build(image: &Image, addr: u64, mut x: Explorer) -> Result<Lifted, Refusal> {
             stmts.push(Stmt::Set(Loc::Reg(RSP), Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, 8))));
             extra.push(Block { addr: None, stmts: vec![], term: Some(Term::Ret(Expr::Loc(back))) });
             Term::Call(target, base + extra.len() - 1)
+        } else if let (true, Out::Call(e, to)) = (af, &n.out) {
+            extra.push(Block { addr: None, stmts: arbitrary(), term: Some(Term::Goto(number[to])) });
+            Term::Call(e.clone(), base + extra.len() - 1)
         } else if *k == Key::Gone {
             Term::Trap(TRAP_GONE)
         } else {

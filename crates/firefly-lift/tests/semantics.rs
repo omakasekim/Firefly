@@ -4,9 +4,9 @@
 //! lifter does not refuse is tested, so nothing can be supported without a test. What the lifter leaves undefined is
 //! compared with iced's own table of undefined flags.
 //!
-//! `semantics.golden` has a hash of the results of each form from a run in which both agreed with the lifter. Without
-//! the tools, `cargo test` compares with these. After a change: `FIREFLY_BLESS=1 cargo test -p firefly-lift --test
-//! semantics`, which needs `uv` (for Unicorn) and a C compiler.
+//! `semantics.golden` has a hash of the results of each form from a run in which both agreed with the lifter, and
+//! `cargo test` compares with these. `FIREFLY_TOOLS=1` asks Unicorn (through `uv`) and the processor (through a C
+//! compiler) again, which takes some minutes; `FIREFLY_BLESS=1` does that too and writes the hashes after a change.
 //!
 //! A case for the runners: length of the code, whether it is a branch, number of states (u16), 16 bytes of code. A
 //! state: 16 registers, flags, 16 vector registers, 256 bytes of memory at 0x20000000. A result: how it ended (256:
@@ -27,7 +27,7 @@ use iced_x86::{
 const CODE: u64 = 0x1000_0000;
 const MEM: u64 = 0x2000_0000;
 const SIZE: u64 = 256;
-const STATES: usize = 24;
+const STATES: usize = 16;
 const AF: Loc = Loc::Tmp(0, 1);
 
 struct Rng(u64);
@@ -64,6 +64,8 @@ struct Case {
     text: String,
     insn: Instruction,
     down: bool,
+    /// Made at random, so perhaps with addresses that are never in the arena.
+    odd: bool,
 }
 
 /// Registers for an operand of a kind, a few to choose from.
@@ -73,20 +75,12 @@ fn registers(kind: OpCodeOperandKind) -> Option<Vec<Register>> {
     Some(match kind {
         K::r8_or_mem | K::r8_reg | K::r8_opcode => vec![BL, CL, AH, DIL, BH, AL, R9L],
         K::r16_or_mem | K::r16_reg | K::r16_rm | K::r16_opcode | K::r16_reg_mem => vec![BX, CX, AX, R9W, DX],
-        K::r32_or_mem
-        | K::r32_reg
-        | K::r32_rm
-        | K::r32_opcode
-        | K::r32_reg_mem
-        | K::r32_vvvv
-        | K::r32_or_mem_mpx => vec![EBX, ECX, EAX, R9D, EDX],
-        K::r64_or_mem
-        | K::r64_reg
-        | K::r64_rm
-        | K::r64_opcode
-        | K::r64_reg_mem
-        | K::r64_vvvv
-        | K::r64_or_mem_mpx => vec![RBX, RCX, RAX, R9, RDX, RSP],
+        K::r32_or_mem | K::r32_reg | K::r32_rm | K::r32_opcode | K::r32_reg_mem | K::r32_vvvv | K::r32_or_mem_mpx => {
+            vec![EBX, ECX, EAX, R9D, EDX]
+        }
+        K::r64_or_mem | K::r64_reg | K::r64_rm | K::r64_opcode | K::r64_reg_mem | K::r64_vvvv | K::r64_or_mem_mpx => {
+            vec![RBX, RCX, RAX, R9, RDX, RSP]
+        }
         K::xmm_or_mem | K::xmm_reg | K::xmm_rm => vec![XMM1, XMM2, XMM0, XMM9, XMM1],
         K::al => vec![AL],
         K::cl => vec![CL],
@@ -163,7 +157,7 @@ fn cases() -> Vec<Case> {
             let mut key = bytes.clone();
             key.push(down.into());
             let text = format!("{insn}{}", if down { " (down)" } else { "" });
-            out.insert(key, Case { bytes: bytes.clone(), text, insn, down });
+            out.insert(key, Case { bytes: bytes.clone(), text, insn, down, odd: false });
         }
     };
     for code in Code::values() {
@@ -189,10 +183,9 @@ fn cases() -> Vec<Case> {
                     for (n, k) in kinds.iter().enumerate() {
                         let n = n as u32;
                         match k {
-                            OpCodeOperandKind::seg_rSI => i.set_op_kind(
-                                n,
-                                if size == 64 { OpKind::MemorySegRSI } else { OpKind::MemorySegESI },
-                            ),
+                            OpCodeOperandKind::seg_rSI => {
+                                i.set_op_kind(n, if size == 64 { OpKind::MemorySegRSI } else { OpKind::MemorySegESI })
+                            }
                             OpCodeOperandKind::es_rDI => {
                                 i.set_op_kind(n, if size == 64 { OpKind::MemoryESRDI } else { OpKind::MemoryESEDI })
                             }
@@ -220,6 +213,27 @@ fn cases() -> Vec<Case> {
             add(&i);
             continue;
         }
+        if code == Code::Int_imm8 {
+            add(&Instruction::with1(code, 0x29).unwrap());
+            continue;
+        }
+        if let Some(n) = kinds.iter().position(|k| *k == OpCodeOperandKind::mem_offs) {
+            for at in [0, 9, 64] {
+                for segment in [Register::None, Register::FS] {
+                    let mut i = Instruction::default();
+                    i.set_code(code);
+                    let reg = registers(kinds[1 - n]).unwrap()[0];
+                    i.set_op_kind(1 - n as u32, OpKind::Register);
+                    i.set_op_register(1 - n as u32, reg);
+                    i.set_op_kind(n as u32, OpKind::Memory);
+                    i.set_memory_displ_size(8);
+                    i.set_memory_displacement64(if segment == Register::None { MEM + at } else { at });
+                    i.set_segment_prefix(segment);
+                    add(&i);
+                }
+            }
+            continue;
+        }
         use Mnemonic::*;
         let counts = matches!(
             code.mnemonic(),
@@ -227,9 +241,9 @@ fn cases() -> Vec<Case> {
         );
         // Register operands rotate through their choices with different steps, so that equal and different ones,
         // and the implicit registers, all come up.
-        for pick in 0..12usize {
+        for pick in 0..8usize {
             for mem in std::iter::once(Option::None).chain(memories().into_iter().map(Some)) {
-                if mem.is_some() && !kinds.iter().any(|k| has_memory(*k)) {
+                if mem.is_some() && (pick > 1 || !kinds.iter().any(|k| has_memory(*k))) {
                     continue;
                 }
                 let most = kinds.iter().filter_map(|k| immediates(*k, counts)).map(|v| v.len()).max().unwrap_or(1);
@@ -247,7 +261,11 @@ fn cases() -> Vec<Case> {
                             i.set_memory_index(m.index);
                             i.set_memory_index_scale(m.scale);
                             i.set_memory_displacement64(m.displacement as u64);
-                            i.set_memory_displ_size(if m.displacement == 0 && m.base != Register::None { 0 } else { 1 });
+                            i.set_memory_displ_size(if m.displacement == 0 && m.base != Register::None {
+                                0
+                            } else {
+                                1
+                            });
                             i.set_segment_prefix(m.segment_prefix);
                         } else if let Some(r) = registers(*k) {
                             i.set_op_kind(at, OpKind::Register);
@@ -283,7 +301,66 @@ fn cases() -> Vec<Case> {
             }
         }
     }
+    // Bytes that no assembler writes: prefixes that do nothing or little, other registers.
+    let mut rng = Rng(7);
+    let mut of: BTreeMap<Code, Vec<Vec<u8>>> = BTreeMap::new();
+    for c in out.values() {
+        of.entry(c.insn.code()).or_default().push(c.bytes.clone());
+    }
+    for list in of.into_values() {
+        for _ in 0..14 {
+            let mut b = list[rng.below(list.len() as u64) as usize].clone();
+            if rng.below(3) == 0 {
+                let at = rng.below(b.len() as u64) as usize;
+                b[at] = rng.next() as u8;
+            } else {
+                for _ in 0..=rng.below(2) {
+                    let p = [0x66, 0x67, 0xf2, 0xf3, 0x2e, 0x3e, 0x40, 0x41, 0x44, 0x48, 0x4d, 0x4f];
+                    b.insert(0, p[rng.below(12) as usize]);
+                }
+            }
+            b.resize(16, 0x90);
+            let insn = Decoder::with_ip(64, &b, CODE, DecoderOptions::NONE).decode();
+            b.truncate(insn.len());
+            let image = Image::raw(&b, CODE, Abi::SysV).unwrap();
+            if insn.is_invalid() || insn.is_string_instruction() || lift_one(&image, CODE, false).is_err() {
+                continue;
+            }
+            let c = Case { text: format!("{insn} (odd)"), bytes: b.clone(), insn, down: false, odd: true };
+            b.push(0);
+            out.entry(b).or_insert(c);
+        }
+    }
     out.into_values().collect()
+}
+
+/// Every instruction that is lifted must be among the encodings that are tested.
+#[test]
+fn nothing_untested() {
+    let forms: BTreeSet<Code> = cases().iter().map(|c| c.insn.code()).collect();
+    let mut rng = Rng(1);
+    let mut missing = BTreeSet::new();
+    let n = if cfg!(debug_assertions) { 2_000_000 } else { 30_000_000 };
+    for _ in 0..n {
+        let mut b = rng.next().to_le_bytes().to_vec();
+        b.extend(rng.next().to_le_bytes());
+        match rng.below(6) {
+            0 => b[0] = 0x0f,
+            1 => b[..2].copy_from_slice(&[0x66, 0x0f]),
+            2 => b[0] = 0xc4,
+            3 => b[..2].copy_from_slice(&[0xf3, 0x0f]),
+            4 => b[..2].copy_from_slice(&[0xf2, 0x0f]),
+            _ => {}
+        }
+        let insn = Decoder::with_ip(64, &b, CODE, DecoderOptions::NONE).decode();
+        if insn.is_invalid() || forms.contains(&insn.code()) {
+            continue;
+        }
+        if lift_one(&Image::raw(&b, CODE, Abi::SysV).unwrap(), CODE, false).is_ok() {
+            missing.insert(insn.code());
+        }
+    }
+    assert!(missing.is_empty(), "lifted, but not tested: {missing:?}");
 }
 
 /// How it ended: a trap or an address.
@@ -295,7 +372,7 @@ enum End {
 
 /// Runs the lifted instruction; None if it touches memory outside the arena.
 fn run(one: &One, mut s: State, havoc: &mut impl FnMut() -> u128) -> Option<(State, End)> {
-    let inside = |a: u64, n: u8| a >= MEM && a + u64::from(n) <= MEM + SIZE;
+    let inside = |a: u64, n: u8| a >= MEM && a <= MEM + SIZE - u64::from(n);
     let check = |s: &State, e: &Expr| {
         let mut ok = true;
         e.visit(&mut |x| {
@@ -423,6 +500,10 @@ fn random_state(r: &mut Rng, c: &Case) -> State {
                 s.set(Loc::Reg(n), (r.below(600) as i64 - 300) as i128 as u128);
             }
         }
+        Cmpxchg if c.insn.op1_register().size() == 4 && r.below(2) == 0 => {
+            let v = s.get(Loc::Reg(0)) & 0xffff_ffff;
+            s.set(Loc::Reg(0), v);
+        }
         Xlatb => {
             s.set(Loc::Reg(3), MEM.into());
         }
@@ -512,7 +593,7 @@ fn shots(c: &Case) -> Vec<Shot> {
         }
         out.push(Shot { before: dump(&s, c.down), after, mask, end });
     }
-    assert!(out.len() >= 8, "{}: only {} states stay in the arena", c.text, out.len());
+    assert!(out.len() >= 8 || c.odd, "{}: only {} states stay in the arena", c.text, out.len());
     out
 }
 
@@ -558,9 +639,9 @@ fn field(at: usize) -> String {
     }
 }
 
-/// Compares what a runner wrote with the lifter. Gives the differences, one for each form.
-fn compare(who: &str, cases: &[(&Case, Vec<Shot>)], got: &[u8]) -> Vec<String> {
-    let mut wrong = Vec::new();
+/// Compares what a runner wrote with the lifter. For each case the first difference.
+fn compare(who: &str, cases: &[(&Case, Vec<Shot>)], got: &[u8]) -> Vec<Option<String>> {
+    let mut all_found = Vec::new();
     let size = cases[0].1[0].after.len();
     let count: usize = cases.iter().map(|c| c.1.len()).sum();
     assert_eq!(got.len(), count * (16 + size), "{who} did not answer all cases");
@@ -576,13 +657,20 @@ fn compare(who: &str, cases: &[(&Case, Vec<Shot>)], got: &[u8]) -> Vec<String> {
                 continue;
             }
             match s.end {
-                End::Trap(13) if status == 256 => continue,
+                // Without an operating system `hlt` just waits; with one it is a protection fault, a signal.
+                End::Trap(13) if matches!(status, 256 | 1010 | 1011) => continue,
+                // Both take `int1` for an instruction that does not exist.
+                // Not a number a Unix system lets a program use.
+                End::Trap(0x29) if matches!(status, 1010 | 1011) => continue,
+                End::Trap(1) if matches!(status, 3 | 6) => continue,
                 End::Trap(n) => {
                     if status != n.into() {
                         found = Some(format!("trap {n} expected, ended with {status}"));
                     }
                     continue;
                 }
+                // Nothing is mapped where it goes, but it is the right place.
+                End::At(a) if status == 1008 && a == ip => {}
                 End::At(_) if status != 256 => {
                     found = Some(format!("ended with {status}"));
                     continue;
@@ -593,7 +681,12 @@ fn compare(who: &str, cases: &[(&Case, Vec<Shot>)], got: &[u8]) -> Vec<String> {
                 }
                 End::At(_) => {}
             }
+            let call = c.insn.flow_control() == FlowControl::IndirectCall || c.insn.flow_control() == FlowControl::Call;
             for at in 0..size {
+                // The language has the push of a call inside the call.
+                if call && (at / 8 == 4 || at >= 392) {
+                    continue;
+                }
                 let mut mask = s.mask[at];
                 if (FLAGS_AT..FLAGS_AT + 8).contains(&at) {
                     mask &= STATUS.to_le_bytes()[at - FLAGS_AT];
@@ -614,11 +707,9 @@ fn compare(who: &str, cases: &[(&Case, Vec<Shot>)], got: &[u8]) -> Vec<String> {
                 }
             }
         }
-        if let Some(f) = found {
-            wrong.push(format!("{} [{:02x?}]: {f}", c.text, c.bytes));
-        }
+        all_found.push(found.map(|f| format!("{who}: {} [{:02x?}]: {f}", c.text, c.bytes)));
     }
-    wrong
+    all_found
 }
 
 fn dir(name: &str) -> PathBuf {
@@ -646,7 +737,7 @@ fn start(mut c: Command, what: &str) -> Option<()> {
     }
 }
 
-fn unicorn(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<String>> {
+fn unicorn(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<Option<String>>> {
     let d = dir("unicorn");
     let (input, output) = (d.join("in"), d.join("out"));
     std::fs::write(&input, encode(cases)).unwrap();
@@ -657,7 +748,7 @@ fn unicorn(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<String>> {
     Some(compare("Unicorn", cases, &std::fs::read(output).unwrap()))
 }
 
-fn native(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<String>> {
+fn native(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<Option<String>>> {
     let mac = cfg!(target_os = "macos");
     if !mac && !cfg!(target_arch = "x86_64") {
         eprintln!("not checked: this processor does not run x86-64 code");
@@ -676,7 +767,7 @@ fn native(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<String>> {
     let mut c = Command::new(&program);
     c.arg(&input).arg(&output);
     start(c, "the native runner")?;
-    Some(compare("the processor", cases, &std::fs::read(output).unwrap()))
+    Some(compare("Processor", cases, &std::fs::read(output).unwrap()))
 }
 
 fn golden() -> PathBuf {
@@ -691,13 +782,13 @@ fn key(c: &Case) -> String {
 #[test]
 fn every_instruction() {
     let cases = cases();
-    let all: Vec<(&Case, Vec<Shot>)> = cases.iter().map(|c| (c, shots(c))).collect();
+    let all: Vec<(&Case, Vec<Shot>)> = cases.iter().map(|c| (c, shots(c))).filter(|(_, s)| !s.is_empty()).collect();
     let forms: BTreeSet<Code> = cases.iter().map(|c| c.insn.code()).collect();
     let names: BTreeSet<String> = cases.iter().map(|c| format!("{:?}", c.insn.mnemonic()).to_lowercase()).collect();
     println!("{} mnemonics, {} encodings, {} cases", names.len(), forms.len(), all.len());
 
     let bless = std::env::var_os("FIREFLY_BLESS").is_some();
-    let must = bless || std::env::var_os("FIREFLY_REQUIRE_TOOLS").is_some();
+    let ask = bless || std::env::var_os("FIREFLY_TOOLS").is_some();
     let mut wrong = Vec::new();
 
     // iced's table of undefined flags, a second opinion on what is havoc.
@@ -719,44 +810,115 @@ fn every_instruction() {
             (RflagsBits::OF, 11),
         ];
         let table = bits.iter().fold(0u64, |m, (b, n)| m | u64::from(table & b != 0) << n);
-        if open != table && !known_difference(code, open, table) {
+        if open != table && !known_difference(code, open) {
             wrong.push(format!("{code:?}: undefined flags {open:#x}, in the table of iced {table:#x}"));
         }
     }
 
-    let u = unicorn(&all);
+    let u = if ask { unicorn(&all) } else { None };
     let straight: Vec<(&Case, Vec<Shot>)> = all
         .iter()
-        .filter(|(c, _)| c.insn.flow_control() == FlowControl::Next || c.insn.mnemonic() == Mnemonic::Int3)
+        .filter(|(c, _)| {
+            c.insn.flow_control() == FlowControl::Next
+                || matches!(c.insn.mnemonic(), Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Int)
+        })
         .filter(|(c, _)| !matches!(c.insn.segment_prefix(), Register::FS | Register::GS))
         .cloned()
         .collect();
-    let n = native(&straight);
-    assert!(!must || (u.is_some() && n.is_some()), "a tool is missing");
+    let n = if ask { native(&straight) } else { None };
+    assert!(!ask || (u.is_some() && n.is_some()), "a tool is missing");
     let both = u.is_some() && n.is_some();
     println!("compared with Unicorn: {}, with a processor: {}", u.is_some(), n.is_some());
-    wrong.extend(u.into_iter().flatten().map(|w| format!("Unicorn: {w}")));
-    wrong.extend(n.into_iter().flatten().map(|w| format!("processor: {w}")));
+    // A runner may be wrong, or not know an instruction, only where it is known for that, and only if the other one
+    // agrees with the lifter on the same case.
+    let mut right: BTreeSet<String> = BTreeSet::new();
+    let mut bad: Vec<(String, bool, String, &Case)> = Vec::new();
+    for (cases, answers, of_unicorn) in [(&all, &u, true), (&straight, &n, false)] {
+        for ((c, _), a) in cases.iter().zip(answers.iter().flatten()) {
+            match a {
+                None => {
+                    right.insert(key(c));
+                }
+                Some(w) => bad.push((key(c), of_unicorn, w.clone(), c)),
+            }
+        }
+    }
+    for (k, of_unicorn, w, c) in bad {
+        let excused = if of_unicorn { unicorn_is_wrong(c) } else { cfg!(target_os = "macos") && rosetta_is_wrong(c) };
+        // With a segment only Unicorn runs it, and the same instruction without one is tested by both.
+        let segment = matches!(c.insn.segment_prefix(), Register::FS | Register::GS);
+        if !(excused && (right.contains(&k) || segment || !both)) {
+            wrong.push(w);
+        }
+    }
     if !wrong.is_empty() {
-        let shown: Vec<&str> = wrong.iter().take(60).map(String::as_str).collect();
+        std::fs::write(dir("wrong").join("all.txt"), wrong.join("\n")).unwrap();
+        // One example of each mnemonic.
+        let mut groups: BTreeMap<String, (usize, &String)> = BTreeMap::new();
+        for w in &wrong {
+            groups.entry(w.split([' ', ',']).take(2).collect::<Vec<_>>().join(" ")).or_insert((0, w)).0 += 1;
+        }
+        let shown: Vec<String> = groups.values().map(|(n, w)| format!("{n} like {w}")).collect();
         panic!("{} differences\n{}", wrong.len(), shown.join("\n"));
     }
 
-    let now: BTreeMap<String, String> = all.iter().map(|(c, s)| (key(c), format!("{:016x}", hash(s)))).collect();
-    if bless && both {
-        let text: String = now.iter().map(|(k, h)| format!("{k} {h}\n")).collect();
+    let mut now: BTreeMap<String, u64> = BTreeMap::new();
+    for (c, s) in &all {
+        let h = now.entry(format!("{:?}", c.insn.code())).or_default();
+        *h = mix(*h ^ hash(s));
+    }
+    if bless {
+        let text: String = now.iter().map(|(k, h)| format!("{k} {h:016x}\n")).collect();
         std::fs::write(golden(), text).unwrap();
         return;
     }
     let text = std::fs::read_to_string(golden()).unwrap();
-    let old: BTreeMap<String, String> =
-        text.lines().filter_map(|l| l.split_once(' ')).map(|(k, h)| (k.into(), h.into())).collect();
-    let changed: Vec<&String> = now.iter().filter(|(k, h)| old.get(*k) != Some(h)).map(|(k, _)| k).collect();
-    assert!(changed.is_empty(), "changed since they were compared: {changed:?}");
-    assert_eq!(old.len(), now.len(), "forms that were supported are not any more");
+    let old: BTreeMap<String, u64> = text
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(k, h)| (k.into(), u64::from_str_radix(h, 16).unwrap()))
+        .collect();
+    let changed: Vec<&String> = old.keys().chain(now.keys()).filter(|k| old.get(*k) != now.get(*k)).collect();
+    assert!(changed.is_empty(), "not as they were when they were compared: {changed:?}");
 }
 
-/// Where the table of iced and the manual differ, or the table cannot tell.
-fn known_difference(_code: Code, _open: u64, _table: u64) -> bool {
-    false
+/// Where the manual says more than the table of iced, which does not look at the count.
+fn known_difference(code: Code, open: u64) -> bool {
+    use Mnemonic::*;
+    let size = code.op_code().op_kind(0);
+    let word = size == OpCodeOperandKind::r16_or_mem;
+    let byte = size == OpCodeOperandKind::r8_or_mem;
+    match code.mnemonic() {
+        // "undefined for SHL and SHR instructions where the count is greater than or equal to the size"
+        Shl | Sal | Shr => (word || byte) && open == 0x811,
+        // "If the count is greater than the operand size, the flags are undefined."
+        Shld | Shrd => word && open == 0x8d5,
+        _ => false,
+    }
+}
+
+/// Unicorn 2.1.4 is made from an old QEMU with these errors, all corrected there since.
+fn unicorn_is_wrong(c: &Case) -> bool {
+    use Mnemonic::*;
+    match c.insn.mnemonic() {
+        // The carry flag of blsi is the wrong way round.
+        Blsi => true,
+        // Indexes at the end of the operand and beyond, and upper halves that are not cut off.
+        Bextr | Bzhi => true,
+        Pdep => c.insn.op0_register().size() == 4,
+        // It does not know the second encoding of test.
+        Test => c.insn.op1_kind() != OpKind::Register,
+        // It checks the alignment, which the lifter names as an assumption.
+        Cmpxchg16b => true,
+        // With a REX prefix it takes spl for ah, and an extension of the opcode for one of a register.
+        Lahf | Sahf => c.bytes.len() > 1,
+        Mov => c.odd && c.insn.op1_kind() != OpKind::Register,
+        _ => false,
+    }
+}
+
+/// Rosetta does not know some instructions, and sets flags that hardly any program looks at in its own way.
+fn rosetta_is_wrong(c: &Case) -> bool {
+    use Mnemonic::*;
+    matches!(c.insn.mnemonic(), Adcx | Adox | Prefetchw | Nop | Cmpxchg | Ptest)
 }

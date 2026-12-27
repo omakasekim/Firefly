@@ -11,10 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use firefly_ir::{Abi, BinOp, CmpOp, Expr, Loc, RSP, Stmt, Term, UnOp, Width};
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, MandatoryPrefix, Mnemonic, OpKind, Register,
+};
 
 use crate::image::{Arch, How, Image, Kind};
-use crate::insn::{self, AF, Ctx, End, To};
+use crate::insn::{self, Ctx, End, To};
 use crate::value::{self, Base, Val, full, top};
 use crate::{CallSite, Hole, Limits, Refusal};
 
@@ -71,7 +73,6 @@ pub(crate) struct State {
     syms: BTreeMap<u32, Val>,
     facts: Vec<(Expr, Val)>,
     df: Option<bool>,
-    af: bool,
 }
 
 /// A point of the program that makes symbols.
@@ -81,8 +82,30 @@ enum Point {
     Return,
     /// The n-th new value of a part of an instruction.
     At(u64, usize, u32),
+    Load(Place),
     Meet(Key, Loc),
     MeetSlot(Key, Base, i64),
+}
+
+/// A load in the program: the instruction, its part, the statement in it, the load in that.
+type Place = (u64, usize, usize, u32);
+
+/// What a load from tables in the file gives: for each value of the selector the value that is loaded.
+#[derive(Clone, Debug)]
+struct Table {
+    /// What the selector is before the statement with the load, in the words of the program.
+    selector: Expr,
+    /// The temporary that keeps it, if a jump needs it.
+    temp: Loc,
+    /// The load whose selector this one goes on with.
+    after: Option<Place>,
+    rows: Vec<(u64, u64)>,
+}
+
+/// The load that a value follows from.
+struct Origin {
+    place: Place,
+    temp: Loc,
 }
 
 pub(crate) struct Node {
@@ -102,6 +125,11 @@ pub(crate) struct Explorer<'a> {
     ids: HashMap<Point, u32>,
     /// The address a symbol was loaded from.
     from: HashMap<u32, Expr>,
+    /// For loads from the file: how they follow from an index.
+    rows: HashMap<u32, (Place, Table)>,
+    temps: HashMap<(Place, Width), Loc>,
+    /// The loads whose selectors a jump needs. When there are new ones the nodes have to be written again.
+    pub kept: BTreeSet<Place>,
     /// For a symbol that is `rsp` rounded down: the lowest and highest distance from the `rsp` of the entry.
     aligned: BTreeMap<u32, Option<(i64, i64)>>,
     lifted: HashMap<(u64, Option<bool>), Result<insn::Lifted, String>>,
@@ -250,8 +278,13 @@ impl State {
                         self.facts[k].1 = new;
                     }
                 }
-                None if self.facts.len() < 32 => self.facts.push((e.clone(), v.clone())),
-                None => {}
+                None => {
+                    // The newest are the ones that are asked for again.
+                    if self.facts.len() >= 32 {
+                        self.facts.remove(0);
+                    }
+                    self.facts.push((e.clone(), v.clone()));
+                }
             },
         }
     }
@@ -356,8 +389,26 @@ impl State {
         }
     }
 
+    /// The comparisons in a condition that are decided when it is.
+    fn decided<'e>(q: &'e Expr, truth: bool, out: &mut Vec<(&'e Expr, bool)>) {
+        match q {
+            Expr::Un(UnOp::Not, a) => State::decided(a, !truth, out),
+            Expr::Bin(op @ (BinOp::Or | BinOp::And), a, b) if (*op == BinOp::And) == truth => {
+                State::decided(a, truth, out);
+                State::decided(b, truth, out);
+            }
+            _ => out.push((q, truth)),
+        }
+    }
+
     fn assume(&self, q: &Expr, truth: bool) -> State {
         let mut s = self.clone();
+        // The condition itself: it may be asked again.
+        let mut same = Vec::new();
+        State::decided(q, truth, &mut same);
+        for (e, v) in same {
+            s.learn(e, &Val::one(v.into()));
+        }
         for (e, v) in self.follows(q, truth) {
             if !matches!(e, Expr::Const(..)) {
                 s.learn(&e, &v);
@@ -374,6 +425,9 @@ struct Run<'a, 'b> {
     at: u64,
     part: usize,
     n: u32,
+    /// The statement and how many loads it had so far.
+    stmt: usize,
+    loads: u32,
 }
 
 impl Run<'_, '_> {
@@ -385,6 +439,10 @@ impl Run<'_, '_> {
     /// A new value about which so much is known.
     fn fresh(&mut self, w: Width, v: Val) -> Expr {
         let id = self.id();
+        self.renew(id, w, v)
+    }
+
+    fn renew(&mut self, id: u32, w: Width, v: Val) -> Expr {
         let old = Base::Aligned(id);
         self.s.retire(id, |v| matches!(v, Val::Base(b, _) if *b == old));
         self.s.slots.retain(|k, _| k.0 != old);
@@ -411,8 +469,11 @@ impl Run<'_, '_> {
                 }
             },
             Expr::Load(n, a) => {
+                let program = a;
                 let a = self.read(a);
-                self.load(*n, a)
+                let place = (self.at, self.part, self.stmt, self.loads);
+                self.loads += 1;
+                self.load(*n, a, place, program)
             }
             Expr::Un(op, a) => {
                 let a = self.read(a);
@@ -468,7 +529,99 @@ impl Run<'_, '_> {
         Some(e)
     }
 
-    fn load(&mut self, n: u8, a: Expr) -> Expr {
+    /// An expression of the program over symbols, without making new ones.
+    fn peek(&self, e: &Expr) -> Option<Expr> {
+        Some(match e {
+            Expr::Const(..) => e.clone(),
+            Expr::Loc(l) => match self.s.cells.get(l) {
+                Some(Cell::Is(e)) => e.clone(),
+                _ => return None,
+            },
+            Expr::Un(op, a) => Expr::un(*op, self.peek(a)?),
+            Expr::Bin(op, a, b) => value::bin(*op, self.peek(a)?, self.peek(b)?),
+            Expr::Zext(w, a) => value::zext(*w, self.peek(a)?),
+            Expr::Sext(w, a) => value::sext(*w, self.peek(a)?),
+            Expr::Extract(hi, lo, a) => value::extract(*hi, *lo, self.peek(a)?),
+            Expr::Concat(a, b) => value::concat(self.peek(a)?, self.peek(b)?),
+            Expr::Load(..) | Expr::Cmp(..) | Expr::Ite(..) => return None,
+        })
+    }
+
+    /// Writes the values of loads from a fixed place in read-only memory into an expression.
+    fn fold(&mut self, e: &Expr) -> Expr {
+        match e {
+            Expr::Const(..) | Expr::Loc(_) => e.clone(),
+            Expr::Load(n, a) => {
+                let a = self.fold(a);
+                if let Some(at) = self.peek(&a).and_then(|a| self.s.eval(&a).single())
+                    && let Some(b) = self.x.img.constant(at, (*n).into())
+                {
+                    self.x.used.constants = true;
+                    return Expr::int(n * 8, b.iter().rev().fold(0, |v, b| v << 8 | u128::from(*b)));
+                }
+                Expr::load(*n, a)
+            }
+            Expr::Un(op, a) => Expr::un(*op, self.fold(a)),
+            Expr::Bin(op, a, b) => Expr::bin(*op, self.fold(a), self.fold(b)),
+            Expr::Cmp(op, a, b) => Expr::cmp(*op, self.fold(a), self.fold(b)),
+            Expr::Ite(c, a, b) => Expr::ite(self.fold(c), self.fold(a), self.fold(b)),
+            Expr::Zext(w, a) => Expr::zext(*w, self.fold(a)),
+            Expr::Sext(w, a) => Expr::sext(*w, self.fold(a)),
+            Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, self.fold(a)),
+            Expr::Concat(a, b) => Expr::concat(self.fold(a), self.fold(b)),
+        }
+    }
+
+    fn fold_stmt(&mut self, s: &Stmt) -> Stmt {
+        match s {
+            Stmt::Set(l, e) => Stmt::Set(*l, self.fold(e)),
+            Stmt::Store { bytes, addr, value } => {
+                Stmt::Store { bytes: *bytes, addr: self.fold(addr), value: self.fold(value) }
+            }
+            Stmt::Havoc(_) => s.clone(),
+        }
+    }
+
+    /// How the value at `a`, which is read from tables in the file, follows from one value of the program: the index,
+    /// or what an earlier load followed from, or else the address.
+    fn table(&mut self, place: Place, n: u8, a: &Expr, program: &Expr) -> Option<Table> {
+        let img = self.x.img;
+        let content = |at: u64| {
+            let b = img.constant(at, n.into())?;
+            Some(b.iter().rev().fold(0, |v, b| v << 8 | u64::from(*b)))
+        };
+        if let Some((from, rows)) = self.x.rows_of(&self.s, a) {
+            let rows = rows.into_iter().map(|(k, at)| Some((k, content(at)?))).collect::<Option<_>>()?;
+            let selector = Expr::Loc(from.temp);
+            let after = Some(from.place);
+            return Some(Table { temp: self.x.temp(place, &selector), selector, after, rows });
+        }
+        let mut choices = Vec::new();
+        program.visit(&mut |e| {
+            if let Expr::Bin(BinOp::Shl | BinOp::Mul, x, k) = e
+                && matches!(**k, Expr::Const(..))
+            {
+                choices.push((**x).clone());
+            }
+        });
+        program.visit(&mut |e| {
+            if let Expr::Bin(BinOp::Add, x, y) = e {
+                choices.extend([x, y].into_iter().filter(|x| matches!(***x, Expr::Loc(_))).map(|x| (**x).clone()));
+            }
+        });
+        choices.push(program.clone());
+        let (selector, rows) = choices.into_iter().find_map(|selector| {
+            let x = self.peek(&selector)?;
+            let rows = self.s.eval(&x).list()?.into_iter().map(|k| {
+                let at = self.s.eval(&replace(a, &x, k)).single()?;
+                Some((k, content(at)?))
+            });
+            Some((selector, rows.collect::<Option<_>>()?))
+        })?;
+        Some(Table { temp: self.x.temp(place, &selector), selector, after: None, rows })
+    }
+
+    fn load(&mut self, n: u8, a: Expr, place: Place, program: &Expr) -> Expr {
         let w = n * 8;
         let at = self.s.eval(&a);
         if let Val::Base(b, off) = at
@@ -499,6 +652,7 @@ impl Run<'_, '_> {
             return e;
         }
         let mut v = top(w);
+        let mut table = None;
         if n <= 8
             && let Some(list) = at.list()
         {
@@ -509,9 +663,15 @@ impl Run<'_, '_> {
             if let Some(all) = list.iter().map(read).collect::<Option<Vec<u64>>>() {
                 v = all.iter().map(|v| Val::one(*v)).reduce(|a, b| a.join(&b)).unwrap_or(v);
                 self.x.used.constants = true;
+                table = self.table(place, n, &a, program);
             }
         }
-        let e = self.fresh(w, v);
+        let id = self.x.id(Point::Load(place));
+        match table {
+            Some(t) => self.x.rows.insert(id, (place, t)),
+            None => self.x.rows.remove(&id),
+        };
+        let e = self.renew(id, w, v);
         self.origin(&e, a);
         e
     }
@@ -579,11 +739,6 @@ impl Run<'_, '_> {
                 self.s.cells.remove(l);
             }
             Stmt::Set(l, e) => {
-                if *l == AF {
-                    let mut old = false;
-                    e.visit(&mut |x| old |= *x == Expr::Loc(AF));
-                    self.s.af |= !old;
-                }
                 if l.width() > 64 && size(e) > 200 {
                     self.s.cells.remove(l);
                     return;
@@ -607,9 +762,6 @@ impl Run<'_, '_> {
                 self.store(*bytes, &a, v);
             }
             Stmt::Havoc(l) => {
-                if *l == AF {
-                    self.s.af = true;
-                }
                 self.s.cells.remove(l);
             }
         }
@@ -631,7 +783,29 @@ impl Run<'_, '_> {
                 _ => false,
             });
         }
-        self.s.af = false;
+    }
+}
+
+/// The number of the "statement" that ends a part.
+const END: usize = usize::MAX;
+
+/// An expression with a number in place of one that occurs in it.
+fn replace(e: &Expr, old: &Expr, new: u64) -> Expr {
+    if e == old {
+        return Expr::int(e.width().unwrap_or(64), new.into());
+    }
+    let f = |e: &Expr| replace(e, old, new);
+    match e {
+        Expr::Const(..) | Expr::Loc(_) => e.clone(),
+        Expr::Load(n, a) => Expr::load(*n, f(a)),
+        Expr::Un(op, a) => Expr::un(*op, f(a)),
+        Expr::Bin(op, a, b) => Expr::bin(*op, f(a), f(b)),
+        Expr::Cmp(op, a, b) => Expr::cmp(*op, f(a), f(b)),
+        Expr::Ite(c, a, b) => Expr::ite(f(c), f(a), f(b)),
+        Expr::Zext(w, a) => Expr::zext(*w, f(a)),
+        Expr::Sext(w, a) => Expr::sext(*w, f(a)),
+        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, f(a)),
+        Expr::Concat(a, b) => Expr::concat(f(a), f(b)),
     }
 }
 
@@ -688,6 +862,9 @@ impl<'a> Explorer<'a> {
             needs_af: false,
             ids: HashMap::new(),
             from: HashMap::new(),
+            rows: HashMap::new(),
+            temps: HashMap::new(),
+            kept: BTreeSet::new(),
             aligned: BTreeMap::new(),
             lifted: HashMap::new(),
             decoded: HashMap::new(),
@@ -707,6 +884,56 @@ impl<'a> Explorer<'a> {
     fn id(&mut self, p: Point) -> u32 {
         let n = self.ids.len() as u32 + 1;
         *self.ids.entry(p).or_insert(n)
+    }
+
+    /// How a value follows from the selector of a load that it is computed from, if from nothing else.
+    fn rows_of(&self, s: &State, e: &Expr) -> Option<(Origin, Vec<(u64, u64)>)> {
+        let mut ids = BTreeSet::new();
+        symbols(e, &mut ids);
+        let mut open = ids.into_iter().filter(|n| s.syms.get(n).and_then(Val::single).is_none());
+        let (Some(id), None) = (open.next(), open.next()) else { return None };
+        let (place, table) = self.rows.get(&id)?;
+        let mut w = 64;
+        e.visit(&mut |x| {
+            if let Expr::Loc(Loc::Tmp(n, k)) = x
+                && *n == id
+            {
+                w = *k;
+            }
+        });
+        let rows = table.rows.iter().map(|(k, v)| Some((*k, s.eval(&replace(e, &sym(id, w), *v)).single()?)));
+        Some((Origin { place: *place, temp: table.temp }, rows.collect::<Option<_>>()?))
+    }
+
+    fn temp(&mut self, p: Place, selector: &Expr) -> Loc {
+        let w = selector.width().unwrap_or(64);
+        let next = self.tmp + 1;
+        let l = *self.temps.entry((p, w)).or_insert(Loc::Tmp(next, w));
+        if l == Loc::Tmp(next, w) {
+            self.tmp = next;
+        }
+        l
+    }
+
+    /// Asks for the selector of a load, and of the loads that it follows from in turn.
+    fn keep(&mut self, mut p: Place) {
+        while self.kept.insert(p) {
+            let id = self.id(Point::Load(p));
+            match self.rows.get(&id).and_then(|r| r.1.after) {
+                Some(q) => p = q,
+                None => break,
+            }
+        }
+    }
+
+    /// The statements that keep the selectors of the loads in a statement.
+    fn keepers(&mut self, at: u64, part: usize, stmt: usize) -> Vec<Stmt> {
+        let places: Vec<Place> = self.kept.range((at, part, stmt, 0)..=(at, part, stmt, u32::MAX)).copied().collect();
+        let of = |p: Place| {
+            let id = self.id(Point::Load(p));
+            self.rows.get(&id).map(|(_, t)| Stmt::Set(t.temp, t.selector.clone()))
+        };
+        places.into_iter().filter_map(of).collect()
     }
 
     /// The lowest and the highest distance of a place on the stack from the `rsp` of the entry.
@@ -806,7 +1033,7 @@ impl<'a> Explorer<'a> {
         }
         // Temporaries do not outlive their instruction, but for the parts of the same one.
         if let Key::At(_, 0) = to {
-            s.cells.retain(|l, _| !matches!(l, Loc::Tmp(..)) || *l == AF);
+            s.cells.retain(|l, _| !matches!(l, Loc::Tmp(..)) || *l == insn::AF);
         }
         let Some(old) = self.ins.get(&to).cloned() else {
             clean(&mut s);
@@ -825,7 +1052,7 @@ impl<'a> Explorer<'a> {
     }
 
     fn join(&mut self, at: Key, a: &State, b: &State, wide: bool) -> State {
-        let mut out = State { df: if a.df == b.df { a.df } else { None }, af: a.af && b.af, ..State::default() };
+        let mut out = State { df: if a.df == b.df { a.df } else { None }, ..State::default() };
         let mut made = BTreeSet::new();
         let mut one = |x: &Cell, y: &Cell, id: u32, w: Width, syms: &mut BTreeMap<u32, Val>| {
             let same = match (x, y) {
@@ -837,7 +1064,7 @@ impl<'a> Explorer<'a> {
             }
             let (p, q) = (a.cell(x), b.cell(y));
             let v = p.join(&q);
-            syms.insert(id, if wide && v != p { top(w) } else { v });
+            syms.insert(id, if wide && v != p { v.widen(w) } else { v });
             made.insert(id);
             Cell::Is(sym(id, w))
         };
@@ -862,7 +1089,7 @@ impl<'a> Explorer<'a> {
             let itself = matches!(e, Expr::Loc(Loc::Tmp(n, _)) if *n == id);
             if !itself && !own.is_disjoint(&made) {
                 let v = a.eval(e).join(&b.eval(e));
-                *c = Cell::Within(if wide { Val::Any } else { v });
+                *c = Cell::Within(if wide { v.widen(e.width().unwrap_or(64)) } else { v });
             } else {
                 used.extend(own);
             }
@@ -877,9 +1104,7 @@ impl<'a> Explorer<'a> {
             let get = |s: &State| s.syms.get(n).cloned();
             if let (Some(p), Some(q)) = (get(a), get(b)) {
                 let v = p.join(&q);
-                if !(wide && v != p) {
-                    out.syms.insert(*n, v);
-                }
+                out.syms.insert(*n, if wide && v != p { v.widen(64) } else { v });
             }
         }
         for (e, v) in &a.facts {
@@ -1000,16 +1225,26 @@ impl<'a> Explorer<'a> {
             let Some(p) = lifted.parts.get(part) else {
                 return self.refuse(at, "an inner error: a part that does not exist");
             };
-            let mut run = Run { x: self, s, at, part, n: 0 };
-            for st in &p.stmts {
-                run.stmt(st);
+            let mut run = Run { x: self, s, at, part, n: 0, stmt: 0, loads: 0 };
+            for (n, st) in p.stmts.iter().enumerate() {
+                let st = run.fold_stmt(st);
+                node.stmts.extend(run.x.keepers(at, part, n));
+                (run.stmt, run.loads) = (n, 0);
+                run.stmt(&st);
+                node.stmts.push(st);
             }
+            let end = match &p.end {
+                End::If(q, a, b) => End::If(run.fold(q), *a, *b),
+                End::Jump(e) => End::Jump(run.fold(e)),
+                End::Ret(e) => End::Ret(run.fold(e)),
+                End::Call(e) => End::Call(run.fold(e)),
+                e => e.clone(),
+            };
             s = run.s;
             if let Some(d) = lifted.df {
                 s.df = Some(d);
             }
-            node.stmts.extend(p.stmts.iter().cloned());
-            match &p.end {
+            match &end {
                 End::Goto(To::At(next)) if *next == i.next_ip() && self.img.is_code(*next) => {
                     (at, part) = (*next, 0);
                 }
@@ -1036,15 +1271,12 @@ impl<'a> Explorer<'a> {
         }
         if l.reads_af {
             self.needs_af = true;
-            if self.want_af && !s.af {
-                return Err("reads the auxiliary carry flag, which nothing before has set".into());
-            }
         }
         if !l.needs.is_empty() || i.mnemonic() == Mnemonic::Pushfq {
             self.used.system_flags = true;
         }
         for n in &l.needs {
-            let mut run = Run { x: self, s: s.clone(), at, part: usize::MAX, n: 0 };
+            let mut run = Run { x: self, s: s.clone(), at, part: usize::MAX, n: 0, stmt: 0, loads: 0 };
             let q = run.read(&n.cond);
             if run.s.eval(&q).single() != Some(1) {
                 return Err(n.what.into());
@@ -1070,10 +1302,12 @@ impl<'a> Explorer<'a> {
                 Ok(vec![(to, s)])
             }
             End::If(q, a, b) => {
-                let mut run = Run { x: self, s, at, part, n: 1 << 16 };
+                let mut run = Run { x: self, s, at, part, n: 1 << 16, stmt: END, loads: 0 };
                 let c = run.read(q);
                 let s = run.s;
                 if let Some(v) = s.eval(&c).single() {
+                    // Written down also when it is clear here: it may not be after a meeting with another path.
+                    let s = s.assume(&c, v == 1);
                     let to = to_key(self, if v == 1 { a } else { b }, &s)?;
                     node.out = Out::Goto(to);
                     return Ok(vec![(to, s)]);
@@ -1098,7 +1332,7 @@ impl<'a> Explorer<'a> {
         ret: bool,
     ) -> Res<Vec<(Key, State)>> {
         let at = i.ip();
-        let mut run = Run { x: self, s, at, part, n: 1 << 16 };
+        let mut run = Run { x: self, s, at, part, n: 1 << 16, stmt: END, loads: 0 };
         let to = run.read(e);
         let s = run.s;
         let v = s.eval(&to);
@@ -1117,7 +1351,17 @@ impl<'a> Explorer<'a> {
             let outs = cases.iter().map(|c| (c.1, s.clone())).collect();
             node.out = match cases[..] {
                 [(_, k)] => Out::Goto(k),
-                _ => Out::Switch(e.clone(), cases),
+                _ => match self.rows_of(&s, &to) {
+                    // The index says more than the address: without the file one sees where a known one leads.
+                    Some((from, rows)) if rows.iter().all(|r| cases.iter().any(|c| c.0 == r.1)) => {
+                        self.keep(from.place);
+                        node.stmts.extend(self.keepers(at, part, END));
+                        let key = |a: u64| cases.iter().find(|c| c.0 == a).map(|c| c.1);
+                        let of = rows.iter().filter_map(|(k, a)| Some((*k, key(*a)?))).collect();
+                        Out::Switch(Expr::Loc(from.temp), of)
+                    }
+                    _ => Out::Switch(e.clone(), cases),
+                },
             };
             return Ok(outs);
         }
@@ -1174,7 +1418,7 @@ impl<'a> Explorer<'a> {
     fn call(&mut self, node: &mut Node, e: &Expr, i: &Instruction, part: usize, s: State) -> Res<Vec<(Key, State)>> {
         let at = i.ip();
         let next = i.next_ip();
-        let mut run = Run { x: self, s, at, part, n: 1 << 16 };
+        let mut run = Run { x: self, s, at, part, n: 1 << 16, stmt: END, loads: 0 };
         let to = run.read(e);
         let s = run.s;
         let target = s.eval(&to).single();
@@ -1201,7 +1445,7 @@ impl<'a> Explorer<'a> {
                     Stmt::Store { bytes: 8, addr: slot.clone(), value: Expr::int(64, next.into()) },
                     Stmt::Set(Loc::Reg(RSP), slot),
                 ];
-                let mut run = Run { x: self, s, at, part, n: 1 << 17 };
+                let mut run = Run { x: self, s, at, part, n: 1 << 17, stmt: END - 1, loads: 0 };
                 push.iter().for_each(|p| run.stmt(p));
                 let s = run.s;
                 node.stmts.extend(push);
@@ -1221,7 +1465,7 @@ impl<'a> Explorer<'a> {
             node.out = Out::Call(callee, Key::Gone);
             return Ok(vec![(Key::Gone, s)]);
         }
-        let mut run = Run { x: self, s, at, part, n: 1 << 17 };
+        let mut run = Run { x: self, s, at, part, n: 1 << 17, stmt: END - 1, loads: 0 };
         run.after_call();
         let s = run.s;
         let k = if self.img.is_code(next) {
@@ -1261,7 +1505,11 @@ impl<'a> Explorer<'a> {
                 {
                     let d = i.memory_displacement64() as i64;
                     let from = if i.mnemonic() == Mnemonic::Pop { depth - 8 } else { depth };
-                    if d <= from && d.saturating_add(8) > from {
+                    let size = match i.memory_size().size() {
+                        0 => 8,
+                        n => n as i64,
+                    };
+                    if d < from.saturating_add(8) && d.saturating_add(size) > from {
                         return true;
                     }
                 }
@@ -1325,6 +1573,56 @@ fn clean(s: &mut State) {
     s.syms.retain(|n, _| used.contains(n));
 }
 
+/// Refuses prefixes that contradict each other or are at the wrong place: processors, emulators and disassemblers do
+/// different things with them.
+fn prefixes(bytes: &[u8], i: &Instruction) -> Result<(), String> {
+    let n =
+        bytes.iter().take_while(|b| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3)).count();
+    let (before, rest) = bytes.split_at(n);
+    let has = |p: u8| before.contains(&p);
+    let rex = rest.first().copied().filter(|b| b & 0xf0 == 0x40);
+    let code = if rex.is_some() { rest.get(1..).unwrap_or(&[]) } else { rest };
+    let size = has(0x66);
+    let rep = has(0xf2) || has(0xf3);
+    let differs = |what: &str| Err(format!("{what}, on which processors and emulators differ"));
+    if rex.is_some()
+        && matches!(code.first(), Some(0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3))
+    {
+        return differs("a REX prefix in front of another prefix");
+    }
+    if i.encoding() != EncodingKind::Legacy && (rex.is_some() || size || rep || has(0xf0)) {
+        return differs("a prefix in front of a VEX prefix");
+    }
+    if has(0xf2) && has(0xf3) {
+        return differs("both repeat prefixes");
+    }
+    let wanted = matches!(i.code().op_code().mandatory_prefix(), MandatoryPrefix::PF2 | MandatoryPrefix::PF3)
+        || i.is_string_instruction()
+        || i.mnemonic() == Mnemonic::Pause;
+    // `rep ret` for old branch predictors, and the prefixes of bounds checks before jumps and calls.
+    let branch = matches!(
+        i.flow_control(),
+        FlowControl::Return
+            | FlowControl::ConditionalBranch
+            | FlowControl::UnconditionalBranch
+            | FlowControl::Call
+            | FlowControl::IndirectBranch
+            | FlowControl::IndirectCall
+    );
+    if rep && !wanted && !branch {
+        return differs("a repeat prefix without a meaning here");
+    }
+    let counts = matches!(i.mnemonic(), Mnemonic::Popcnt | Mnemonic::Tzcnt | Mnemonic::Lzcnt);
+    if size && rep && code.first() == Some(&0x0f) && !(counts && rex.is_none_or(|r| r & 8 == 0)) {
+        return differs("an operand size prefix together with a repeat prefix");
+    }
+    // Intel ignores it, AMD takes 16-bit targets.
+    if i.flow_control() != FlowControl::Next && size && rex.is_none_or(|r| r & 8 == 0) {
+        return differs("a jump with an operand size prefix");
+    }
+    Ok(())
+}
+
 /// Decodes the instruction at an address, from bytes that are all known.
 pub(crate) fn decode(img: &Image, at: u64) -> Result<Instruction, String> {
     let mut buf = [0u8; 15];
@@ -1340,7 +1638,11 @@ pub(crate) fn decode(img: &Image, at: u64) -> Result<Instruction, String> {
         return Err("no code that can be read".into());
     }
     let i = Decoder::with_ip(64, &buf[..n], at, DecoderOptions::NONE).decode();
-    if i.is_invalid() { Err("not an instruction".into()) } else { Ok(i) }
+    if i.is_invalid() {
+        return Err("not an instruction".into());
+    }
+    prefixes(&buf[..n], &i)?;
+    Ok(i)
 }
 
 pub(crate) fn term(t: &Out, number: impl Fn(&Key) -> usize, stray: usize) -> Term {

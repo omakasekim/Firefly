@@ -142,6 +142,15 @@ impl Val {
         }
     }
 
+    /// Only the bits that are known, for a value that keeps growing: that comes to an end after 64 steps.
+    pub fn widen(&self, w: Width) -> Val {
+        if w > 64 {
+            return Val::Any;
+        }
+        let (zero, one) = self.known();
+        Val::bits(w, zero, one)
+    }
+
     /// What is in both, or a bit more. None if there is nothing.
     pub fn meet(&self, o: &Val) -> Option<Val> {
         match (self, o) {

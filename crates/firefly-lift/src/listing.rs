@@ -30,6 +30,17 @@ pub enum Edge {
     Unknown,
 }
 
+impl std::fmt::Display for Edge {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Edge::Block(a) => write!(f, "{a:#x}"),
+            Edge::Tail(a) => write!(f, "tail call {a:#x}"),
+            Edge::Computed => f.write_str("computed"),
+            Edge::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CfgBlock {
     pub addr: u64,

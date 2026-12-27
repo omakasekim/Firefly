@@ -10,6 +10,8 @@
 
 #define MEM 0x20000000ull
 #define SIZE 256
+#define CODE (8u << 20)
+#define ROOM 64
 
 struct state {
     uint64_t gpr[16], flags;
@@ -59,25 +61,35 @@ int main(int argc, char **argv) {
     if (argc != 3) return 2;
     FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
     uint8_t *mem = mmap((void *)(MEM - 0x10000), 0x20000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    uint8_t *code = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *code = mmap(NULL, CODE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (!in || !out || mem == MAP_FAILED || code == MAP_FAILED) return 3;
     stack_t alt = {.ss_sp = malloc(1 << 17), .ss_size = 1 << 17};
     sigaltstack(&alt, NULL);
     struct sigaction sa = {.sa_handler = caught, .sa_flags = SA_ONSTACK | SA_NODEFER};
     int signals[] = {SIGFPE, SIGILL, SIGTRAP, SIGSEGV, SIGBUS};
     for (int i = 0; i < 5; i++) sigaction(signals[i], &sa, NULL);
+    /* All code first, each piece at a place of its own: code that is written over is not always seen. */
     uint8_t head[20];
+    size_t used = 0;
     while (fread(head, 1, 20, in) == 20) {
+        uint16_t count;
+        memcpy(&count, head + 2, 2);
+        uint8_t *at = code + used;
+        used += ROOM;
+        if (used > CODE) return 5;
+        memcpy(at, head + 4, head[0]);
+        /* jmp [rip] and the address behind it */
+        memcpy(at + head[0], "\xff\x25\0\0\0\0", 6);
+        void *to = (void *)leave_;
+        memcpy(at + head[0] + 6, &to, 8);
+        fseek(in, (long)count * (long)sizeof(struct state), SEEK_CUR);
+    }
+    mprotect(code, CODE, PROT_READ | PROT_EXEC);
+    rewind(in);
+    for (used = 0; fread(head, 1, 20, in) == 20; used += ROOM) {
         size_t len = head[0];
         uint16_t count;
         memcpy(&count, head + 2, 2);
-        mprotect(code, 0x4000, PROT_READ | PROT_WRITE);
-        memcpy(code, head + 4, len);
-        /* jmp [rip] and the address behind it */
-        memcpy(code + len, "\xff\x25\0\0\0\0", 6);
-        void *to = (void *)leave_;
-        memcpy(code + len + 6, &to, 8);
-        mprotect(code, 0x4000, PROT_READ | PROT_EXEC);
         for (int i = 0; i < count; i++) {
             struct state s;
             if (fread(&s, 1, sizeof s, in) != sizeof s) return 4;
@@ -85,7 +97,7 @@ int main(int argc, char **argv) {
             in_flags = s.flags;
             memcpy(in_xmm, s.xmm, 256);
             memcpy(mem + 0x10000, s.mem, SIZE);
-            target = (uint64_t)code;
+            target = (uint64_t)(code + used);
             uint64_t head_out[2] = {256, 0x10000000 + len};
             int sig = sigsetjmp(back, 1);
             if (sig == 0) enter();

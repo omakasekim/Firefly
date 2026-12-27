@@ -1,0 +1,169 @@
+/* What the triage should find: strings in several disguises, tables of ciphers, calls by hashed names. Nothing here
+ * does any harm: the addresses are the ones reserved for examples, and no function that is named is called. */
+#include "sample.h"
+
+#define KEEP __attribute__((noinline))
+
+#ifdef _WIN32
+__declspec(dllimport) void *GetModuleHandleA(const char *);
+__declspec(dllimport) void *GetProcAddress(void *, const char *);
+__declspec(dllimport) int VirtualProtect(void *, u64, u32, u32 *);
+__declspec(dllimport) int IsDebuggerPresent(void);
+#else
+int puts(const char *);
+int getpid(void);
+int mprotect(void *, unsigned long, int);
+#endif
+
+const char *const addresses[] = {
+    "http://update.example.com/gate.php?id=%s",
+    "https://cdn.example.net/a/b.bin",
+    "192.0.2.44:8443",
+    "2001:db8::17",
+    "ops@example.org",
+    "C:\\Users\\Public\\svchost32.exe",
+    "/tmp/.hidden/agent",
+    "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+    "Global\\FireflySampleMutex",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "cmd.exe /c whoami",
+    "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+};
+
+/* "aHR0cDovLzIwMy4wLjExMy43L2Jpbg==" is http://203.0.113.7/bin */
+const char encoded[] = "aHR0cDovLzIwMy4wLjExMy43L2Jpbg==";
+
+#ifdef _WIN32
+const unsigned short wide[] = L"\\\\.\\pipe\\firefly-sample";
+#endif
+
+/* "http://198.51.100.23/key" with every byte xor 0x5a */
+const u8 hidden[] = {0x32, 0x2e, 0x2e, 0x2a, 0x60, 0x75, 0x75, 0x6b, 0x63, 0x62, 0x74, 0x6f, 0x6b, 0x74, 0x6b,
+                     0x6a, 0x6a, 0x74, 0x68, 0x69, 0x75, 0x31, 0x3f, 0x23, 0x5a};
+
+#define X(n) (u8)((n) << 1 ^ ((n) >> 7) * 0x1b)
+extern const u8 aes_sbox[256];
+const u8 aes_sbox[256] = {
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76, 0xca, 0x82, 0xc9,
+    0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f,
+    0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15, 0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07,
+    0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3,
+    0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58,
+    0xcf, 0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8, 0x51, 0xa3,
+    0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec, 0x5f,
+    0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73, 0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88,
+    0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac,
+    0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a,
+    0xae, 0x08, 0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a, 0x70,
+    0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e, 0xe1, 0xf8, 0x98, 0x11,
+    0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf, 0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42,
+    0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+};
+
+static u32 rotl(u32 v, int n) {
+    return v << n | v >> (32 - n);
+}
+
+/* The constants of SHA-256 and MD5 are in the code, not in a table. */
+KEEP void start_hash(u32 *h, int md5) {
+    if (md5) {
+        h[0] = 0x67452301;
+        h[1] = 0xefcdab89;
+        h[2] = 0x98badcfe;
+        h[3] = 0x10325476;
+        return;
+    }
+    h[0] = 0x6a09e667;
+    h[1] = 0xbb67ae85;
+    h[2] = 0x3c6ef372;
+    h[3] = 0xa54ff53a;
+    h[4] = 0x510e527f;
+    h[5] = 0x9b05688c;
+    h[6] = 0x1f83d9ab;
+    h[7] = 0x5be0cd19;
+}
+
+KEEP void quarter(u32 *s) {
+    s[0] += s[1];
+    s[3] = rotl(s[3] ^ s[0], 16);
+    s[2] += s[3];
+    s[1] = rotl(s[1] ^ s[2], 12);
+}
+
+KEEP void start_chacha(u32 *s) {
+    s[0] = 0x61707865;
+    s[1] = 0x3320646e;
+    s[2] = 0x79622d32;
+    s[3] = 0x6b206574;
+    quarter(s);
+}
+
+KEEP void rc4_start(u8 *s, const u8 *key, u32 n) {
+    u32 j = 0;
+    for (u32 i = 0; i < 256; i++) s[i] = (u8)i;
+    for (u32 i = 0; i < 256; i++) {
+        j = (j + s[i] + key[i % n]) & 255;
+        u8 t = s[i];
+        s[i] = s[j];
+        s[j] = t;
+    }
+}
+
+/* A string that exists only on the stack. */
+KEEP u32 stack_string(void) {
+    volatile char s[24];
+    s[0] = 'k'; s[1] = 'e'; s[2] = 'r'; s[3] = 'n'; s[4] = 'e'; s[5] = 'l'; s[6] = '3'; s[7] = '2';
+    s[8] = '.'; s[9] = 'd'; s[10] = 'l'; s[11] = 'l'; s[12] = 0;
+    u32 n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+KEEP u32 wide_stack_string(void) {
+    volatile u64 s[3];
+    s[0] = 0x6c61636f6c2f2f3aull; /* "://local" */
+    s[1] = 0x3038303a74736f68ull; /* "host:080" */
+    s[2] = 0x30;
+    return ((volatile u8 *)s)[4];
+}
+
+/* The hashes of LoadLibraryA, GetProcAddress and VirtualAlloc, rotated right by 13. */
+KEEP u32 resolve(u32 hash) {
+    if (hash == 0xec0e4e8e) return 1;
+    if (hash == 0x7c0dfcaa) return 2;
+    if (hash == 0x91afca54) return 3;
+    return 0;
+}
+
+KEEP void unhide(char *out) {
+    u32 i = 0;
+    do out[i] = (char)(hidden[i] ^ 0x5a);
+    while (out[i++]);
+}
+
+volatile u32 sink;
+
+u32 self_test(void) {
+    u32 h[8];
+    u8 s[256];
+    char name[32];
+    start_hash(h, 0);
+    start_hash(h, 1);
+    start_chacha(h);
+    rc4_start(s, aes_sbox, 16);
+    unhide(name);
+    sink = h[1] + s[3] + (u32)encoded[1] + (u32)addresses[sink & 7][0];
+    if (stack_string() != 12) return 1;
+    if (wide_stack_string() != 'o') return 2;
+    if (resolve(0x7c0dfcaa) != 2) return 3;
+    if (name[7] != '1' || name[23] != 'y') return 4;
+#ifdef _WIN32
+    if (IsDebuggerPresent()) return wide[0];
+    if (sink == 0x12345678) VirtualProtect(s, 256, 0x40, h);
+    if (!GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess")) return 5;
+#else
+    if (getpid() == 1) puts(name);
+    if (sink == 0x12345678) mprotect(s, 256, 7);
+#endif
+    return 0;
+}
