@@ -166,6 +166,10 @@ impl Graph {
                         Some(k) if k < w.into() => (((za << k) | low(k as u32)) & all, (oa << k) & all),
                         _ => (0, 0),
                     },
+                    BinOp::UDiv => match self.as_const(b) {
+                        Some(k) if k != 0 => (all & !low(128 - ((!za & all) / k).leading_zeros()), 0),
+                        _ => (0, 0),
+                    },
                     BinOp::URem => match self.as_const(b) {
                         Some(k) if k != 0 => (all & !low(128 - (k - 1).leading_zeros()), 0),
                         _ => (0, 0),
@@ -468,6 +472,12 @@ impl Graph {
             return Some(self.bin(Shl, a, one));
         }
         for (x, y) in [(a, b), (b, a)] {
+            if let Node::Bin(Mul, q, c) = self.node(y)
+                && let Some(c) = self.as_const(c)
+                && let Some(r) = self.remainder(x, q, c.wrapping_neg() & mask(w), w)
+            {
+                return Some(r);
+            }
             match self.node(x) {
                 Node::Un(UnOp::Neg, n) => return Some(self.bin(Sub, y, n)),
                 Node::Un(UnOp::Not, n) if n == y => return Some(self.int(w, mask(w))),
@@ -486,6 +496,15 @@ impl Graph {
         None
     }
 
+    /// `a - q * d`, if q is `a / d`.
+    fn remainder(&mut self, a: V, q: V, d: u128, w: Width) -> Option<V> {
+        if d == 0 {
+            return None;
+        }
+        let d = self.int(w, d);
+        (self.bin(BinOp::UDiv, a, d) == q).then(|| self.bin(BinOp::URem, a, d))
+    }
+
     fn sub(&mut self, a: V, b: V, cb: Option<u128>, w: Width) -> Option<V> {
         use BinOp::*;
         if let Some(c) = cb {
@@ -496,6 +515,14 @@ impl Graph {
         }
         if self.as_const(a) == Some(0) {
             return Some(self.un(UnOp::Neg, b));
+        }
+        if let Node::Bin(o @ (Mul | Shl), q, c) = self.node(b)
+            && let Some(c) = self.as_const(c)
+        {
+            let c = if o == Mul { c } else { eval::bin(Shl, w, 1, c) };
+            if let Some(r) = self.remainder(a, q, c, w) {
+                return Some(r);
+            }
         }
         match self.node(b) {
             Node::Un(UnOp::Neg, n) => return Some(self.bin(Add, a, n)),
@@ -1083,6 +1110,8 @@ impl Graph {
         match self.node(a) {
             Node::Const(c) => self.int(w, c),
             Node::Zext(x) => self.zext(w, x),
+            // The part that was cut off is zero.
+            Node::Extract(hi, 0, x) if !self.zeros(x) & mask(self.width(x)) & !mask(hi + 1) == 0 => self.fit(x, w),
             Node::Ite(c, x, y) if self.as_const(x).is_some() && self.as_const(y).is_some() => {
                 let (x, y) = (self.zext(w, x), self.zext(w, y));
                 self.ite(c, x, y)
@@ -1172,6 +1201,20 @@ impl Graph {
                 let (x, y) = (self.extract(hi, lo, x), self.extract(hi, lo, y));
                 return self.bin(op, x, y);
             }
+            Node::Bin(Mul, x, m) if hi + 1 == self.width(a) => {
+                if let Some(m) = self.as_const(m)
+                    && let Some(q) = self.quotient(x, m, lo, self.width(a))
+                {
+                    return self.fit(q, w);
+                }
+            }
+            Node::Bin(Add, x, y) if hi + 1 == self.width(a) => {
+                for (x, y) in [(x, y), (y, x)] {
+                    if let Some(q) = self.long_quotient(x, y, lo) {
+                        return self.fit(q, w);
+                    }
+                }
+            }
             Node::Bin(Shl, x, y) => {
                 if let Some(k) = self.as_const(y) {
                     let k = k as u8;
@@ -1204,6 +1247,60 @@ impl Graph {
             _ => {}
         }
         self.intern(Node::Extract(hi, lo, a), w)
+    }
+
+    /// `v` in `w` bits. It has to be small enough.
+    fn fit(&mut self, v: V, w: Width) -> V {
+        if self.width(v) > w { self.extract(w - 1, 0, v) } else { self.zext(w, v) }
+    }
+
+    /// `x * m >> s`, all in `w` bits, is how compilers divide by a constant. Below 2^n that is `x / d` if
+    /// `0 <= m * d - 2^s <= 2^(s - n)`. The quotient has the width of `x` without the zeros that were put above it.
+    fn quotient(&mut self, x: V, m: u128, s: u8, w: Width) -> Option<V> {
+        let most = !self.zeros(x) & mask(self.width(x));
+        if most.checked_mul(m)? > mask(w) {
+            return None;
+        }
+        let d = divisor(m, s, 128 - most.leading_zeros())?;
+        let mut x = x;
+        if let Node::Zext(y) = self.node(x) {
+            x = y;
+        }
+        // An even divisor may have been taken out before.
+        if let Node::Zext(y) = self.node(x)
+            && let Node::Extract(hi, k, z) = self.node(y)
+            && hi + 1 == self.width(z)
+            && let Some(d) = d.checked_mul(1 << k).filter(|d| *d <= mask(self.width(z)))
+        {
+            let d = self.int(self.width(z), d);
+            return Some(self.bin(BinOp::UDiv, z, d));
+        }
+        let n = self.width(x);
+        (d <= mask(n)).then(|| {
+            let d = self.int(n, d);
+            self.bin(BinOp::UDiv, x, d)
+        })
+    }
+
+    /// `((x - q) / 2 + q) >> s` with `q = x * m >> n` is the same with a factor of n + 1 bits, `2^n + m`, and a shift
+    /// by `n + 1 + s`. `half` is `(x - q) / 2`.
+    fn long_quotient(&mut self, half: V, q: V, s: u8) -> Option<V> {
+        let Node::Zext(up) = self.node(half) else { return None };
+        let Node::Extract(hi, 1, sub) = self.node(up) else { return None };
+        let n = self.width(q);
+        let Node::Bin(BinOp::Sub, x, y) = self.node(sub) else { return None };
+        if y != q || n > 64 || self.width(x) != n || hi + 1 != n {
+            return None;
+        }
+        let Node::Extract(top, low, p) = self.node(q) else { return None };
+        let Node::Bin(BinOp::Mul, wide, m) = self.node(p) else { return None };
+        let m = self.as_const(m)?;
+        if low != n || top + 1 != 2 * n || self.width(p) != 2 * n || m > mask(n) || self.node(wide) != Node::Zext(x) {
+            return None;
+        }
+        let d = divisor((1 << n) + m, n + 1 + s, n.into())?;
+        let d = self.int(n, d);
+        Some(self.bin(BinOp::UDiv, x, d))
     }
 
     /// `v` in `w` bits, if it is nothing but that made wider.
@@ -1493,6 +1590,17 @@ impl Graph {
     }
 }
 
+/// The number that `x * m >> s` divides by, for all x of `n` bits.
+fn divisor(m: u128, s: u8, n: u32) -> Option<u128> {
+    if m == 0 || s >= 127 || u32::from(s) < n {
+        return None;
+    }
+    let one = 1u128 << s;
+    let d = one.div_ceil(m);
+    let over = m.checked_mul(d)? - one;
+    (d >= 2 && over <= 1 << (u32::from(s) - n)).then_some(d)
+}
+
 /// The number that undoes a multiplication by an odd one (Newton's method, 128 bits).
 pub fn inverse(d: u128) -> u128 {
     let mut x = d;
@@ -1543,6 +1651,22 @@ mod tests {
             _ => Err(v),
         })
         .unwrap()
+    }
+
+    /// All factors and shifts for numbers of 6 bits, tried on all of them.
+    #[test]
+    fn divisions_by_multiplication() {
+        let mut found = 0;
+        for m in 1..512u128 {
+            for s in 0..16u8 {
+                if let Some(d) = divisor(m, s, 6) {
+                    assert!((0..64).all(|x| (x * m) >> s == x / d), "{m} {s} {d}");
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 200, "{found}");
+        assert_eq!(divisor(u128::MAX, 126, 64), None);
     }
 
     #[test]

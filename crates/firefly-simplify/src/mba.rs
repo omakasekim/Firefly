@@ -993,6 +993,18 @@ mod tests {
             ("(rdi - 1 <u 3) | (rdi == 4)", 1, "rdi - 1 <u 4"),
             ("(2 <u rdi - 1) & (rdi != 4)", 1, "3 <u rdi - 1"),
             ("cat(0:32, t0:32) /u zx64(t1:32) == zx64((cat(0:32, t0:32) /u zx64(t1:32))[31:0])", 1, "t1:32 != 0"),
+            ("(zx64(t0:32) * 0x80078071)[63:47]", 17, "(t0:32 /u 0xfff1)[16:0]"),
+            ("t0:32 - zx32((zx64(t0:32) * 0x80078071)[63:47]) * 0xfff1", 32, "t0:32 %u 0xfff1"),
+            ("t0:32 - zx32((zx64(t0:32) * 0xcccccccd)[63:35]) * 10", 32, "t0:32 %u 0xa"),
+            // By 7 it takes a factor of 33 bits.
+            (
+                "zx32((zx32((t0:32 - (zx64(t0:32) * 0x24924925)[63:32])[31:1]) + (zx64(t0:32) * 0x24924925)[63:32])[31:2])",
+                32,
+                "t0:32 /u 7",
+            ),
+            ("(zx128(rdi) * 0xcccccccccccccccd)[127:67]", 61, "(rdi /u 0xa)[60:0]"),
+            // One less in the factor, and it is not a division any more.
+            ("(zx64(t0:32) * 0x80078070)[63:47]", 17, "(zx64(t0:32) * 0x80078070)[63:47]"),
             ("(rdi + 3) * (rsi + 5) - 15 - 5 * rdi - 3 * rsi", 64, "rdi * rsi"),
         ] {
             let got = short(long, w);
