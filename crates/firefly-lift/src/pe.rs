@@ -168,6 +168,24 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
         }
     }
 
+    // The loader writes to some places, in read-only memory, too: the cookie for the stack, and the functions that check
+    // the targets of indirect calls.
+    if let (Some((rva, size)), true) = (dir(10), wide) {
+        let t = map.at(rva);
+        let size = size.max(t.u32(0).map_or(0, u64::from));
+        let field = |a: u64| if a + 8 <= size { t.u64(a).filter(|v| *v != 0) } else { None };
+        for at in [0x58, 0x70, 0x78, 0xd8, 0xe8, 0x118, 0x120, 0x128, 0x130, 0x138, 0x140] {
+            if let Some(a) = field(at) {
+                img.fix(a, Fix::Unknown)?;
+            }
+        }
+        // Metadata for code of two processors: the header says x86-64, most of the code is for ARM.
+        if img.arch == Arch::X86_64 && field(0xc8).is_some() {
+            img.arch = Arch::Arm64;
+            img.note("an ARM64EC program: it runs only on ARM processors, and its x86-64 parts are not read");
+        }
+    }
+
     imports(&mut img, &map, dir(1), wide)?;
     delayed(&mut img, &map, dir(13), wide)?;
     exports(&mut img, &map, dir(0));
@@ -186,6 +204,10 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
     // Functions for thread-local storage run before the entry point.
     if let Some((rva, _)) = dir(9) {
         let t = map.at(rva);
+        // The loader writes the number of this storage here.
+        if let Some(a) = t.u64(16).filter(|a| wide && *a != 0) {
+            img.fix(a, Fix::Unknown)?;
+        }
         let list = if wide { t.u64(24) } else { t.u32(12).map(u64::from) };
         if let Some(l) = list.and_then(|l| l.checked_sub(base)) {
             let t = map.at(l);

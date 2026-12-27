@@ -20,6 +20,7 @@
 //!
 //! The files are hostile: nothing here runs them, and damaged ones give an error, never a panic.
 
+mod callee;
 mod elf;
 mod explore;
 mod find;
@@ -308,7 +309,8 @@ pub(crate) fn calls(image: &Image, x: &Explorer) -> Vec<CallSite> {
 fn assumptions(image: &Image, x: &Explorer) -> Vec<String> {
     let u = &x.used;
     let mut out = vec![
-        "No access to memory faults, misaligned vector accesses included, and no other thread changes memory."
+        "No access to memory faults, misaligned vector accesses included, and nothing else changes memory while the \
+         function runs: no other thread, no signal handler, no debugger."
             .to_string(),
         "The code is as in the file: the program does not change it.".to_string(),
     ];
@@ -317,12 +319,20 @@ fn assumptions(image: &Image, x: &Explorer) -> Vec<String> {
     }
     if !u.calls.is_empty() || !u.tail.is_empty() {
         out.push(format!(
-            "Every function that is called follows {}, returns normally, and nothing overwrites the saved registers \
-             and the return address on the stack.",
+            "Every function that is called follows {} and returns normally: once, and to the place behind the call.",
             explore::abi_name(image.abi)
         ));
-    } else {
-        out.push("Nothing overwrites the return address and the saved registers on the stack.".into());
+    }
+    out.push(
+        "Nothing overwrites the return address and the saved registers on the stack: so the function ends where it \
+         returns."
+            .into(),
+    );
+    if u.apart {
+        out.push("The stack is not in the memory of the file.".into());
+    }
+    if u.traps {
+        out.push("Where the function stops with an exception, no handler of the program goes on from there.".into());
     }
     if u.constants {
         out.push("Read-only memory has the bytes of the file.".into());
@@ -337,8 +347,15 @@ fn assumptions(image: &Image, x: &Explorer) -> Vec<String> {
                 .into(),
         );
     }
-    if u.probe {
-        out.push("The stack probe (__chkstk) only touches the new pages of the stack and changes no register.".into());
+    for (name, known) in &u.probes {
+        out.push(if *known {
+            format!("The stack probe {name} writes only to pages of the stack that are new.")
+        } else {
+            format!(
+                "The stack probe {name} changes only r10, r11, the flags, 24 bytes below the stack pointer, and pages of \
+                 the stack that are new."
+            )
+        });
     }
     if !u.gone.is_empty() {
         let names: Vec<&str> = u.gone.iter().map(String::as_str).collect();
@@ -458,9 +475,10 @@ mod tests {
     /// `call`, padding, and then another function: the callee does not return, and the result says so.
     #[test]
     fn nothing_behind_a_call() {
-        // 1000: call 1010; nop. 1006: ret. 1010: ret.
+        // 1000: call 1010; nop. 1006: ret. 1010: jmp 1010.
         let mut code = vec![0xe8, 0x0b, 0, 0, 0, 0x90, 0xc3];
-        code.resize(17, 0xc3);
+        code.resize(16, 0xc3);
+        code.extend([0xeb, 0xfe]);
         let mut image = Image::raw(&code, 0x1000, firefly_ir::Abi::SysV).unwrap();
         let said = |l: &Lifted| l.assumptions.iter().any(|a| a.contains("do not return: sub_1010 (another"));
         let l = lift(&image, 0x1000, &Limits::default()).unwrap();
@@ -469,6 +487,211 @@ mod tests {
         let l = lift(&image, 0x1000, &Limits::default()).unwrap();
         assert!(said(&l), "{:?}", l.assumptions);
         assert!(!l.function.blocks.iter().any(|b| matches!(b.term, Some(Term::Ret(_)))));
+        // The same in front of a table of jumps.
+        let with_table = |code: &[u8]| {
+            let mut image = Image::raw(code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+            image.tables.add(0x1006, 10);
+            lift(&image, 0x1000, &Limits::default())
+        };
+        let l = with_table(&code).unwrap();
+        assert!(l.assumptions.iter().any(|a| a.contains("sub_1010 (a table begins behind the call at 0x1000)")));
+        // 1010: ret. It does return, whatever the table says.
+        code[16] = 0xc3;
+        let mut image = Image::raw(&code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+        image.starts.push((0x1006, 0, How::Symbol));
+        let l = lift(&image, 0x1000, &Limits::default()).unwrap();
+        assert!(l.function.blocks.iter().any(|b| matches!(b.term, Some(Term::Ret(_)))), "{}", l.function);
+        assert!(!l.assumptions.iter().any(|a| a.contains("do not return")), "{:?}", l.assumptions);
+        assert!(with_table(&code).unwrap_err().reason.contains("no code"));
+    }
+
+    /// 1000: call 1010; mov eax, 1; ret. 1010: the code. The function there has this name.
+    fn calls(name: &str, code: &[u8]) -> Image {
+        let mut all = vec![0xe8, 0x0b, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3];
+        all.resize(16, 0xcc);
+        all.extend(code);
+        let mut image = Image::raw(&all, 0x1000, firefly_ir::Abi::SysV).unwrap();
+        image.names.insert(0x1010, name.into());
+        image
+    }
+
+    fn returns(l: &Lifted) -> bool {
+        l.function.blocks.iter().any(|b| matches!(b.term, Some(Term::Ret(_))))
+    }
+
+    /// Anybody can call a function `exit`. If its code comes back that counts.
+    #[test]
+    fn a_name_is_no_proof() {
+        let lifted = |name: &str, code: &[u8]| lift(&calls(name, code), 0x1000, &Limits::default());
+        // jmp 1010; ud2; syscall and then jmp to it; int3, ret; int1, ret; int 29, ret; call of what lies behind int3.
+        for code in [
+            &[0xeb, 0xfe][..],
+            &[0x0f, 0x0b],
+            &[0x0f, 0x05, 0xeb, 0xfc],
+            &[0xcc, 0xc3],
+            &[0xf1, 0xc3],
+            &[0xcd, 0x29, 0xc3],
+            &[0xe8, 1, 0, 0, 0, 0xcc, 0xc3],
+        ] {
+            let l = lifted("exit", code).unwrap();
+            assert!(!returns(&l) && l.assumptions.iter().any(|a| a == "These functions do not return: exit."));
+            assert!(returns(&lifted("exits", code).unwrap()));
+        }
+        // ret; je 1012, ret; call 1016, ret; call 1010, ret; call of the address behind it.
+        for code in [
+            &[0xc3][..],
+            &[0x74, 0, 0xc3],
+            &[0xe8, 1, 0, 0, 0, 0xc3, 0xc3],
+            &[0x74, 5, 0xe8, 0xf9, 0xff, 0xff, 0xff, 0xc3],
+            &[0xe8, 0, 0, 0, 0, 0x58, 0xc3],
+            // int 2d, ret: a debugger stops there, and the program goes on.
+            &[0xcd, 0x2d, 0xc3],
+            // jmp [rax]: who knows where to.
+            &[0xff, 0x20],
+            // call 1016, int3. 1016: pop rcx, ret, and that is to the caller of the function.
+            &[0xe8, 1, 0, 0, 0, 0xcc, 0x59, 0xc3],
+            // Nothing that can be read.
+            &[0x06],
+        ] {
+            let l = lifted("exit", code).unwrap();
+            assert!(returns(&l), "{code:x?}\n{}", l.function);
+            assert!(!l.assumptions.iter().any(|a| a.contains("do not return")), "{:?}", l.assumptions);
+        }
+        // The way back is far away, and then too far to be looked for.
+        for n in [100, 3000, 5000] {
+            let long = [&vec![0x90; n][..], &[0xc3]].concat();
+            assert!(returns(&lifted("exit", &long).unwrap()), "{n}");
+        }
+        // Code that is called like a stack probe or a thunk, and is none: `rax` is gone behind the call.
+        for name in ["__chkstk", "___chkstk_ms", "___chkstk_darwin", "__rust_probestack", "__x86_indirect_thunk_rax"] {
+            let l = lifted(name, &[0xc3]).unwrap();
+            assert_eq!(l.calls.len(), 1, "{name}");
+            assert_eq!((l.calls[0].target, l.calls[0].tail), (Some(0x1010), false));
+        }
+        for name in ["setjmp", "_setjmp@@GLIBC_2.2.5", "vfork", "__intrinsic_setjmpex"] {
+            assert!(lifted(name, &[0xc3]).unwrap_err().reason.contains("twice"), "{name}");
+            // The graph for reading goes on, and names the place.
+            let g = cfg(&calls(name, &[0xc3]), 0x1000, &Limits::default()).unwrap();
+            assert!(g.holes.len() == 1 && g.holes[0].addr == 0x1000, "{:?}", g.holes);
+            assert!(g.blocks.iter().flat_map(|b| &b.lines).any(|l| l.addr == 0x1005));
+        }
+    }
+
+    /// A symbol in the middle of a function. What is jumped to is a tail call, unless the code before it goes on there.
+    #[test]
+    fn a_name_inside_of_a_function() {
+        // 1000: test edi, edi; je 1010. 1004: nop, up to 1010. 1010: mov eax, 1; ret.
+        let mut code = vec![0x85, 0xff, 0x74, 0x0c];
+        code.resize(16, 0x90);
+        code.extend([0xb8, 1, 0, 0, 0, 0xc3]);
+        let go = |code: &[u8]| {
+            let mut image = Image::raw(code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+            image.starts.push((0x1010, 0, How::Symbol));
+            lift(&image, 0x1000, &Limits::default()).unwrap()
+        };
+        let l = go(&code);
+        assert!(l.calls.is_empty() && !l.function.to_string().contains("call"), "{}", l.function);
+        assert!(!l.assumptions.iter().any(|a| a.contains("called")), "{:?}", l.assumptions);
+        // 100f: ret.
+        code[15] = 0xc3;
+        let l = go(&code);
+        assert_eq!(l.calls.iter().map(|c| (c.addr, c.tail)).collect::<Vec<_>>(), [(0x1010, true)]);
+    }
+
+    /// A pointer from somewhere, or a function of the file if there is none.
+    #[test]
+    fn a_function_in_place_of_a_pointer() {
+        // 1000: test rdi, rdi; je 100a; mov rax, rsi; jmp 1011. 100a: lea rax, [1020]. 1011: jmp rax. 1020: ret.
+        let mut code =
+            vec![0x48, 0x85, 0xff, 0x74, 5, 0x48, 0x89, 0xf0, 0xeb, 7, 0x48, 0x8d, 5, 15, 0, 0, 0, 0xff, 0xe0];
+        code.resize(0x20, 0xcc);
+        code.push(0xc3);
+        let mut image = Image::raw(&code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+        assert!(lift(&image, 0x1000, &Limits::default()).unwrap_err().reason.contains("could not be found"));
+        image.starts.push((0x1020, 0, How::Unwind));
+        let l = lift(&image, 0x1000, &Limits::default()).unwrap();
+        assert_eq!(l.calls.iter().map(|c| (c.addr, c.target, c.tail)).collect::<Vec<_>>(), [(0x1011, None, true)]);
+    }
+
+    /// From another library: a stack probe, by its name, and functions that return twice or never.
+    #[test]
+    fn calls_of_imports() {
+        // 1000: push rdi; mov eax, 1000; call [1100]; mov rax, [rsp]; lea rsp, [rsp+8]; ret.
+        let mut code = vec![0x57, 0xb8, 0, 0x10, 0, 0, 0xff, 0x15, 0xf4, 0, 0, 0, 0x48, 0x8b, 4, 0x24];
+        code.extend([0x48, 0x8d, 0x64, 0x24, 8, 0xc3]);
+        code.resize(0x108, 0xcc);
+        // The same through code that only jumps there and that no table of the file knows: 1080: jmp [1100]. 1090: endbr64;
+        // jmp 1080.
+        code[0x80..0x86].copy_from_slice(&[0xff, 0x25, 0x7a, 0, 0, 0]);
+        code[0x90..0x96].copy_from_slice(&[0xf3, 0x0f, 0x1e, 0xfa, 0xeb, 0xea]);
+        let through = |to: u32| {
+            let mut code = code.clone();
+            // call; nop.
+            code[6] = 0xe8;
+            code[7..11].copy_from_slice(&(to - 0x100b).to_le_bytes());
+            code[11] = 0x90;
+            code
+        };
+        let ways = [code.clone(), through(0x1080), through(0x1090)];
+        let from = |code: &[u8], name: &str| {
+            let mut image = Image::raw(code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+            image.slots.insert(0x1100, name.into());
+            image.fixes.insert(0x1100, image::Fix::Unknown);
+            let l = lift(&image, 0x1000, &Limits::default());
+            // Nothing else comes out if the file says that a function begins there.
+            image.begin(0x1080);
+            let again = lift(&image, 0x1000, &Limits::default());
+            let short = |l: &Result<Lifted, Refusal>| l.as_ref().map(returns).map_err(|r| r.reason.clone());
+            assert_eq!(short(&l), short(&again), "{name}");
+            l
+        };
+        for way in &ways {
+            assert!(from(way, "setjmp").unwrap_err().reason.contains("twice"));
+            let l = from(way, "abort").unwrap();
+            assert!(!returns(&l) && l.assumptions.iter().any(|a| a == "These functions do not return: abort."));
+            let l = from(way, "__chkstk").unwrap();
+            assert!(l.calls.is_empty() && l.assumptions.iter().any(|a| a.contains("The stack probe __chkstk changes")));
+            let l = from(way, "puts").unwrap();
+            assert!(returns(&l) && l.calls.len() == 1 && l.calls[0].name.as_deref() == Some("puts"));
+        }
+        // 1080 has a name of its own: what it goes on to counts.
+        let named = |code: &[u8], at: u64, own: &str, import: &str| {
+            let mut image = Image::raw(code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+            image.slots.insert(0x1100, import.into());
+            image.fixes.insert(0x1100, image::Fix::Unknown);
+            image.names.insert(at, own.into());
+            lift(&image, 0x1000, &Limits::default())
+        };
+        let no_return = |l: &Lifted, who: &str| {
+            !returns(l) && l.assumptions.contains(&format!("These functions do not return: {who}."))
+        };
+        assert!(no_return(&named(&through(0x1080), 0x1080, "die", "abort").unwrap(), "die (goes on to abort)"));
+        let l = named(&through(0x1080), 0x1080, "exit", "puts").unwrap();
+        assert!(returns(&l) && l.calls[0].name.as_deref() == Some("exit"));
+        assert!(named(&through(0x1080), 0x1080, "die", "setjmp").unwrap_err().reason.contains("twice"));
+        // 10a0: inc eax; jmp [1100]. That is a function of the file, with a tail call.
+        let mut inner = through(0x10a0);
+        inner[0xa0..0xa8].copy_from_slice(&[0xff, 0xc0, 0xff, 0x25, 0x58, 0, 0, 0]);
+        assert!(no_return(&named(&inner, 0x10a0, "exit", "abort").unwrap(), "exit"));
+        assert!(returns(&named(&inner, 0x10a0, "exit", "puts").unwrap()));
+        assert!(returns(&named(&inner, 0x10a0, "die", "abort").unwrap()));
+        // A jump to such code is a tail call.
+        let mut jump = code.clone();
+        jump[..5].copy_from_slice(&[0xe9, 0x7b, 0, 0, 0]);
+        assert!(from(&jump, "setjmp").unwrap_err().reason.contains("twice"));
+        assert!(from(&jump, "puts").unwrap().calls[0].tail);
+        let go = |name: &str| from(&code, name);
+        for name in ["__chkstk", "___chkstk_ms", "___chkstk_darwin"] {
+            let l = go(name).unwrap();
+            let text = l.function.to_string();
+            assert!(l.calls.is_empty() && returns(&l), "{text}");
+            for gone in ["r10", "r11", "zf", "cf", "of", "sf", "pf"] {
+                assert!(text.contains(&format!("havoc {gone}")), "{gone}: {text}");
+            }
+            // The `push`, and what the probe may leave below.
+            assert_eq!(text.matches("mem64[rsp - ").count(), 1 + 3, "{text}");
+            assert!(l.assumptions.iter().any(|a| a.contains(&format!("The stack probe {name} changes only"))));
+        }
     }
 
     #[test]

@@ -94,8 +94,9 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
     if limit > r.len() {
         return bad("the load commands go past the end of the file");
     }
-    let (mut symtab, mut main, mut pc, mut starts, mut trie, mut chained, mut info, mut old) =
-        (None, None, None, None, None, None, None, false);
+    let (mut symtab, mut main, mut pc, mut starts, mut trie, mut chained, mut info, mut old, mut linker) =
+        (None, None, None, None, None, None, None, false, false);
+    let mut tables = None;
     let mut stubs = Vec::new();
     let mut at = start;
     // The segments as the fixups count them, those left out below as well.
@@ -119,6 +120,7 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
                 img.libraries.push(name);
             }
             0x8000_0028 => main = c.u64(8),
+            0xe => linker = true,
             // The program counter in the state of the first thread.
             5 => {
                 pc = match c.u32(8) {
@@ -129,11 +131,12 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
                 }
             }
             0x26 => starts = pair(8),
+            0x29 => tables = pair(8),
             0x21 | 0x2c => {
                 if let (Some((off, n)), Some(1..)) = (pair(8), c.u32(16)) {
                     img.note("a part of the code is encrypted");
                     if let Some(a) = img.addr_of(off) {
-                        img.copied.push((a, n));
+                        img.copied.add(a, n);
                     }
                 }
             }
@@ -146,6 +149,10 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
             _ => {}
         }
         at = end;
+    }
+    // It is dyld that takes the right to write away. Where it does not load the file nobody does.
+    if !(img.kind == Kind::Library || img.kind == Kind::Executable && linker) {
+        img.sealed.clear();
     }
     let text = img.segments.iter().find(|s| s.name == "__TEXT").map(|s| s.addr);
     img.base = text.or_else(|| img.segments.iter().map(|s| s.addr).min()).unwrap_or(0);
@@ -167,6 +174,15 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
             img.starts.push((a, 0, How::Unwind));
         }
     }
+    if let Some((off, n)) = tables.filter(|_| img.kind != Kind::Object) {
+        let list = r.part(off, n);
+        for k in (0..list.len()).step_by(8).take(MAX_FIXES) {
+            let (Some(from), Some(size)) = (list.u32(k), list.u16(k + 4)) else { break };
+            if let Some(a) = img.addr_of(from.into()) {
+                img.tables.add(a, size.into());
+            }
+        }
+    }
     if img.kind != Kind::Object {
         if let Some((off, n)) = chained {
             chains(&mut img, r.part(off, n), &table)?;
@@ -180,8 +196,7 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
     }
     if old {
         img.note("relocations of the old kind: the data they may change is not read");
-        let data: Vec<_> = img.segments.iter().filter(|s| !s.exec).map(|s| (s.addr, s.size)).collect();
-        img.copied.extend(data);
+        img.segments.iter().filter(|s| !s.exec).for_each(|s| img.copied.add(s.addr, s.size));
     }
     if let Some(((symoff, nsyms), (stroff, strsize))) = symtab {
         symbols(&mut img, &r, wide, symoff, nsyms, r.part(stroff, strsize));
@@ -221,7 +236,7 @@ fn segment(
         }
         // SG_READ_ONLY: dyld takes the right to write away once the pointers are in.
         if flags & 0x10 != 0 {
-            img.sealed.push((addr, size));
+            img.sealed.add(addr, size);
         }
         let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
         img.segments.push(Segment { name, addr, size, offset, file_size, read, write, exec });
@@ -245,6 +260,11 @@ fn segment(
         let exec = flags & 0x8000_0400 != 0;
         if flags & 0xff == 8 && step > 0 && !object {
             stubs.push((addr, size, step));
+        }
+        // The Objective-C runtime changes lists of methods and classes, also in memory that is read-only otherwise. The
+        // names in the segment of the code stay as they are.
+        if prot & 2 != 0 && sect.starts_with("__objc") {
+            img.loose.add(addr, size);
         }
         img.sections.push(Section {
             name: if object { format!("{seg},{sect}") } else { sect },

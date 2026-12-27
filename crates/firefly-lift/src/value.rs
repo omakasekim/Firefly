@@ -33,6 +33,9 @@ pub(crate) enum Val {
     Bits(u64, u64),
     /// So many bytes above a base.
     Base(Base, u64),
+    /// This base, if nothing has overwritten it where it was saved on the stack. As that is not known, any value: it
+    /// may show that a function is at its end, but nothing else follows from it.
+    Saved(Base),
 }
 
 pub(crate) fn full(w: Width) -> u64 {
@@ -44,6 +47,11 @@ pub(crate) fn top(w: Width) -> Val {
 }
 
 impl Val {
+    /// Whether this is the base itself, or was when it was saved.
+    pub fn stands_for(&self, b: Base) -> bool {
+        *self == Val::Base(b, 0) || *self == Val::Saved(b)
+    }
+
     pub fn one(v: u64) -> Val {
         Val::Set(vec![v])
     }
@@ -130,7 +138,8 @@ impl Val {
         match (self, o) {
             (a, b) if a == b => a.clone(),
             (Val::Set(a), Val::Set(b)) => Val::set(a.iter().chain(b).copied().collect()),
-            (Val::Any | Val::Base(..), _) | (_, Val::Any | Val::Base(..)) => Val::Any,
+            (Val::Saved(a), Val::Base(b, 0)) | (Val::Base(b, 0), Val::Saved(a)) if a == b => Val::Saved(*a),
+            (Val::Any | Val::Base(..) | Val::Saved(_), _) | (_, Val::Any | Val::Base(..) | Val::Saved(_)) => Val::Any,
             (Val::Bits(..), _) | (_, Val::Bits(..)) => {
                 let ((z, o1), (y, p)) = (self.known(), o.known());
                 Val::bits(64, z & y, o1 & p)
@@ -147,6 +156,9 @@ impl Val {
         if w > 64 {
             return Val::Any;
         }
+        if matches!(self, Val::Saved(_)) {
+            return self.clone();
+        }
         let (zero, one) = self.known();
         Val::bits(w, zero, one)
     }
@@ -155,7 +167,10 @@ impl Val {
     pub fn meet(&self, o: &Val) -> Option<Val> {
         match (self, o) {
             (Val::Any, x) | (x, Val::Any) => Some(x.clone()),
+            // Both are true. A place on the stack is worth more: a write to it is seen.
+            (Val::Base(b, _), Val::Base(c, _)) if c.is_stack() && !b.is_stack() => Some(o.clone()),
             (b @ Val::Base(..), _) | (_, b @ Val::Base(..)) => Some(b.clone()),
+            (s @ Val::Saved(_), _) | (_, s @ Val::Saved(_)) => Some(s.clone()),
             (Val::Set(v), x) | (x, Val::Set(v)) => {
                 let v: Vec<u64> = v.iter().copied().filter(|v| x.has(*v)).collect();
                 if v.is_empty() { None } else { Some(Val::Set(v)) }
@@ -204,7 +219,7 @@ impl Val {
         if n == w {
             return self.clone();
         }
-        if matches!(self, Val::Base(..)) {
+        if matches!(self, Val::Base(..) | Val::Saved(_)) {
             return top(n);
         }
         if let Some(v) = self.map(|v| v >> lo & full(n)) {
@@ -420,7 +435,90 @@ pub(crate) fn concat(a: Expr, b: Expr) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use firefly_ir::Loc;
     use firefly_ir::interp::mix;
+
+    /// A random expression of a width, once as it is written and once as the constructors shorten it.
+    fn some(n: &mut u64, w: Width, deep: u32) -> (Expr, Expr) {
+        let mut rnd = |k: u64| {
+            *n += 1;
+            mix(*n) % k
+        };
+        let kind = if deep == 0 { rnd(2) } else { rnd(8) };
+        let (small, large) = (1 + rnd(u64::from(w)) as u8, w + rnd(129 - u64::from(w)) as u8);
+        let (pick, twice, half) = (rnd(1 << 20), rnd(4) == 0, rnd(2) == 0);
+        match kind {
+            0 => {
+                let v = [0, 1, u128::MAX, u128::from(pick), u128::from(mix(pick)) << 32][pick as usize % 5];
+                (Expr::int(w, v), Expr::int(w, v))
+            }
+            1 => (Expr::Loc(Loc::Tmp(pick as u32 % 3, w)), Expr::Loc(Loc::Tmp(pick as u32 % 3, w))),
+            2..=4 => {
+                use BinOp::*;
+                let op = [Add, Sub, Mul, UDiv, URem, SDiv, SRem, And, Or, Xor, Shl, LShr, AShr][pick as usize % 13];
+                let (a, x) = some(n, w, deep - 1);
+                let (b, y) = if twice { (a.clone(), x.clone()) } else { some(n, w, deep - 1) };
+                (Expr::bin(op, a, b), bin(op, x, y))
+            }
+            5 => {
+                let (a, x) = some(n, large, deep - 1);
+                let lo = (pick % u64::from(large - w + 1)) as u8;
+                (Expr::extract(lo + w - 1, lo, a), extract(lo + w - 1, lo, x))
+            }
+            6 => {
+                let (a, x) = some(n, small, deep - 1);
+                match (small == w, half) {
+                    (true, _) => (a, zext(w, x)),
+                    (_, true) => (Expr::zext(w, a), zext(w, x)),
+                    (_, false) => (Expr::sext(w, a), sext(w, x)),
+                }
+            }
+            _ if small == w => some(n, w, deep - 1),
+            // Two parts, sometimes neighbours in the same value.
+            _ if twice => {
+                let (a, x) = some(n, large, deep - 1);
+                let (lo, cut) = ((pick % u64::from(large - w + 1)) as u8, w - small);
+                let high = |e: Expr, f: fn(u8, u8, Expr) -> Expr| f(lo + w - 1, lo + cut, e);
+                let low = |e: Expr, f: fn(u8, u8, Expr) -> Expr| f(lo + cut - 1, lo, e);
+                (
+                    Expr::concat(high(a.clone(), Expr::extract), low(a, Expr::extract)),
+                    concat(high(x.clone(), extract), low(x, extract)),
+                )
+            }
+            _ => {
+                let ((a, x), (b, y)) = (some(n, small, deep - 1), some(n, w - small, deep - 1));
+                (Expr::concat(a, b), concat(x, y))
+            }
+        }
+    }
+
+    /// The explorer calls two values the same, and decides branches, by what these constructors make.
+    #[test]
+    fn shorter_is_the_same() {
+        let (mut n, mut shorter) = (0, 0);
+        let count = |e: &Expr| {
+            let mut k = 0;
+            e.visit(&mut |_| k += 1);
+            k
+        };
+        for round in 0..40_000u64 {
+            let w = [1, 8, 16, 32, 64, 128, 24, 7][round as usize % 8];
+            let (plain, short) = some(&mut n, w, 1 + (round % 4) as u32);
+            assert_eq!((plain.width(), short.width()), (Ok(w), Ok(w)), "{plain}\n{short}");
+            shorter += u32::from(count(&short) < count(&plain));
+            for seed in 0..4 {
+                let mut s = firefly_ir::interp::State::default();
+                plain.visit(&mut |e| {
+                    if let Expr::Loc(l) = e {
+                        let v = mix(mix(seed) ^ u64::from(l.width()) << 8 ^ mix(round));
+                        s.set(*l, [u128::from(v) << 64 | u128::from(mix(v)), 0, u128::MAX, 1][seed as usize]);
+                    }
+                });
+                assert_eq!(s.eval(&plain), s.eval(&short), "{plain}\n{short}");
+            }
+        }
+        assert!(shorter > 5_000, "{shorter}");
+    }
 
     /// Random sets of small numbers, as all kinds of knowledge: whatever an operator makes of the elements has to
     /// be in what it makes of the sets.
@@ -438,13 +536,14 @@ mod tests {
                 let m = full(w);
                 let near = |r: u64, v: u64| if r == 0 { m - (v % 40).min(m) } else { v & m };
                 let x = near(rnd(3), rnd(1 << 20));
-                let v = match rnd(4) {
+                let v = match rnd(5) {
                     0 => Val::set((0..1 + rnd(5)).map(|_| rnd(1 << 18) & m).chain([x]).collect()),
                     1 => Val::range(x.saturating_sub(rnd(3000)), x.saturating_add(rnd(3000)).min(m)),
                     2 => {
                         let k = rnd(u64::MAX);
                         Val::bits(w, !x & k, x & k)
                     }
+                    3 if w == 64 => Val::Saved(Base::Return),
                     _ => top(w),
                 };
                 assert!(v.has(x), "{v:?} {x:#x}");

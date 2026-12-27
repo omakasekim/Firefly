@@ -26,6 +26,7 @@ impl Elf<'_> {
     }
 }
 
+const PAGE: u64 = 4096;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
@@ -147,10 +148,14 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
                     exec: flags & 1 != 0,
                 });
             }
-            PT_DYNAMIC => dynamic = Some((offset, file_size)),
+            PT_DYNAMIC => dynamic = Some((offset, addr)),
             3 => interpreter = true,
             PT_GNU_EH_FRAME => index = Some((offset, file_size, addr)),
-            PT_GNU_RELRO => img.sealed.push((addr, size)),
+            // Whole pages become read-only: not the last one if the range ends in the middle of it.
+            PT_GNU_RELRO => {
+                let end = addr.saturating_add(size) & !(PAGE - 1);
+                img.sealed.add(addr, end.saturating_sub(addr));
+            }
             _ => {}
         }
     }
@@ -162,8 +167,18 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
         img.entry = Some(entry);
     }
     let tls = |k: u8| k == 6;
-    if let Some((at, size)) = dynamic {
-        read_dynamic(&e, &mut img, at, size)?;
+    shared_pages(&mut img);
+    let mut early = true;
+    if let Some((at, addr)) = dynamic {
+        // The dynamic linker goes by the address, many tools by the place in the file.
+        let there = img.offset_of(addr);
+        if there != Some(at) {
+            img.note("the dynamic section is not where its header says: the one at its address is read");
+        }
+        early = read_dynamic(&e, &mut img, there.unwrap_or(at), addr, interpreter)?;
+    }
+    if early {
+        img.sealed.clear();
     }
 
     if let Some((at, size, addr)) = index {
@@ -240,6 +255,29 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
     Ok(img)
 }
 
+/// The kernel maps whole pages. If two segments have a part of the same page, one of them gets all of it, with its bytes
+/// and its rights.
+fn shared_pages(img: &mut Image) {
+    let all: Vec<Segment> = img.segments.iter().filter(|s| s.size > 0).cloned().collect();
+    let pages = |s: &Segment| (s.addr & !(PAGE - 1), s.addr.saturating_add(s.size - 1) | (PAGE - 1));
+    for (n, a) in all.iter().enumerate() {
+        for b in &all[n + 1..] {
+            let ((from, to), (start, end)) = (pages(a), pages(b));
+            let (from, to) = (from.max(start), to.min(end));
+            if from > to {
+                continue;
+            }
+            let size = (to - from).saturating_add(1);
+            if a.offset.wrapping_sub(a.addr) != b.offset.wrapping_sub(b.addr) {
+                img.note("two segments have different parts of the file in one page: what is there is not read");
+                img.copied.add(from, size);
+            } else if a.write != b.write {
+                img.loose.add(from, size);
+            }
+        }
+    }
+}
+
 fn add_symbol(img: &mut Image, name: String, s: &Sym) {
     let kind = match s.kind {
         2 | 10 => SymbolKind::Function,
@@ -252,22 +290,38 @@ fn add_symbol(img: &mut Image, name: String, s: &Sym) {
     img.symbols.push(Symbol { name, addr: s.value, size: s.size, kind });
 }
 
-fn read_dynamic(e: &Elf, img: &mut Image, at: u64, size: u64) -> Result<(), LoadError> {
+/// Tells whether code of the file runs before the dynamic linker has made its data read-only: then the data may have
+/// changed by that time.
+fn read_dynamic(e: &Elf, img: &mut Image, at: u64, addr: u64, interpreter: bool) -> Result<bool, LoadError> {
     let r = &e.r;
     let step = e.size(16, 8);
     let mut tags: BTreeMap<u64, u64> = BTreeMap::new();
     let mut needed = Vec::new();
-    for i in 0..(size / step).min(4096) {
+    // To the end mark, whatever size the program header tells: that is how the dynamic linker reads it.
+    for i in 0..4096 {
         let Some(p) = at.checked_add(i * step) else { break };
         let (Some(tag), Some(v)) = (e.word(p, p), e.word(p + 8, p + 4)) else { break };
         match tag {
             0 => break,
             1 => needed.push(v),
             _ => {
+                // DT_DEBUG: the dynamic linker writes here where its own list of libraries is.
+                if tag == 21 && e.wide {
+                    img.fix(addr.wrapping_add(i * step + 8), Fix::Unknown)?;
+                }
                 tags.insert(tag, v);
             }
         }
     }
+    // The second and the third entry of the global offset table are for the dynamic linker.
+    if let (Some(got), true) = (tags.get(&3), e.wide) {
+        img.fix(got.wrapping_add(8), Fix::Unknown)?;
+        img.fix(got.wrapping_add(16), Fix::Unknown)?;
+    }
+    // A program without an interpreter starts itself, and so does the dynamic linker. DF_1_PIE tells that it is a
+    // program, not a library.
+    let program = img.kind == Kind::Executable || tags.get(&0x6fff_fffb).is_some_and(|f| f & 0x0800_0000 != 0);
+    let mut early = !interpreter && (program || needed.is_empty() && img.entry.is_some());
     let off = |img: &Image, tag: u64| tags.get(&tag).and_then(|a| img.offset_of(*a));
     let strings = match off(img, 5) {
         Some(at) => r.part(at, tags.get(&10).copied().unwrap_or(u64::MAX)),
@@ -323,16 +377,15 @@ fn read_dynamic(e: &Elf, img: &mut Image, at: u64, size: u64) -> Result<(), Load
                     break;
                 };
                 let index = info >> 32;
+                // R_X86_64_IRELATIVE, or a symbol of the kind STT_GNU_IFUNC: a function is called for the address.
+                early |= info as u32 == 37 || sym(index).is_some_and(|s| s.kind == 10 && s.section != 0);
                 match info as u32 {
                     0 => {}
                     8 => img.fix(place, Fix::Value(addend))?,
                     // The loader copies a variable of a library here.
                     5 => {
-                        if img.copied.len() >= 4096 {
-                            return bad("too many copied symbols");
-                        }
                         let n = sym(index).map_or(0, |s| s.size);
-                        img.copied.push((place, n.max(8)));
+                        img.copied.add(place, n.max(8));
                     }
                     ty => {
                         img.fix(place, Fix::Unknown)?;
@@ -382,7 +435,7 @@ fn read_dynamic(e: &Elf, img: &mut Image, at: u64, size: u64) -> Result<(), Load
             }
         }
     }
-    Ok(())
+    Ok(early)
 }
 
 /// Packed relative relocations: an address, then bit maps of the 63 words after it.

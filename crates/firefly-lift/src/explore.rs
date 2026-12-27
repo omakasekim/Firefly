@@ -10,11 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use firefly_ir::{Abi, BinOp, CmpOp, Expr, Loc, RSP, Stmt, Term, UnOp, Width};
-use iced_x86::{
-    Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, MandatoryPrefix, Mnemonic, OpKind, Register,
-};
+use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Loc, RSP, Stmt, Term, UnOp, Width};
+use iced_x86::{Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, MandatoryPrefix, Mnemonic, OpKind};
 
+use crate::callee::{self, Callee, plain};
 use crate::image::{Arch, How, Image, Kind};
 use crate::insn::{self, Ctx, End, To};
 use crate::value::{self, Base, Val, full, top};
@@ -117,7 +116,7 @@ pub(crate) struct Node {
 }
 
 pub(crate) struct Explorer<'a> {
-    img: &'a Image,
+    pub(crate) img: &'a Image,
     entry: u64,
     limits: &'a Limits,
     mode: Mode,
@@ -127,9 +126,17 @@ pub(crate) struct Explorer<'a> {
     ids: HashMap<Point, u32>,
     /// The address a symbol was loaded from.
     from: HashMap<u32, Expr>,
+    /// Symbols for what was loaded from the function's own frame without knowing what is there.
+    lost: BTreeSet<u32>,
     /// For loads from the file: how they follow from an index.
     rows: HashMap<u32, (Place, Table)>,
     results: BTreeSet<u32>,
+    /// What is in the registers at the entry.
+    given: BTreeSet<u32>,
+    /// Symbols for what several paths bring, which on every one of them is the address of a function.
+    pointers: BTreeSet<u32>,
+    /// One of them is none any more, since another path has come.
+    dropped: bool,
     temps: HashMap<(Place, Width), Loc>,
     /// The loads whose selectors a jump needs. When there are new ones the nodes have to be written again.
     pub kept: BTreeSet<Place>,
@@ -137,6 +144,9 @@ pub(crate) struct Explorer<'a> {
     aligned: BTreeMap<u32, Option<(i64, i64)>>,
     lifted: HashMap<(u64, Option<bool>), Result<insn::Lifted, String>>,
     decoded: HashMap<u64, Result<Instruction, String>>,
+    pub(crate) callees: HashMap<u64, Callee>,
+    /// Functions whose code was looked through for a way back, and whether there is one.
+    pub(crate) backs: HashMap<u64, bool>,
     tmp: u32,
     pub ins: BTreeMap<Key, State>,
     visits: HashMap<Key, u32>,
@@ -144,7 +154,10 @@ pub(crate) struct Explorer<'a> {
     owner: HashMap<u64, Key>,
     todo: BTreeSet<Key>,
     steps: usize,
+    /// Starts of other functions.
     known: BTreeSet<u64>,
+    /// One of them turned out to be a part of this function after a jump to it was taken for a call.
+    again: bool,
     /// Starts of functions in the tables of the file.
     bounds: BTreeSet<u64>,
     pub holes: BTreeMap<u64, Hole>,
@@ -159,9 +172,20 @@ pub(crate) struct Used {
     pub tables: BTreeMap<u64, Vec<u64>>,
     pub system_flags: bool,
     pub direction: bool,
-    pub probe: bool,
+    /// A write to the memory of the file, which was taken to be no write to the stack.
+    pub apart: bool,
+    /// A place where the function stops with an exception.
+    pub traps: bool,
+    /// Stack probes about which something is assumed: what they are called, and whether their code is known.
+    pub probes: BTreeSet<(String, bool)>,
     pub gone: BTreeSet<String>,
     pub tail: BTreeSet<u64>,
+}
+
+/// Whether a distance from the stack pointer is one that a program can have. Only for such ones the slots are kept
+/// apart by their numbers: further away they come around to the other side of the address space.
+fn is_near(off: u64) -> bool {
+    (off as i64).unsigned_abs() < 1 << 47
 }
 
 fn sym(id: u32, w: Width) -> Expr {
@@ -310,7 +334,7 @@ impl State {
                     }
                     ((**x).clone(), val)
                 }
-                Expr::Zext(_, x) => {
+                Expr::Zext(_, x) if !matches!(v, Val::Base(..)) => {
                     let m = full(x.width().unwrap_or(64));
                     match v.meet(&Val::Range(0, m)) {
                         Some(val) => ((**x).clone(), val),
@@ -348,6 +372,15 @@ impl State {
                 if w > 64 {
                     return vec![];
                 }
+                // How the zero flag asks whether two values are the same.
+                let mut same = match (op, &**a, &**b) {
+                    (CmpOp::Eq | CmpOp::Ne, Expr::Bin(BinOp::Sub | BinOp::Xor, x, y), Expr::Const(_, 0))
+                        if !matches!(**y, Expr::Const(..)) =>
+                    {
+                        self.follows(&Expr::cmp(*op, (**x).clone(), (**y).clone()), truth)
+                    }
+                    _ => vec![],
+                };
                 let (op, a, b) = match (op, truth) {
                     (_, true) => (*op, a, b),
                     (CmpOp::Eq, _) => (CmpOp::Ne, a, b),
@@ -385,10 +418,9 @@ impl State {
                     CmpOp::Ule => out.extend([(a, Val::range(0, bh)), (b, Val::range(al, full(w)))]),
                     _ => {}
                 }
-                out.into_iter()
-                    .filter(|(_, v)| !matches!(v, Val::Any | Val::Base(..)))
-                    .map(|(e, v)| self.inner((**e).clone(), v))
-                    .collect()
+                let told = out.into_iter().filter(|(_, v)| !matches!(v, Val::Any | Val::Saved(_)));
+                same.extend(told.map(|(e, v)| self.inner((**e).clone(), v)));
+                same
             }
             _ => vec![(q.clone(), Val::one(truth.into()))],
         }
@@ -452,6 +484,8 @@ impl Run<'_, '_> {
         self.s.retire(id, |v| matches!(v, Val::Base(b, _) if *b == old));
         self.s.slots.retain(|k, _| k.0 != old);
         self.s.syms.insert(id, v);
+        self.x.from.remove(&id);
+        self.x.lost.remove(&id);
         sym(id, w)
     }
 
@@ -631,16 +665,10 @@ impl Run<'_, '_> {
         let at = self.s.eval(&a);
         if let Val::Base(b, off) = at
             && b.is_stack()
+            && is_near(off)
         {
             let off = off as i64;
-            // Inside a slot that was written as a whole.
-            let found = self
-                .s
-                .slots
-                .range((b, off.saturating_sub(15))..=(b, off))
-                .find(|((_, o), (k, _))| i128::from(*o) + i128::from(*k) >= i128::from(off) + i128::from(n))
-                .map(|((_, o), (k, c))| ((off - o) as u8, *k, c.clone()));
-            match found {
+            match self.inside(b, off, n) {
                 Some((skip, _, Cell::Is(e))) => return value::extract(skip * 8 + w - 1, skip * 8, e),
                 Some((skip, k, Cell::Within(v))) => {
                     let v = v.extract(skip * 8 + w - 1, skip * 8, k * 8);
@@ -648,7 +676,16 @@ impl Run<'_, '_> {
                 }
                 None => {}
             }
+            if let Some(e) = self.gather(b, off, n).filter(|e| size(e) <= 60) {
+                return e;
+            }
             let e = self.fresh(w, top(w));
+            // Behind the return address, and the 32 bytes that Windows has there, are what the caller hands over.
+            let given = 8 + i64::from(self.x.img.abi.home());
+            let own = self.x.place(b, off).is_none_or(|(low, _)| low < given);
+            if let (true, Expr::Loc(Loc::Tmp(id, _))) = (own, &e) {
+                self.x.lost.insert(*id);
+            }
             self.origin(&e, a);
             // Reading it again gives the same.
             if !self.s.slots.range((b, off.saturating_sub(15))..(b, off.saturating_add(n.into()))).any(|_| true) {
@@ -677,8 +714,46 @@ impl Run<'_, '_> {
             None => self.x.rows.remove(&id),
         };
         let e = self.renew(id, w, v);
+        // So far from the stack pointer that the slots are not followed.
+        if matches!(&at, Val::Base(b, _) if b.is_stack()) {
+            self.x.lost.insert(id);
+        }
         self.origin(&e, a);
         e
+    }
+
+    /// The slot that has all of these bytes, because it was written as a whole: where in it they begin, its size, and
+    /// what is in it.
+    fn inside(&self, b: Base, off: i64, n: u8) -> Option<(u8, u8, Cell)> {
+        let end = i128::from(off) + i128::from(n);
+        let mut near = self.s.slots.range((b, off.saturating_sub(15))..=(b, off));
+        let ((_, o), (k, c)) = near.find(|((_, o), (k, _))| i128::from(*o) + i128::from(*k) >= end)?;
+        Some(((off - o) as u8, *k, c.clone()))
+    }
+
+    /// Bytes of the stack that lie in several slots, if all of them are known.
+    fn gather(&self, b: Base, off: i64, n: u8) -> Option<Expr> {
+        if n > 8 {
+            return None;
+        }
+        let (mut at, end) = (off, off + i64::from(n));
+        let mut out = None;
+        while at < end {
+            // No two of them overlap, so it is the last one that begins there or before.
+            let ((_, from), (k, c)) = self.s.slots.range((b, at - 15)..=(b, at)).next_back()?;
+            let to = end.min(from + i64::from(*k));
+            let Cell::Is(e) = c else { return None };
+            if to <= at {
+                return None;
+            }
+            let part = value::extract((to - from) as u8 * 8 - 1, (at - from) as u8 * 8, e.clone());
+            out = Some(match out {
+                Some(low) => value::concat(part, low),
+                None => part,
+            });
+            at = to;
+        }
+        out
     }
 
     fn origin(&mut self, e: &Expr, a: Expr) {
@@ -693,32 +768,58 @@ impl Run<'_, '_> {
         }
     }
 
-    /// Whether a slot keeps its value when the program writes to an unknown address or calls a function: saved
-    /// registers and the return address. This is an assumption that the result names.
-    fn is_protected(&self, s: &Slot) -> bool {
-        match self.s.cell(&s.1) {
-            Val::Base(Base::Return, 0) => s.0 == 8,
-            Val::Base(Base::Entry(r), 0) => s.0 == 8 && r != RSP && self.x.img.abi.preserved().contains(&r),
-            _ => false,
-        }
+    /// The register that is saved in a slot, or the return address.
+    fn saved(&self, s: &Slot) -> Option<Base> {
+        let b = match self.s.cell(&s.1) {
+            Val::Base(b, 0) | Val::Saved(b) if s.0 == 8 => b,
+            _ => return None,
+        };
+        let kept = match b {
+            Base::Return => true,
+            Base::Entry(r) => r != RSP && self.x.img.abi.preserved().contains(&r),
+            Base::Aligned(_) => false,
+        };
+        kept.then_some(b)
     }
 
+    /// What is left of the stack when the program writes to an unknown address or calls a function. That this does
+    /// not hit the saved registers and the return address is an assumption that the result names. It is only good
+    /// for telling where a function ends: from [`Val::Saved`] nothing else follows.
     fn forget(&mut self) {
-        let keep: Vec<bool> = self.s.slots.values().map(|s| self.is_protected(s)).collect();
-        let mut it = keep.into_iter();
-        self.s.slots.retain(|_, _| it.next().unwrap_or(false));
+        let old = std::mem::take(&mut self.s.slots);
+        let kept = old.into_iter().filter_map(|(k, s)| Some((k, (8, Cell::Within(Val::Saved(self.saved(&s)?))))));
+        self.s.slots = kept.collect();
     }
 
     fn store(&mut self, n: u8, a: &Expr, v: Cell) {
         match self.s.eval(a) {
-            Val::Base(b, off) if b.is_stack() => {
+            Val::Base(b, off) if b.is_stack() && is_near(off) => {
                 let off = off as i64;
+                // What is there already. Compilers write `lock or dword [rsp], 0` where they need a fence, often over
+                // the return address.
+                if let (Cell::Is(new), Some((skip, _, Cell::Is(old)))) = (&v, self.inside(b, off, n))
+                    && value::extract((skip + n) * 8 - 1, skip * 8, old) == *new
+                {
+                    return;
+                }
                 let new = self.x.place(b, off);
+                let end = off + i64::from(n);
+                let mut rest = Vec::new();
                 let x = &self.x;
-                self.s.slots.retain(|(c, o), (k, _)| {
+                self.s.slots.retain(|(c, o), (k, old)| {
                     if *c == b {
-                        return i128::from(*o) + i128::from(*k) <= i128::from(off)
-                            || i128::from(off) + i128::from(n) <= i128::from(*o);
+                        let (from, to) = (*o, *o + i64::from(*k));
+                        if to <= off || end <= from {
+                            return true;
+                        }
+                        // The bytes before it and behind it stay.
+                        if let Cell::Is(e) = old {
+                            for (a, z) in [(from, off), (end, to)].into_iter().filter(|(a, z)| a < z) {
+                                let part = value::extract((z - from) as u8 * 8 - 1, (a - from) as u8 * 8, e.clone());
+                                rest.push((a, (z - a) as u8, Cell::Is(part)));
+                            }
+                        }
+                        return false;
                     }
                     match (new, x.place(*c, *o)) {
                         (Some((lo, hi)), Some((l, h))) => {
@@ -728,10 +829,11 @@ impl Run<'_, '_> {
                         _ => false,
                     }
                 });
+                rest.into_iter().for_each(|(o, k, c)| self.slot(b, o, k, c));
                 self.slot(b, off, n, v);
             }
-            // The file's own memory is not the stack.
-            Val::Set(v) if v.iter().all(|a| self.x.img.segment_at(*a).is_some()) => {}
+            // The file's own memory is not the stack. That is an assumption, too.
+            Val::Set(v) if v.iter().all(|a| self.x.img.holds(*a, n)) => self.x.used.apart = true,
             _ => self.forget(),
         }
     }
@@ -777,15 +879,22 @@ impl Run<'_, '_> {
         let keep = self.x.img.abi.preserved();
         self.s.cells.retain(|l, _| matches!(l, Loc::Reg(r) if keep.contains(r)) || matches!(l, Loc::Base(_)));
         self.forget();
-        // Below the stack pointer the callee has its own frame.
+        // Below the stack pointer the callee has its own frame, and some bytes from there on may be its own, too.
         if let Val::Base(b, off) = self.s.reg(RSP)
             && b.is_stack()
         {
-            let top = self.x.place(b, off as i64);
+            let off = off as i64;
+            let top = self.x.place(b, off);
+            let own = i128::from(self.x.img.abi.home());
             let x = &self.x;
-            self.s.slots.retain(|(c, o), _| match (top, x.place(*c, *o)) {
-                (Some((_, hi)), Some((lo, _))) => lo >= hi,
-                _ => false,
+            self.s.slots.retain(|(c, o), _| {
+                if *c == b {
+                    return i128::from(*o) >= i128::from(off) + own;
+                }
+                match (top, x.place(*c, *o)) {
+                    (Some((_, hi)), Some((lo, _))) => i128::from(lo) >= i128::from(hi) + own,
+                    _ => false,
+                }
             });
         }
         let id = self.x.id(Point::Result(self.at));
@@ -797,6 +906,19 @@ impl Run<'_, '_> {
 
 /// The number of the "statement" that ends a part.
 const END: usize = usize::MAX;
+
+const TWICE: &str = "a call of a function that may return twice";
+const ON_STACK: &str = "runs code that lies on the stack";
+
+fn on_stack(v: &Val) -> bool {
+    matches!(v, Val::Base(b, _) if b.is_stack())
+}
+
+/// What a thunk of the kind `call; mov [rsp], r; ret` leaves below the stack pointer.
+fn left_below(r: u8) -> Stmt {
+    let below = Expr::bin(BinOp::Sub, Expr::reg(RSP), Expr::int(64, 8));
+    Stmt::Store { bytes: 8, addr: below, value: Expr::reg(r) }
+}
 
 /// An expression with a number in place of one that occurs in it.
 fn replace(e: &Expr, old: &Expr, new: u64) -> Expr {
@@ -820,44 +942,6 @@ fn replace(e: &Expr, old: &Expr, new: u64) -> Expr {
 
 type Res<T> = Result<T, Refusal>;
 
-/// Functions that do not come back. Of an import by ordinal the name is not known, and then the code behind the call
-/// is followed, which is never wrong.
-const GONE: [&str; 26] = [
-    "abort",
-    "exit",
-    "_exit",
-    "_Exit",
-    "quick_exit",
-    "__stack_chk_fail",
-    "__stack_chk_fail_local",
-    "__assert_fail",
-    "__assert_rtn",
-    "__assert",
-    "__fortify_fail",
-    "__chk_fail",
-    "__cxa_throw",
-    "__cxa_rethrow",
-    "__cxa_bad_cast",
-    "_ZSt9terminatev",
-    "_Unwind_Resume",
-    "longjmp",
-    "_longjmp",
-    "siglongjmp",
-    "pthread_exit",
-    "ExitProcess",
-    "ExitThread",
-    "FatalExit",
-    "RtlFailFast",
-    "__report_gsfailure",
-];
-
-/// Only touches the pages of a large frame and keeps all registers.
-const PROBES: [&str; 5] = ["__chkstk", "___chkstk", "___chkstk_ms", "__chkstk_ms", "__chkstk_darwin"];
-
-fn plain(name: &str) -> &str {
-    name.split('@').next().unwrap_or(name)
-}
-
 impl<'a> Explorer<'a> {
     pub fn new(img: &'a Image, entry: u64, limits: &'a Limits, mode: Mode, want_af: bool) -> Explorer<'a> {
         let known = img.starts.iter().filter(|s| s.2 != How::Unwind && s.2 != How::Init).map(|s| s.0);
@@ -873,13 +957,19 @@ impl<'a> Explorer<'a> {
             needs_af: false,
             ids: HashMap::new(),
             from: HashMap::new(),
+            lost: BTreeSet::new(),
             rows: HashMap::new(),
             results: BTreeSet::new(),
+            given: BTreeSet::new(),
+            pointers: BTreeSet::new(),
+            dropped: false,
             temps: HashMap::new(),
             kept: BTreeSet::new(),
             aligned: BTreeMap::new(),
             lifted: HashMap::new(),
             decoded: HashMap::new(),
+            callees: HashMap::new(),
+            backs: HashMap::new(),
             tmp: 0,
             ins: BTreeMap::new(),
             visits: HashMap::new(),
@@ -888,6 +978,7 @@ impl<'a> Explorer<'a> {
             todo: BTreeSet::new(),
             steps: 0,
             known,
+            again: false,
             holes: BTreeMap::new(),
             used: Used::default(),
         }
@@ -982,7 +1073,7 @@ impl<'a> Explorer<'a> {
         }
     }
 
-    fn decode(&mut self, at: u64) -> Result<Instruction, String> {
+    pub(crate) fn decode(&mut self, at: u64) -> Result<Instruction, String> {
         if let Some(r) = self.decoded.get(&at) {
             return r.clone();
         }
@@ -995,7 +1086,11 @@ impl<'a> Explorer<'a> {
         let mut s = State { df: Some(false), ..State::default() };
         for r in 0..16 {
             let id = self.id(Point::Entry(Loc::Reg(r)));
-            s.syms.insert(id, Val::Base(Base::Entry(r), 0));
+            self.given.insert(id);
+            // Only of these it matters whether they are as at the entry. Of the others something else can be learned.
+            if r == RSP || self.img.abi.preserved().contains(&r) {
+                s.syms.insert(id, Val::Base(Base::Entry(r), 0));
+            }
             s.cells.insert(Loc::Reg(r), Cell::Is(sym(id, 64)));
         }
         let id = self.id(Point::Return);
@@ -1019,6 +1114,30 @@ impl<'a> Explorer<'a> {
         if !self.img.is_code(entry) {
             return self.refuse(entry, "there is no code at this address");
         }
+        self.explore()?;
+        while std::mem::take(&mut self.again) {
+            // Every time there is one start less that is taken for another function.
+            self.ins.clear();
+            self.visits.clear();
+            self.leaders.clear();
+            self.owner.clear();
+            self.todo.clear();
+            self.aligned.clear();
+            self.from.clear();
+            self.lost.clear();
+            self.rows.clear();
+            self.results.clear();
+            self.pointers.clear();
+            self.kept.clear();
+            self.holes.clear();
+            self.used = Used::default();
+            self.explore()?;
+        }
+        Ok(())
+    }
+
+    fn explore(&mut self) -> Res<()> {
+        let entry = self.entry;
         let first = self.start();
         self.leaders.insert(entry);
         self.arrive(Key::At(entry, 0), first);
@@ -1026,7 +1145,7 @@ impl<'a> Explorer<'a> {
             if self.ins.len() > self.limits.blocks {
                 return self.refuse(entry, format!("more than {} blocks", self.limits.blocks));
             }
-            if self.steps > self.limits.steps {
+            if self.is_tired() {
                 return self.refuse(entry, "too much work for the limits");
             }
             let (_, outs) = self.walk(key)?;
@@ -1035,6 +1154,12 @@ impl<'a> Explorer<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Counts one step. Tells whether there were more than the limits allow.
+    pub(crate) fn is_tired(&mut self) -> bool {
+        self.steps += 1;
+        self.steps > self.limits.steps
     }
 
     /// Brings a state to a node and marks the node if it learns something new.
@@ -1057,7 +1182,7 @@ impl<'a> Explorer<'a> {
         *visits += 1;
         let wide = *visits > 12;
         let new = self.join(to, &old, &s, wide);
-        if new != old {
+        if std::mem::take(&mut self.dropped) || new != old {
             self.ins.insert(to, new);
             self.todo.insert(to);
         }
@@ -1083,12 +1208,14 @@ impl<'a> Explorer<'a> {
         for (l, x) in &a.cells {
             if let Some(y) = b.cells.get(l) {
                 let id = self.id(Point::Meet(at, *l));
+                self.meet_pointers(id, [x, y]);
                 out.cells.insert(*l, one(x, y, id, l.width(), &mut out.syms));
             }
         }
         for (k, x) in &a.slots {
             if let Some(y) = b.slots.get(k).filter(|y| y.0 == x.0) {
                 let id = self.id(Point::MeetSlot(at, k.0, k.1));
+                self.meet_pointers(id, [&x.1, &y.1]);
                 out.slots.insert(*k, (x.0, one(&x.1, &y.1, id, x.0 * 8, &mut out.syms)));
             }
         }
@@ -1141,14 +1268,31 @@ impl<'a> Explorer<'a> {
     fn balanced(&self, s: &State) -> bool {
         let slot = s.slots.get(&(Base::Entry(RSP), 0));
         s.reg(RSP) == Val::Base(Base::Entry(RSP), 0)
-            && slot.is_some_and(|c| c.0 == 8 && s.cell(&c.1) == Val::Base(Base::Return, 0))
-            && self.img.abi.preserved().iter().all(|r| s.reg(*r) == Val::Base(Base::Entry(*r), 0))
+            && slot.is_some_and(|c| c.0 == 8 && s.cell(&c.1).stands_for(Base::Return))
+            && self.img.abi.preserved().iter().all(|r| s.reg(*r).stands_for(Base::Entry(*r)))
             && s.df == Some(false)
+    }
+
+    /// The code goes on here without a jump: so no other function begins, whatever a table of the file says.
+    fn falls_into(&mut self, at: u64) {
+        if self.known.remove(&at) && self.ins.contains_key(&Key::Tail(at)) {
+            self.again = true;
+        }
     }
 
     /// The node for an address that control goes to from `from`.
     fn go(&mut self, from: u64, to: u64, s: &State) -> Res<Key> {
-        if self.known.contains(&to) && !self.img.name_at(to).is_some_and(|n| n.contains(".cold")) && self.balanced(s) {
+        if self.decode(from).is_ok_and(|i| i.next_ip() == to) {
+            self.falls_into(to);
+        }
+        if self.known.contains(&to)
+            && !self.img.name_at(to).is_some_and(|n| n.contains(".cold"))
+            && self.balanced(s)
+            && matches!(self.callee(to), Callee::Function | Callee::Probe(_))
+        {
+            if self.is_twice_at(to) {
+                return self.hole(from, TWICE);
+            }
             self.used.tail.insert(to);
             return Ok(Key::Tail(to));
         }
@@ -1258,6 +1402,7 @@ impl<'a> Explorer<'a> {
             }
             match &end {
                 End::Goto(To::At(next)) if *next == i.next_ip() && self.img.is_code(*next) => {
+                    self.falls_into(*next);
                     (at, part) = (*next, 0);
                 }
                 end => {
@@ -1278,7 +1423,7 @@ impl<'a> Explorer<'a> {
                 l
             }
         }?;
-        if i.is_string_instruction() {
+        if i.is_string_instruction() || i.mnemonic() == Mnemonic::Pushfq {
             self.used.direction = true;
         }
         if l.reads_af {
@@ -1303,8 +1448,24 @@ impl<'a> Explorer<'a> {
             To::Part(p) => Ok(Key::At(at, *p)),
             To::At(a) => x.go(at, *a, s),
         };
+        if let End::Goto(To::At(a)) = end
+            && i.flow_control() == FlowControl::UnconditionalBranch
+            && self.known.contains(a)
+            && let Callee::Thunk { to, leaves } = self.callee(*a)
+        {
+            // The code there only goes on to where a register says.
+            let mut run = Run { x: self, s, at, part, n: 1 << 18, stmt: END - 2, loads: 0 };
+            if leaves {
+                let st = left_below(to);
+                run.stmt(&st);
+                node.stmts.push(st);
+            }
+            let s = run.s;
+            return self.jump(node, &Expr::reg(to), i, part, s, false);
+        }
         match end {
             End::Trap(n) => {
+                self.used.traps = true;
                 node.out = Out::Trap(*n);
                 Ok(vec![])
             }
@@ -1348,9 +1509,12 @@ impl<'a> Explorer<'a> {
         let to = run.read(e);
         let s = run.s;
         let v = s.eval(&to);
-        if v == Val::Base(Base::Return, 0) {
+        if v.stands_for(Base::Return) {
             node.out = Out::Ret(e.clone());
             return Ok(vec![]);
+        }
+        if on_stack(&v) {
+            return self.unmodelled(node, at, ON_STACK, s);
         }
         if let Some(list) = v.list().filter(|l| l.iter().all(|a| self.img.is_code(*a))) {
             let mut cases = Vec::new();
@@ -1377,11 +1541,29 @@ impl<'a> Explorer<'a> {
             };
             return Ok(outs);
         }
-        let known = self.name_of_slot(i).is_some();
-        if !ret && self.balanced(&s) && (known || self.is_pointer(&to)) && (known || !self.near_table(&to, 4)) {
-            self.used.calls.insert(at, CallSite { addr: at, target: None, name: self.name_of_slot(i), tail: true });
-            node.out = Out::Tail(e.clone());
-            return Ok(vec![]);
+        let name = self.name_of_slot(i);
+        if name.as_ref().is_some_and(|n| callee::is_twice(n)) {
+            let k = self.hole(at, TWICE)?;
+            node.out = Out::Goto(k);
+            return Ok(vec![(k, s)]);
+        }
+        if name.is_some() || self.is_function(&to) {
+            if let Some(back) = self.pushed(&s) {
+                return self.call_by_hand(
+                    node,
+                    e,
+                    CallSite { addr: at, target: None, name, tail: false },
+                    part,
+                    s,
+                    back,
+                );
+            }
+            // Also for `push rax; ret`, which is the same.
+            if self.balanced(&s) {
+                self.used.calls.insert(at, CallSite { addr: at, target: None, name, tail: true });
+                node.out = Out::Tail(e.clone());
+                return Ok(vec![]);
+            }
         }
         let k = self.hole(
             at,
@@ -1396,18 +1578,53 @@ impl<'a> Explorer<'a> {
     }
 
     /// The import that a jump or call through a slot goes to.
-    fn name_of_slot(&self, i: &Instruction) -> Option<String> {
+    pub(crate) fn name_of_slot(&self, i: &Instruction) -> Option<String> {
         if i.op0_kind() == OpKind::Memory && i.is_ip_rel_memory_operand() {
             return self.img.import_at_slot(i.memory_displacement64()).map(|n| plain(n).to_string());
         }
         None
     }
 
-    /// A value as it was loaded or handed over, not one that was calculated.
+    /// Whether an address that is not known is that of another function, as far as one can see. One from a table of the
+    /// file may lead back into this one, and so may what lay in its own frame and is not known any more: often that is
+    /// the address of the next lines after some arithmetic.
+    fn is_function(&self, e: &Expr) -> bool {
+        self.is_pointer(e) && !self.is_lost(e) && !self.near_table(e, 4)
+    }
+
+    /// A value as it was loaded or handed over, not one that was calculated. Also one of several, and the start of a
+    /// function in the tables of the file beside them.
     fn is_pointer(&self, e: &Expr) -> bool {
-        let Expr::Loc(Loc::Tmp(id, _)) = e else { return false };
-        let entry = |r| self.ids.get(&Point::Entry(Loc::Reg(r))) == Some(id);
-        self.from.contains_key(id) || self.results.contains(id) || (0..16).any(entry)
+        match e {
+            Expr::Loc(Loc::Tmp(id, _)) => {
+                let known = [&self.given, &self.results, &self.pointers];
+                self.from.contains_key(id) || known.iter().any(|k| k.contains(id))
+            }
+            Expr::Ite(_, a, b) => self.is_pointer(a) && self.is_pointer(b),
+            Expr::Const(64, v) => self.bounds.contains(&(*v as u64)) || self.known.contains(&(*v as u64)),
+            _ => false,
+        }
+    }
+
+    /// Whether a value was loaded from the function's own frame without knowing what is there.
+    fn is_lost(&self, e: &Expr) -> bool {
+        let mut ids = BTreeSet::new();
+        symbols(e, &mut ids);
+        !ids.is_disjoint(&self.lost)
+    }
+
+    /// Notes whether a symbol for what two paths bring is the address of a function on both. Once it is none it stays
+    /// so, because then the older side is the symbol itself.
+    fn meet_pointers(&mut self, id: u32, sides: [&Cell; 2]) {
+        let is = |c: &&Cell| match c {
+            Cell::Is(e) => self.is_function(e),
+            Cell::Within(_) => false,
+        };
+        if sides.iter().all(is) {
+            self.pointers.insert(id);
+        } else {
+            self.dropped |= self.pointers.remove(&id);
+        }
     }
 
     /// Whether a value comes from a table in the file: then it may lead back into the function.
@@ -1427,60 +1644,140 @@ impl<'a> Explorer<'a> {
         })
     }
 
+    /// The address in the code that lies on top of the stack, if one was put there: a function that is jumped to
+    /// returns to it.
+    fn pushed(&self, s: &State) -> Option<u64> {
+        let Val::Base(b, off) = s.reg(RSP) else { return None };
+        let slot = s.slots.get(&(b, off as i64)).filter(|c| b.is_stack() && c.0 == 8)?;
+        s.cell(&slot.1).single().filter(|a| s.df == Some(false) && self.img.is_code(*a))
+    }
+
+    /// `push back; jmp rax`: the return address is off the stack at a call of the language.
+    fn call_by_hand(
+        &mut self,
+        node: &mut Node,
+        e: &Expr,
+        site: CallSite,
+        part: usize,
+        s: State,
+        back: u64,
+    ) -> Res<Vec<(Key, State)>> {
+        let at = site.addr;
+        self.tmp += 1;
+        let to = Loc::Tmp(self.tmp, 64);
+        let pop = Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, 8));
+        let stmts = [Stmt::Set(to, e.clone()), Stmt::Set(Loc::Reg(RSP), pop)];
+        let gone = site.name.clone().filter(|n| callee::is_gone(n));
+        let mut run = Run { x: self, s, at, part, n: 1 << 17, stmt: END - 1, loads: 0 };
+        stmts.iter().for_each(|p| run.stmt(p));
+        run.after_call();
+        let s = run.s;
+        node.stmts.extend(stmts);
+        self.used.calls.insert(at, site);
+        let k = match gone {
+            Some(n) => {
+                self.used.gone.insert(n);
+                Key::Gone
+            }
+            None => self.go(at, back, &s)?,
+        };
+        node.out = Out::Call(Expr::Loc(to), k);
+        Ok(vec![(k, s)])
+    }
+
+    /// What is called at an address, or None if there is no code.
+    fn kind_of(&mut self, target: Option<u64>, next: u64) -> Option<Callee> {
+        match target {
+            Some(t) if t == next => Some(Callee::Jump),
+            Some(t) if self.img.is_code(t) => Some(self.callee(t)),
+            Some(_) if self.img.kind != Kind::Raw => None,
+            _ => Some(Callee::Function),
+        }
+    }
+
     fn call(&mut self, node: &mut Node, e: &Expr, i: &Instruction, part: usize, s: State) -> Res<Vec<(Key, State)>> {
         let at = i.ip();
         let next = i.next_ip();
         let mut run = Run { x: self, s, at, part, n: 1 << 16, stmt: END, loads: 0 };
         let to = run.read(e);
         let s = run.s;
-        let target = s.eval(&to).single();
+        if on_stack(&s.eval(&to)) {
+            return self.unmodelled(node, at, ON_STACK, s);
+        }
+        let mut target = s.eval(&to).single();
+        let import = self.name_of_slot(i).or_else(|| self.import_at(target?));
         let mut callee = e.clone();
-        let mut name = self.name_of_slot(i);
-        if let Some(t) = target {
-            name = name.or_else(|| self.img.name_at(t).map(|n| plain(n).to_string()));
-            let bare = name.as_deref().unwrap_or("");
-            if PROBES.contains(&bare) {
-                self.used.probe = true;
-                let k = self.go(at, next, &s)?;
-                node.out = Out::Goto(k);
-                return Ok(vec![(k, s)]);
+        let mut left = None;
+        let mut kind = match &import {
+            Some(n) if callee::is_imported_probe(n) => Some(Callee::Probe(&callee::IMPORTED)),
+            _ => self.kind_of(target, next),
+        };
+        // Through one thunk or two to the function that is meant.
+        for _ in 0..4 {
+            let Some(Callee::Thunk { to, leaves }) = kind else { break };
+            if on_stack(&s.reg(to)) {
+                return self.unmodelled(node, at, ON_STACK, s);
             }
-            if let Some(r) = bare.strip_prefix("__x86_indirect_thunk_").or(bare.strip_prefix("__llvm_retpoline_")) {
-                match firefly_ir::REGS.iter().position(|x| *x == r) {
-                    Some(r) => callee = Expr::reg(r as u8),
-                    None => return self.unmodelled(node, at, "a call through an unknown thunk", s),
-                }
-            } else if t == next || (self.img.is_code(t) && self.drops_return(t)) {
+            left = if leaves { Some(to) } else { left };
+            (callee, target) = (Expr::reg(to), s.reg(to).single());
+            kind = self.kind_of(target, next);
+        }
+        let own = target.and_then(|t| self.img.name_at(t)).map(|n| plain(n).to_string());
+        let twice = [&own, &import].into_iter().flatten().any(|n| callee::is_twice(n))
+            || target.is_some_and(|t| self.is_twice_at(t));
+        let name = own.or(import);
+        match kind {
+            None => {
+                let why = format!("calls {:#x}, where there is no code", target.unwrap_or(0));
+                return self.unmodelled(node, at, &why, s);
+            }
+            Some(Callee::Thunk { .. }) => return self.unmodelled(node, at, "a call through a chain of thunks", s),
+            Some(Callee::Probe(p)) => {
+                let name = name.unwrap_or_else(|| format!("sub_{:x}", target.unwrap_or(0)));
+                return self.probe(node, p, name, i, part, s);
+            }
+            Some(Callee::Jump) => {
                 // Not a call: the pushed address is data or changes where `ret` goes.
                 let slot = Expr::bin(BinOp::Sub, Expr::reg(RSP), Expr::int(64, 8));
-                let push = [
+                let mut push = vec![
                     Stmt::Store { bytes: 8, addr: slot.clone(), value: Expr::int(64, next.into()) },
                     Stmt::Set(Loc::Reg(RSP), slot),
                 ];
+                push.extend(left.map(left_below));
                 let mut run = Run { x: self, s, at, part, n: 1 << 17, stmt: END - 1, loads: 0 };
                 push.iter().for_each(|p| run.stmt(p));
                 let s = run.s;
                 node.stmts.extend(push);
-                let k = self.go(at, t, &s)?;
+                let k = self.go(at, target.unwrap_or(next), &s)?;
                 node.out = Out::Goto(k);
                 return Ok(vec![(k, s)]);
-            } else if !self.img.is_code(t) && self.img.kind != Kind::Raw {
-                return self.unmodelled(node, at, &format!("calls {t:#x}, where there is no code"), s);
+            }
+            Some(Callee::Function) => {}
+        }
+        if twice {
+            let k = self.hole(at, TWICE)?;
+            // The listing goes on behind it.
+            if self.mode != Mode::View {
+                node.out = Out::Goto(k);
+                return Ok(vec![(k, s)]);
             }
         }
         if s.df != Some(false) {
             return self.unmodelled(node, at, "a call while the direction flag may be set", s);
         }
         self.used.calls.insert(at, CallSite { addr: at, target, name: name.clone(), tail: false });
-        if let Some(n) = name.filter(|n| GONE.contains(&n.as_str())) {
-            self.used.gone.insert(n);
-            node.out = Out::Call(callee, Key::Gone);
-            return Ok(vec![(Key::Gone, s)]);
-        }
-        if self.ends_behind(next) {
-            // The compiler put nothing there because the callee does not return.
+        if self.is_over(i, target, 8) {
             let who = name_or(&self.used.calls[&at]);
-            self.used.gone.insert(format!("{who} (another function begins behind the call at {at:#x})"));
+            let who = match self.gone_name(i, target) {
+                Some(n) if n == who => n,
+                Some(n) => format!("{who} (goes on to {n})"),
+                // The compiler put nothing there because the callee does not return.
+                None => {
+                    let what = self.ends_behind(next).unwrap_or("nothing lies");
+                    format!("{who} ({what} behind the call at {at:#x})")
+                }
+            };
+            self.used.gone.insert(who);
             node.out = Out::Call(callee, Key::Gone);
             return Ok(vec![(Key::Gone, s)]);
         }
@@ -1489,6 +1786,7 @@ impl<'a> Explorer<'a> {
         let s = run.s;
         let k = if self.img.is_code(next) {
             // Not `go`: the code behind a call is this function's.
+            self.falls_into(next);
             if self.leaders.insert(next)
                 && let Some(b) = self.owner.get(&next).copied()
             {
@@ -1502,87 +1800,73 @@ impl<'a> Explorer<'a> {
         Ok(vec![(k, s)])
     }
 
-    /// Whether the tables of the file say that another function begins here, perhaps after some padding.
-    fn ends_behind(&mut self, mut at: u64) -> bool {
+    /// A stack probe changes nothing that a function computes, so its call is left out. It goes over some bytes below
+    /// the stack pointer all the same, and nobody knows the flags afterwards.
+    fn probe(
+        &mut self,
+        node: &mut Node,
+        p: &'static callee::Probe,
+        name: String,
+        i: &Instruction,
+        part: usize,
+        s: State,
+    ) -> Res<Vec<(Key, State)>> {
+        let (at, next) = (i.ip(), i.next_ip());
+        if p.writes {
+            self.used.probes.insert((name, p.saves.is_some()));
+        }
+        let mut stmts = Vec::new();
+        let left: Vec<Option<Expr>> = match p.saves {
+            Some(regs) => std::iter::once(Expr::int(64, next.into()))
+                .chain(regs.iter().map(|r| Expr::reg(*r)))
+                .map(Some)
+                .collect(),
+            None => vec![None; 3],
+        };
+        for (n, value) in left.into_iter().enumerate() {
+            let value = value.unwrap_or_else(|| {
+                self.tmp += 1;
+                stmts.push(Stmt::Havoc(Loc::Tmp(self.tmp, 64)));
+                Expr::Loc(Loc::Tmp(self.tmp, 64))
+            });
+            let addr = Expr::bin(BinOp::Sub, Expr::reg(RSP), Expr::int(64, 8 * (n as u128 + 1)));
+            stmts.push(Stmt::Store { bytes: 8, addr, value });
+        }
+        stmts.extend(p.changes.iter().map(|r| Stmt::Havoc(Loc::Reg(*r))));
+        stmts.extend(Flag::ALL.map(|f| Stmt::Havoc(Loc::Flag(f))));
+        if self.want_af {
+            stmts.push(Stmt::Havoc(insn::AF));
+        }
+        let mut run = Run { x: self, s, at, part, n: 1 << 17, stmt: END - 1, loads: 0 };
+        stmts.iter().for_each(|p| run.stmt(p));
+        let s = run.s;
+        node.stmts.extend(stmts);
+        let k = self.go(at, next, &s)?;
+        node.out = Out::Goto(k);
+        Ok(vec![(k, s)])
+    }
+
+    /// What else begins here, perhaps after some padding, if the file says so.
+    pub(crate) fn ends_behind(&mut self, mut at: u64) -> Option<&'static str> {
         for _ in 0..16 {
             if at != self.entry && self.bounds.contains(&at) {
-                return true;
+                return Some("another function begins");
+            }
+            if self.img.is_table(at) {
+                return Some("a table begins");
             }
             match self.decode(at) {
                 Ok(i) if i.mnemonic() == Mnemonic::Nop => at = i.next_ip(),
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
     }
 
     fn unmodelled(&mut self, node: &mut Node, at: u64, why: &str, s: State) -> Res<Vec<(Key, State)>> {
         let k = self.hole(at, why)?;
         node.out = Out::Goto(k);
         Ok(vec![(k, s)])
-    }
-
-    /// Whether the code at a call's target takes or changes the return address before it could return: then the
-    /// call is a jump in disguise. Looks at a few instructions in a straight line. If it says no by mistake, the
-    /// callee breaks the calling convention, which the result names as an assumption.
-    fn drops_return(&mut self, mut at: u64) -> bool {
-        let mut depth = 0i64;
-        for _ in 0..24 {
-            let Ok(i) = self.decode(at) else { return false };
-            for n in 0..i.op_count() {
-                if i.op_kind(n) == OpKind::Memory
-                    && i.memory_base() == Register::RSP
-                    && i.memory_index() == Register::None
-                    && i.mnemonic() != Mnemonic::Lea
-                    && i.mnemonic() != Mnemonic::Nop
-                {
-                    let d = i.memory_displacement64() as i64;
-                    let from = if i.mnemonic() == Mnemonic::Pop { depth - 8 } else { depth };
-                    let size = match i.memory_size().size() {
-                        0 => 8,
-                        n => n as i64,
-                    };
-                    if d < from.saturating_add(8) && d.saturating_add(size) > from {
-                        return true;
-                    }
-                }
-            }
-            match i.mnemonic() {
-                Mnemonic::Lea if i.op0_register() == Register::RSP => {
-                    if i.memory_base() != Register::RSP || i.memory_index() != Register::None {
-                        return false;
-                    }
-                    depth -= i.memory_displacement64() as i64;
-                }
-                Mnemonic::Add | Mnemonic::Sub
-                    if i.op0_register() == Register::RSP && i.op0_kind() == OpKind::Register =>
-                {
-                    let Ok(n) = i.try_immediate(1) else { return false };
-                    depth += if i.mnemonic() == Mnemonic::Sub { n as i64 } else { -(n as i64) };
-                }
-                Mnemonic::Leave | Mnemonic::Enter => return false,
-                _ if i.is_stack_instruction() && i.flow_control() == FlowControl::Next => {
-                    depth -= i64::from(i.stack_pointer_increment());
-                }
-                _ if i.op_count() > 0
-                    && i.op0_kind() == OpKind::Register
-                    && i.op0_register().full_register() == Register::RSP
-                    && !matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) =>
-                {
-                    return false;
-                }
-                _ => {}
-            }
-            if depth < 0 {
-                return true;
-            }
-            at = match i.flow_control() {
-                FlowControl::Next => i.next_ip(),
-                FlowControl::UnconditionalBranch if i.op0_kind() == OpKind::NearBranch64 => i.near_branch_target(),
-                _ => return false,
-            };
-        }
-        false
     }
 
     pub fn insn_count(&self) -> usize {

@@ -201,6 +201,41 @@ pub(crate) fn bad<T>(what: impl Into<String>) -> Result<T, LoadError> {
     Err(LoadError(what.into()))
 }
 
+/// Ranges of addresses: in order, and none touches the next one. So a question takes no longer for a file that names
+/// very many of them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ranges(BTreeMap<u64, u64>);
+
+impl Ranges {
+    pub fn add(&mut self, mut from: u64, size: u64) {
+        let mut end = from.saturating_add(size);
+        if end == from {
+            return;
+        }
+        while let Some((s, e)) = self.0.range(..=end).next_back().map(|(s, e)| (*s, *e))
+            && e >= from
+        {
+            (from, end) = (from.min(s), end.max(e));
+            self.0.remove(&s);
+        }
+        self.0.insert(from, end);
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Whether a part of `from..end` is in one of them.
+    fn meet(&self, from: u64, end: u64) -> bool {
+        self.0.range(..end).next_back().is_some_and(|(_, e)| *e > from)
+    }
+
+    /// Whether `from..end` is in them as a whole.
+    fn cover(&self, from: u64, end: u64) -> bool {
+        self.0.range(..=from).next_back().is_some_and(|(_, e)| *e >= end)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Image {
     pub format: Format,
@@ -226,12 +261,18 @@ pub struct Image {
     pub(crate) starts: Vec<(u64, u64, How)>,
     /// Ranges that are read-only once the program runs, though their segment is writable.
     #[serde(skip)]
-    pub(crate) sealed: Vec<(u64, u64)>,
+    pub(crate) sealed: Ranges,
+    /// Ranges that can change, though their segment is read-only or sealed.
+    #[serde(skip)]
+    pub(crate) loose: Ranges,
+    /// Tables between the functions, of which the file says so.
+    #[serde(skip)]
+    pub(crate) tables: Ranges,
     #[serde(skip)]
     pub(crate) fixes: BTreeMap<u64, Fix>,
-    /// Ranges the loader fills from other files: start and length.
+    /// Ranges that the loader fills with something that is not known from the file.
     #[serde(skip)]
-    pub(crate) copied: Vec<(u64, u64)>,
+    pub(crate) copied: Ranges,
     /// Names of code that only jumps to an import, and of the slots of imports.
     #[serde(skip)]
     pub(crate) stubs: BTreeMap<u64, String>,
@@ -270,9 +311,11 @@ impl Image {
             libraries: vec![],
             notes: vec![],
             starts: vec![],
-            sealed: vec![],
+            sealed: Ranges::default(),
+            loose: Ranges::default(),
+            tables: Ranges::default(),
             fixes: BTreeMap::new(),
-            copied: vec![],
+            copied: Ranges::default(),
             stubs: BTreeMap::new(),
             slots: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -322,6 +365,12 @@ impl Image {
         });
         img.finish();
         Ok(img)
+    }
+
+    /// Says that a function begins there, as a symbol does. For tests with code that has none.
+    #[doc(hidden)]
+    pub fn begin(&mut self, addr: u64) {
+        self.starts.push((addr, 0, How::Symbol));
     }
 
     /// The bytes of the program: of the file, or of its part for one processor, which begins at [`Image::offset`].
@@ -442,8 +491,19 @@ impl Image {
         self.sections.iter().find(|s| a >= s.addr && a - s.addr < s.size)
     }
 
+    /// Whether all of these bytes, at least one, are in the memory of the file.
+    pub(crate) fn holds(&self, a: u64, bytes: u8) -> bool {
+        let last = a.checked_add(u64::from(bytes) - 1);
+        last.is_some_and(|z| self.segment_at(a).is_some() && self.segment_at(z).is_some())
+    }
+
     pub fn is_code(&self, a: u64) -> bool {
-        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.file_size)
+        self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.file_size) && !self.is_table(a)
+    }
+
+    /// Whether a byte belongs to a table that lies between the functions. Only Mach-O files say so.
+    pub fn is_table(&self, a: u64) -> bool {
+        self.tables.meet(a, a.saturating_add(1))
     }
 
     /// Where the byte at an address is in [`Image::data`].
@@ -478,7 +538,7 @@ impl Image {
     }
 
     fn apply_fixes(&self, a: u64, end: u64, out: &mut [u8]) -> Option<()> {
-        if self.copied.iter().any(|(b, n)| *b < end && b.saturating_add(*n) > a) {
+        if self.copied.meet(a, end) {
             return None;
         }
         for (at, f) in self.fixes.range(a.saturating_sub(7)..end) {
@@ -498,14 +558,16 @@ impl Image {
         Some(())
     }
 
-    /// Bytes that cannot change while the program runs: they are in memory nobody may write to.
+    /// Bytes that are the same whenever the program runs: they are in memory nobody may write to, and the loader puts
+    /// there what the file tells. Behind the bytes of the file there are none: a segment that is not writable may have
+    /// something else than zeros there, whatever comes next in the file.
     pub fn constant(&self, a: u64, len: usize) -> Option<Vec<u8>> {
         let s = self.segment_at(a)?;
         let end = a.checked_add(len as u64)?;
-        if s.write && !self.sealed.iter().any(|(b, n)| a >= *b && end <= b.saturating_add(*n)) {
+        if s.write && !self.sealed.cover(a, end) {
             return None;
         }
-        if len as u64 > s.size {
+        if end - s.addr > s.file_size || self.loose.meet(a, end) {
             return None;
         }
         let mut out = vec![0; len];
@@ -565,7 +627,7 @@ mod tests {
         let mut i = Image::raw(&[1; 64], 0x1000, Abi::SysV).unwrap();
         i.fix(0x1010, Fix::Value(0x0807_0605_0403_0201)).unwrap();
         i.fix(0x1020, Fix::Unknown).unwrap();
-        i.copied.push((0x1028, 8));
+        i.copied.add(0x1028, 8);
         assert_eq!(i.constant(0x100f, 3).unwrap(), [1, 1, 2]);
         assert_eq!(i.constant(0x1014, 4).unwrap(), [5, 6, 7, 8]);
         assert_eq!(i.constant(0x1018, 8).unwrap(), [1; 8]);
@@ -578,9 +640,46 @@ mod tests {
         assert_eq!(i.constant(0x1010, 1), None);
         i.segments[0].write = true;
         assert_eq!(i.constant(0x1000, 1), None);
-        i.sealed.push((0x1000, 8));
+        i.sealed.add(0x1000, 8);
         assert!(i.constant(0x1000, 8).is_some());
         assert!(i.constant(0x1000, 9).is_none());
+        i.loose.add(0x1004, 1);
+        assert!(i.constant(0x1000, 4).is_some());
+        assert!(i.constant(0x1000, 5).is_none() && i.constant(0x1004, 1).is_none());
+        assert!(i.constant(0x1005, 3).is_some());
+        i.segments[0].file_size = 6;
+        assert!(i.constant(0x1005, 1).is_some());
+        assert!(i.constant(0x1005, 2).is_none());
+    }
+
+    /// Against a list of single bytes.
+    #[test]
+    fn ranges() {
+        let mut seed = 1u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (seed >> 33) % n
+        };
+        for _ in 0..200 {
+            let (mut r, mut bytes) = (Ranges::default(), [false; 80]);
+            for _ in 0..next(12) {
+                let (from, size) = (next(60), next(12));
+                r.add(from, size);
+                bytes[from as usize..(from + size) as usize].fill(true);
+            }
+            for from in 0..70 {
+                for end in from + 1..75 {
+                    let part = &bytes[from as usize..end as usize];
+                    assert_eq!(r.meet(from, end), part.contains(&true), "{r:?} {from} {end}");
+                    assert_eq!(r.cover(from, end), !part.contains(&false), "{r:?} {from} {end}");
+                }
+            }
+            let all: Vec<_> = r.0.iter().collect();
+            assert!(all.windows(2).all(|w| w[0].1 < w[1].0), "{r:?}");
+        }
+        let mut r = Ranges::default();
+        r.add(u64::MAX - 1, 9);
+        assert!(r.meet(u64::MAX - 1, u64::MAX) && !r.meet(0, u64::MAX - 1));
     }
 
     #[test]
@@ -593,5 +692,7 @@ mod tests {
         assert!(i.constant(0x1000, 33).is_none());
         assert!(!i.is_code(0x1030));
         assert!(i.is_code(0x1050));
+        assert!(i.holds(0x1010, 8) && i.holds(0x1058, 8) && !i.holds(0x1059, 8));
+        assert!(!i.holds(0xfff, 2) && !i.holds(u64::MAX, 2) && !i.holds(0x1060, 1));
     }
 }
