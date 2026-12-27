@@ -3,7 +3,9 @@
 
 pub mod agent;
 pub mod contract;
+pub mod emulate;
 pub mod gate;
+pub mod mcp;
 pub mod oracle;
 pub mod pseudo;
 pub mod report;

@@ -12,11 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use firefly_ir::{Function, text};
-use firefly_lift::{Edge, Image, Limits, TRAP_HOLE};
+use firefly_lift::{CallSite, Edge, Image, Limits, TRAP_HOLE};
 use firefly_prove::{Certificate, Error as ProveError};
-use firefly_store::{
-    Call, Exchange, Flow, FunctionRow, Level, NewRewrite, Rejected, Rewrite, Sample, Status, Store, Task,
-};
+use firefly_store::{Call, Exchange, Flow, FunctionRow, Level, NewRewrite, Rejected, Rewrite, Status, Store, Task};
 
 use crate::agent::{Agent, Trouble};
 use crate::contract::{self, Before, Proposal, Role};
@@ -205,7 +203,11 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     let mut shared = Shared {
         store: Mutex::new(store),
         plan,
-        settings: Settings { cancel: Some(plan.cancel.clone()), ..plan.settings.clone() },
+        settings: Settings {
+            cancel: Some(plan.cancel.clone()),
+            image: Some(sample.image.clone()),
+            ..plan.settings.clone()
+        },
         names: Names::default(),
         deadline: plan.total.map(|t| Instant::now() + t),
         calls: Mutex::new(plan.calls),
@@ -213,7 +215,7 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
         fatal: Mutex::new(None),
         failures: Mutex::new([0; 3]),
     };
-    let image = &sample.image;
+    let image = &*sample.image;
     stage(&shared, "lift", &|s, t| lift_one(s, image, t));
     let lifted: Vec<u64> = {
         let store = shared.store();
@@ -335,6 +337,48 @@ fn stage(s: &Shared, name: &str, work: Work) {
     }
 }
 
+/// Lifts a function and stores it with its graph, or why it was refused.
+pub fn store_lifted(
+    store: &mut Store,
+    image: &Image,
+    found: &firefly_lift::Found,
+    holes: bool,
+) -> Result<Option<String>, String> {
+    let known = row(found);
+    store.add_functions(std::slice::from_ref(&known)).map_err(|e| e.to_string())?;
+    let (row, flow, calls, why) = lifted(image, known, holes);
+    store.set_lifted(&row, &flow, &calls).map_err(|e| e.to_string())?;
+    Ok(why)
+}
+
+/// What is stored of a function, and why it was refused.
+fn lifted(image: &Image, known: FunctionRow, holes: bool) -> (FunctionRow, Vec<Flow>, Vec<Call>, Option<String>) {
+    let l = match lift(image, known.addr, holes) {
+        Ok(l) => l,
+        Err(e) => {
+            let why = short(&e.to_string(), 500);
+            let row = FunctionRow { status: Status::Refused, reason: Some(why.clone()), ..known };
+            return (row, vec![], vec![], Some(why));
+        }
+    };
+    let call = |c: &CallSite| Call {
+        from: known.addr,
+        site: c.addr,
+        to: c.target,
+        name: c.name.as_ref().map(|n| short(n, 300)),
+        tail: c.tail,
+    };
+    let calls = l.calls.iter().map(call).collect();
+    let flow = flows(image, known.addr, !l.holes.is_empty());
+    let row = FunctionRow {
+        status: Status::Lifted,
+        original: Some(l.function.to_string()),
+        assumptions: l.assumptions,
+        ..known
+    };
+    (row, flow, calls, None)
+}
+
 fn lift_one(s: &Shared, image: &Image, t: &Task) -> Done {
     let known = match s.store().function(t.function) {
         Ok(Some(f)) => f,
@@ -344,34 +388,32 @@ fn lift_one(s: &Shared, image: &Image, t: &Task) -> Done {
             return Done::Later(String::new());
         }
     };
-    let (row, flow, calls) = match lift(image, t.function, s.plan.holes) {
-        Ok(l) => {
-            let calls = l.calls.iter().map(|c| Call {
-                from: t.function,
-                site: c.addr,
-                to: c.target,
-                name: c.name.as_ref().map(|n| short(n, 300)),
-                tail: c.tail,
-            });
-            let flow = flows(image, t.function, !l.holes.is_empty());
-            let row = FunctionRow {
-                status: Status::Lifted,
-                original: Some(l.function.to_string()),
-                assumptions: l.assumptions,
-                ..known
-            };
-            (row, flow, calls.collect())
-        }
-        Err(e) => {
-            (s.say)(&format!("  {}: not lifted: {e}", known.name));
-            (FunctionRow { status: Status::Refused, reason: Some(short(&e.to_string(), 500)), ..known }, vec![], vec![])
-        }
-    };
+    // Without the lock: others can go on meanwhile.
+    let (row, flow, calls, why) = lifted(image, known, s.plan.holes);
+    if let Some(why) = why {
+        (s.say)(&format!("  {}: not lifted: {why}", row.name));
+    }
     if let Err(e) = s.store().set_lifted(&row, &flow, &calls) {
         s.fail(e.to_string());
         return Done::Later(String::new());
     }
     Done::Finished(String::new())
+}
+
+/// The names behind the calls of one function.
+pub fn callees(calls: &[CallSite]) -> Names {
+    let named = calls.iter().filter_map(|c| Some((c.target?, c.name.as_ref()?)));
+    let callee = |n: &String| Callee { name: short(n, 80), arguments: None };
+    Names { functions: named.map(|(t, n)| (t, callee(n))).collect(), own: None }
+}
+
+/// The proven form of a function, if there is one.
+pub fn proven(store: &Store, addr: u64) -> Result<Option<Proven>, String> {
+    let known = store.function(addr).map_err(|e| e.to_string())?;
+    if known.is_none_or(|f| f.status != Status::Lifted) {
+        return Ok(None);
+    }
+    current(store, addr).map(|c| c.proven)
 }
 
 /// A lifted function and its current form.
@@ -787,9 +829,4 @@ fn review_one(s: &Shared, t: &Task) -> Done {
         }
     }
     Done::Finished(note)
-}
-
-/// The sample of a folder, and whether it is this one.
-pub fn belongs(store: &Store, sample: &Sample) -> bool {
-    store.sample().is_ok_and(|s| s.is_some_and(|s| s.sha256 == sample.sha256))
 }

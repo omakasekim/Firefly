@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use firefly_ir::Abi;
 use firefly_lift::Image;
@@ -14,7 +15,7 @@ pub const LARGEST: u64 = 512 << 20;
 
 pub struct Loaded {
     pub path: PathBuf,
-    pub image: Image,
+    pub image: Arc<Image>,
     pub about: firefly_store::Sample,
 }
 
@@ -68,7 +69,7 @@ pub fn load(path: &Path, raw: Option<Raw>) -> Result<Loaded, String> {
         let hint = if raw.is_none() { ". For bytes without a header use --raw ADDRESS" } else { "" };
         format!("{}: {e}{hint}", path.display())
     })?;
-    Ok(Loaded { path: path.into(), image, about })
+    Ok(Loaded { path: path.into(), image: Arc::new(image), about })
 }
 
 impl Loaded {

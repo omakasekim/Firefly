@@ -7,7 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use firefly_ir::{Function, Term, text};
-use firefly_prove::{Certificate, Counterexample, Error, Solver, StackArgs, Verdict};
+use firefly_lift::Image;
+use firefly_prove::{Certificate, Constant, Counterexample, Error, Solver, StackArgs, Verdict};
 use firefly_simplify as simple;
 use firefly_store::Level;
 
@@ -21,13 +22,22 @@ pub struct Settings {
     pub runs: u32,
     /// How many bytes of arguments the functions of the sample take from the stack.
     pub callee_args: BTreeMap<u64, u32>,
+    /// Where the bytes of read-only data come from, such as those of jump tables.
+    pub image: Option<Arc<Image>>,
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
         let p = firefly_prove::Options::default();
-        Settings { solver: p.solver, total_ms: p.total_ms, runs: p.runs, callee_args: BTreeMap::new(), cancel: None }
+        Settings {
+            solver: p.solver,
+            total_ms: p.total_ms,
+            runs: p.runs,
+            callee_args: BTreeMap::new(),
+            image: None,
+            cancel: None,
+        }
     }
 }
 
@@ -95,12 +105,31 @@ fn known_callees(f: &Function, s: &Settings) -> bool {
     })
 }
 
+/// Bytes that are looked at from one address on.
+const TABLE: usize = 1024;
+
+/// The read-only data that two functions could be looking at.
+fn constants(image: &Image, f: [&Function; 2]) -> Vec<Constant> {
+    let mut out: Vec<Constant> = Vec::new();
+    for addr in firefly_prove::concrete::bases(f).into_iter().filter(|a| !image.is_code(*a)).take(64) {
+        // As much as there is up to the end of the memory that cannot change.
+        let bytes = [TABLE, 256, 64, 16, 8, 4, 1].into_iter().find_map(|n| image.constant(addr, n));
+        if let Some(bytes) = bytes
+            && !out.iter().any(|c| c.holds(addr) && c.holds(addr.wrapping_add(bytes.len() as u64 - 1)))
+        {
+            out.push(Constant { addr, bytes });
+        }
+    }
+    out
+}
+
 fn once(a: &Function, b: &Function, strict: Strict, ms: u64, s: &Settings) -> Result<Judged, Error> {
     let mut o = firefly_prove::Options {
         solver: s.solver.clone(),
         total_ms: ms,
         runs: s.runs,
         callee_args: s.callee_args.clone(),
+        constants: s.image.as_ref().map(|i| constants(i, [a, b])).unwrap_or_default(),
         cancel: s.cancel.clone(),
         ..Default::default()
     };
