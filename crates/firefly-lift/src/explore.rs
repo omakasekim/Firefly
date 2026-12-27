@@ -83,6 +83,8 @@ enum Point {
     /// The n-th new value of a part of an instruction.
     At(u64, usize, u32),
     Load(Place),
+    /// What a call gave back.
+    Result(u64),
     Meet(Key, Loc),
     MeetSlot(Key, Base, i64),
 }
@@ -127,6 +129,7 @@ pub(crate) struct Explorer<'a> {
     from: HashMap<u32, Expr>,
     /// For loads from the file: how they follow from an index.
     rows: HashMap<u32, (Place, Table)>,
+    results: BTreeSet<u32>,
     temps: HashMap<(Place, Width), Loc>,
     /// The loads whose selectors a jump needs. When there are new ones the nodes have to be written again.
     pub kept: BTreeSet<Place>,
@@ -142,6 +145,8 @@ pub(crate) struct Explorer<'a> {
     todo: BTreeSet<Key>,
     steps: usize,
     known: BTreeSet<u64>,
+    /// Starts of functions in the tables of the file.
+    bounds: BTreeSet<u64>,
     pub holes: BTreeMap<u64, Hole>,
     pub used: Used,
 }
@@ -783,6 +788,10 @@ impl Run<'_, '_> {
                 _ => false,
             });
         }
+        let id = self.x.id(Point::Result(self.at));
+        let e = self.renew(id, 64, Val::Any);
+        self.x.results.insert(id);
+        self.s.cells.insert(Loc::Reg(0), Cell::Is(e));
     }
 }
 
@@ -853,7 +862,9 @@ impl<'a> Explorer<'a> {
     pub fn new(img: &'a Image, entry: u64, limits: &'a Limits, mode: Mode, want_af: bool) -> Explorer<'a> {
         let known = img.starts.iter().filter(|s| s.2 != How::Unwind && s.2 != How::Init).map(|s| s.0);
         let known = known.chain(img.stubs.keys().copied()).filter(|a| *a != entry).collect();
+        let bounds = img.starts.iter().filter(|s| matches!(s.2, How::Symbol | How::Export | How::Unwind)).map(|s| s.0);
         Explorer {
+            bounds: bounds.collect(),
             img,
             entry,
             limits,
@@ -863,6 +874,7 @@ impl<'a> Explorer<'a> {
             ids: HashMap::new(),
             from: HashMap::new(),
             rows: HashMap::new(),
+            results: BTreeSet::new(),
             temps: HashMap::new(),
             kept: BTreeSet::new(),
             aligned: BTreeMap::new(),
@@ -1395,7 +1407,7 @@ impl<'a> Explorer<'a> {
     fn is_pointer(&self, e: &Expr) -> bool {
         let Expr::Loc(Loc::Tmp(id, _)) = e else { return false };
         let entry = |r| self.ids.get(&Point::Entry(Loc::Reg(r))) == Some(id);
-        self.from.contains_key(id) || (0..16).any(entry)
+        self.from.contains_key(id) || self.results.contains(id) || (0..16).any(entry)
     }
 
     /// Whether a value comes from a table in the file: then it may lead back into the function.
@@ -1465,6 +1477,13 @@ impl<'a> Explorer<'a> {
             node.out = Out::Call(callee, Key::Gone);
             return Ok(vec![(Key::Gone, s)]);
         }
+        if self.ends_behind(next) {
+            // The compiler put nothing there because the callee does not return.
+            let who = name_or(&self.used.calls[&at]);
+            self.used.gone.insert(format!("{who} (another function begins behind the call at {at:#x})"));
+            node.out = Out::Call(callee, Key::Gone);
+            return Ok(vec![(Key::Gone, s)]);
+        }
         let mut run = Run { x: self, s, at, part, n: 1 << 17, stmt: END - 1, loads: 0 };
         run.after_call();
         let s = run.s;
@@ -1481,6 +1500,20 @@ impl<'a> Explorer<'a> {
         };
         node.out = Out::Call(callee, k);
         Ok(vec![(k, s)])
+    }
+
+    /// Whether the tables of the file say that another function begins here, perhaps after some padding.
+    fn ends_behind(&mut self, mut at: u64) -> bool {
+        for _ in 0..16 {
+            if at != self.entry && self.bounds.contains(&at) {
+                return true;
+            }
+            match self.decode(at) {
+                Ok(i) if i.mnemonic() == Mnemonic::Nop => at = i.next_ip(),
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn unmodelled(&mut self, node: &mut Node, at: u64, why: &str, s: State) -> Res<Vec<(Key, State)>> {
@@ -1554,6 +1587,14 @@ impl<'a> Explorer<'a> {
 
     pub fn insn_count(&self) -> usize {
         self.owner.len()
+    }
+}
+
+fn name_or(c: &CallSite) -> String {
+    match (&c.name, c.target) {
+        (Some(n), _) => n.clone(),
+        (None, Some(t)) => format!("sub_{t:x}"),
+        (None, None) => format!("the one called at {:#x}", c.addr),
     }
 }
 

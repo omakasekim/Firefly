@@ -322,7 +322,7 @@ impl Image {
         Ok(img)
     }
 
-    /// The bytes of the file.
+    /// The bytes of the program: of the file, or of its part for one processor, which begins at [`Image::offset`].
     pub fn data(&self) -> &[u8] {
         &self.data
     }
@@ -444,14 +444,14 @@ impl Image {
         self.segment_at(a).is_some_and(|s| s.exec && a - s.addr < s.file_size)
     }
 
-    /// Where the byte at an address is in the file.
+    /// Where the byte at an address is in [`Image::data`].
     pub fn offset_of(&self, a: u64) -> Option<u64> {
         let s = self.segment_at(a)?;
         let d = a - s.addr;
         if d < s.file_size { s.offset.checked_add(d) } else { None }
     }
 
-    /// The address of a byte of the file.
+    /// The address of a byte of [`Image::data`].
     pub fn addr_of(&self, offset: u64) -> Option<u64> {
         let s = self.segments.iter().find(|s| offset >= s.offset && offset - s.offset < s.file_size.min(s.size))?;
         s.addr.checked_add(offset - s.offset)

@@ -455,6 +455,22 @@ pub fn lift_one(image: &Image, addr: u64, down: bool) -> Result<One, Refusal> {
 mod tests {
     use super::*;
 
+    /// `call`, padding, and then another function: the callee does not return, and the result says so.
+    #[test]
+    fn nothing_behind_a_call() {
+        // 1000: call 1010; nop. 1006: ret. 1010: ret.
+        let mut code = vec![0xe8, 0x0b, 0, 0, 0, 0x90, 0xc3];
+        code.resize(17, 0xc3);
+        let mut image = Image::raw(&code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+        let said = |l: &Lifted| l.assumptions.iter().any(|a| a.contains("do not return: sub_1010 (another"));
+        let l = lift(&image, 0x1000, &Limits::default()).unwrap();
+        assert!(!said(&l) && l.function.blocks.iter().any(|b| matches!(b.term, Some(Term::Ret(_)))));
+        image.starts.push((0x1006, 0, How::Symbol));
+        let l = lift(&image, 0x1000, &Limits::default()).unwrap();
+        assert!(said(&l), "{:?}", l.assumptions);
+        assert!(!l.function.blocks.iter().any(|b| matches!(b.term, Some(Term::Ret(_)))));
+    }
+
     #[test]
     fn names() {
         for (raw, want) in [

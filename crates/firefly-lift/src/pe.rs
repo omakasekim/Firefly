@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use crate::image::{
-    Arch, Export, Fix, Format, How, Image, Import, Kind, LoadError, MAX_NAME, MAX_NAMES, Section, Segment, bad,
+    Arch, Export, Fix, Format, How, Image, Import, Kind, LoadError, MAX_NAME, MAX_NAMES, Section, Segment, Symbol,
+    SymbolKind, bad,
 };
 use crate::read::Reader;
 use firefly_ir::Abi;
@@ -15,10 +16,6 @@ struct Map<'a> {
 }
 
 impl<'a> Map<'a> {
-    fn off(&self, rva: u64) -> Option<u64> {
-        self.parts.iter().find(|p| rva >= p.0 && rva - p.0 < p.1).and_then(|p| p.2.checked_add(rva - p.0))
-    }
-
     /// The bytes from an RVA to the end of its section.
     fn at(&self, rva: u64) -> Reader<'a> {
         let part = self.parts.iter().find(|p| rva >= p.0 && rva - p.0 < p.1);
@@ -89,6 +86,12 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
     if count > 96 {
         return bad(format!("{count} sections"));
     }
+    // A table of symbols, which MinGW leaves in the file, and behind it the strings of long names.
+    let (syms, sym_count) =
+        (u64::from(r.u32(pe + 12).ok_or_else(short)?), u64::from(r.u32(pe + 16).ok_or_else(short)?));
+    let strings = syms + 18 * sym_count;
+    let long = |at: u64| if syms == 0 || at < 4 { None } else { r.text(strings + at, MAX_NAME) };
+
     let mut map = Map { r, parts: vec![] };
     let head = headers.min(r.len());
     map.parts.push((0, head, 0));
@@ -106,6 +109,7 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
         let s = r.part(opt + opt_size + 40 * i, 40);
         let end = || LoadError("the section table goes past the end of the file".into());
         let name = s.text(0, 8).ok_or_else(end)?;
+        let name = name.strip_prefix('/').and_then(|n| n.parse().ok()).and_then(long).unwrap_or(name);
         let field = |a: u64| s.u32(a).map(u64::from).ok_or_else(end);
         let (vsize, rva, raw, ptr, ch) = (field(8)?, field(12)?, field(16)?, field(20)?, field(36)?);
         let size = if vsize == 0 { raw } else { vsize };
@@ -132,6 +136,36 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
     }
     if img.segments.iter().any(|s| s.addr + s.size > base + image_size.next_multiple_of(4096)) {
         img.note("a section goes past the size of the image");
+    }
+
+    if syms != 0 {
+        let sections: Vec<u64> = img.sections.iter().map(|s| s.addr).collect();
+        let mut i = 0;
+        while i < sym_count.min(MAX_NAMES as u64) {
+            let s = r.part(syms + 18 * i, 18);
+            let (Some(first), Some(value), Some(sec), Some(ty)) = (s.u32(0), s.u32(8), s.u16(12), s.u16(14)) else {
+                break;
+            };
+            let (class, aux) = (s.u8(16).unwrap_or(0), s.u8(17).unwrap_or(0));
+            i += 1 + u64::from(aux);
+            let Some(base) = usize::from(sec).checked_sub(1).and_then(|k| sections.get(k)) else { continue };
+            let name = if first == 0 { s.u32(4).and_then(|o| long(o.into())) } else { s.text(0, 8) };
+            // External and static ones; the others are for debuggers.
+            let Some(name) = name.filter(|n| !n.is_empty() && matches!(class, 2 | 3)) else { continue };
+            if !img.take_name(&name) {
+                break;
+            }
+            let addr = base + u64::from(value);
+            let kind = match ty >> 4 {
+                2 => SymbolKind::Function,
+                _ if class == 2 => SymbolKind::Data,
+                _ => SymbolKind::Other,
+            };
+            if kind == SymbolKind::Function {
+                img.starts.push((addr, 0, How::Symbol));
+            }
+            img.symbols.push(Symbol { name, addr, size: 0, kind });
+        }
     }
 
     imports(&mut img, &map, dir(1), wide)?;
@@ -276,7 +310,7 @@ fn exports(img: &mut Image, map: &Map, dir: Option<(u64, u64)>) {
     let add = |img: &mut Image, k: u64, name: String| {
         let Some(a) = table.u32(4 * k).map(u64::from).filter(|a| *a != 0) else { return true };
         // An address inside the directory is the name of a function in another library.
-        if (a >= rva && a - rva < size) || map.off(a).is_none() {
+        if a >= rva && a - rva < size || !img.segments.iter().any(|s| s.contains(img.base + a)) {
             return true;
         }
         if !img.take_name(&name) {

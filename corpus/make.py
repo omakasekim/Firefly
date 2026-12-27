@@ -24,6 +24,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -500,25 +501,49 @@ def samples():
         yield "all", form, "1", "functions", ALL
         yield "suspect", form, "1", "suspect", []
     yield "suspect-all", "pe", "1", "suspect", ALL
+    # Other ways in which linkers write the same thing.
+    for name, form in [("relr", "elf"), ("sectionless", "elf"), ("chained", "macho"), ("fat", "macho"), ("delay", "pe")]:
+        yield name, form, "1", "suspect", []
+
+
+# More arguments for the linker of these samples.
+LINK = {
+    "relr": ["-z", "pack-relative-relocs"],
+    "chained": ["-fixup_chains"],
+    "delay": ["/delayload:kernel32.dll", "delay.o"],
+}
 
 
 STUBS = {
     # Names the linkers need. The files are not part of the samples.
     "kernel32.def": "LIBRARY kernel32.dll\nEXPORTS\nExitProcess\nGetModuleHandleA\nGetProcAddress\nVirtualProtect\n"
                     "IsDebuggerPresent\n",
+    # What the linker calls for a function that is loaded when it is first used.
+    "delay.c": "void *__delayLoadHelper2(const void *d, void **slot) { return *slot; }\n",
     "libc.c": "int puts(const char *s) { return !s; }\nint getpid(void) { return 1; }\n"
               "int mprotect(void *p, unsigned long n, int f) { return !p; }\n",
     "libSystem.tbd": """--- !tapi-tbd
 tbd-version:     4
-targets:         [ x86_64-macos ]
+targets:         [ x86_64-macos, arm64-macos ]
 install-name:    '/usr/lib/libSystem.B.dylib'
 current-version: 1311
 exports:
-  - targets:     [ x86_64-macos ]
+  - targets:     [ x86_64-macos, arm64-macos ]
     symbols:     [ _puts, _getpid, _mprotect, _exit, dyld_stub_binder ]
 ...
 """,
 }
+
+
+def fat(parts):
+    """A file for several processors: (type, subtype, file) of each."""
+    head, body, at = struct.pack(">II", 0xcafebabe, len(parts)), b"", 0x4000
+    for cpu, sub, path in parts:
+        data = path.read_bytes()
+        head += struct.pack(">5I", cpu, sub, at, len(data), 14)
+        body = body.ljust(at - 0x4000, b"\0") + data
+        at = 0x4000 + (len(body) + 0x3fff & ~0x3fff)
+    return head.ljust(0x4000, b"\0") + body
 
 
 class Tools:
@@ -551,6 +576,7 @@ def build(target, tools):
         tools.run(tools.clang, "-target", TARGETS["elf"], "-O1", "-fPIC", "-nostdinc", "-c", "libc.c", "-o", "libc.o",
                   "-fno-builtin", cwd=work)
         tools.run(tools.path("ld.lld"), "-shared", "-soname", "libc.so.6", "libc.o", "-o", "libc.so", cwd=work)
+        tools.run(tools.clang, "-target", TARGETS["pe"], "-O1", "-c", "delay.c", "-o", "delay.o", *FLAGS, cwd=work)
         for name, form, level, source, passes in samples():
             names = FUNCTIONS if source == "functions" else SUSPECT
             flags = ["-target", TARGETS[form], f"-O{level}", *FLAGS]
@@ -575,13 +601,25 @@ def build(target, tools):
                 dynamic = ["-pie", "-dynamic-linker", "/lib64/ld-linux-x86-64.so.2", "libc.so"]
                 extra = dynamic if source == "suspect" else ["-static"]
                 tools.run(tools.path("ld.lld"), "main.o", "a.o", *extra, "-o", file, "--build-id=none", "-z",
-                          "max-page-size=4096", cwd=work)
+                          "max-page-size=4096", *LINK.get(name, []), cwd=work)
             elif form == "macho":
                 tools.run(tools.path("ld64.lld"), "-arch", "x86_64", "-platform_version", "macos", "11.0", "11.0",
-                          "main.o", "a.o", "libSystem.tbd", "-o", file, "-no_uuid", "-no_adhoc_codesign", cwd=work)
+                          "main.o", "a.o", "libSystem.tbd", "-o", file, "-no_uuid", "-no_adhoc_codesign", *LINK.get(name, []), cwd=work)
             else:
                 tools.run(tools.path("lld-link"), "/entry:start", "/subsystem:console", "/nodefaultlib", "/Brepro",
-                          "/export:self_test", "main.o", "a.o", "kernel32.lib", f"/out:{file}", cwd=work)
+                          "/export:self_test", "main.o", "a.o", "kernel32.lib", f"/out:{file}", *LINK.get(name, []), cwd=work)
+            if name == "sectionless":
+                tools.run(tools.path("llvm-objcopy"), "--strip-sections", file, cwd=work)
+            if name == "fat":
+                # Beside code for another processor, which comes first.
+                arm = ["-target", "arm64-apple-macos11"]
+                tools.run(tools.clang, *arm, "-O1", "-c", "main.c", "-o", "arm.o", "-Dself_test=other", "-nostdinc",
+                          "-ffreestanding", cwd=work)
+                (work / "other.c").write_text("unsigned other(void) { return 0; }\n")
+                tools.run(tools.clang, *arm, "-O1", "-c", "other.c", "-o", "other.o", cwd=work)
+                tools.run(tools.path("ld64.lld"), "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0", "arm.o",
+                          "other.o", "libSystem.tbd", "-o", "arm.macho", "-no_uuid", "-no_adhoc_codesign", cwd=work)
+                (work / file).write_bytes(fat([(0x100000c, 0, work / "arm.macho"), (0x1000007, 3, work / file)]))
             shutil.copy(work / file, target / file)
             os.chmod(target / file, 0o644)
             manifest.append({"file": file, "format": form, "source": f"src/{source}.c", "optimisation": f"O{level}",

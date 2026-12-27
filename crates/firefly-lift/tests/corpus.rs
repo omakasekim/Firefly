@@ -67,12 +67,10 @@ fn every_function() {
     let mut ends: BTreeMap<String, usize> = BTreeMap::new();
     for (s, image) in samples() {
         for (name, at) in addresses(&s, &image) {
-            // They leave through the system.
-            if matches!(&name[..], "_start" | "start") {
-                continue;
-            }
             let l = match lift(&image, at, &Limits::default()) {
                 Ok(l) => l,
+                // The start of a program leaves through the system.
+                Err(r) if r.instruction == "syscall" => continue,
                 Err(r) => {
                     wrong.push(format!("{} {name}: {:#x} {}: {}", s.file, r.addr, r.instruction, r.reason));
                     continue;

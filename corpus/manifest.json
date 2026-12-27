@@ -1354,6 +1354,96 @@
      "overlap": 208
     }
    }
+  },
+  {
+   "file": "relr.elf",
+   "format": "elf",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "start_hash": {},
+    "quarter": {},
+    "start_chacha": {},
+    "rc4_start": {},
+    "stack_string": {},
+    "wide_stack_string": {},
+    "resolve": {},
+    "unhide": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "sectionless.elf",
+   "format": "elf",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "start_hash": {},
+    "quarter": {},
+    "start_chacha": {},
+    "rc4_start": {},
+    "stack_string": {},
+    "wide_stack_string": {},
+    "resolve": {},
+    "unhide": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "chained.macho",
+   "format": "macho",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "start_hash": {},
+    "quarter": {},
+    "start_chacha": {},
+    "rc4_start": {},
+    "stack_string": {},
+    "wide_stack_string": {},
+    "resolve": {},
+    "unhide": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "fat.macho",
+   "format": "macho",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "start_hash": {},
+    "quarter": {},
+    "start_chacha": {},
+    "rc4_start": {},
+    "stack_string": {},
+    "wide_stack_string": {},
+    "resolve": {},
+    "unhide": {},
+    "self_test": {}
+   }
+  },
+  {
+   "file": "delay.exe",
+   "format": "pe",
+   "source": "src/suspect.c",
+   "optimisation": "O1",
+   "passes": [],
+   "functions": {
+    "start_hash": {},
+    "quarter": {},
+    "start_chacha": {},
+    "rc4_start": {},
+    "stack_string": {},
+    "wide_stack_string": {},
+    "resolve": {},
+    "unhide": {},
+    "self_test": {}
+   }
   }
  ]
 }
