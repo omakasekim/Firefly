@@ -10,7 +10,8 @@
   scripts/gate-scan.py docs            links to files and headings in the documents, and commands and options of
                                        `firefly` in them that do not exist
   scripts/gate-scan.py tests LOG CODE  the output of `cargo test -- --show-output` and its exit code: what
-                                       failed, ended without a report, or skipped itself; the last line sums up
+                                       failed, ended without a report, or skipped itself; the last line sums up,
+                                       and names the other tools that a comparison could not ask
 
 Exit 0: nothing found. 1: found, one line each. 2: the check could not be made.
 
@@ -47,8 +48,6 @@ REPLACE = re.compile(r"\bREPLACE_[A-Z][A-Z0-9_]*\b")
 PYTHON_STUBS = re.compile(r"^\s*(pass|\.\.\.|raise NotImplementedError.*)\s*(#.*)?$")
 IGNORE = re.compile(r"\s*#\[ignore\b")
 FUNCTION = re.compile(r"\s*(?:pub(?:\(\w+\))? )?(?:async )?(?:unsafe )?fn (\w+)")
-# These quote the rules.
-NOT_OURS = re.compile(rf"^({re.escape(SELF)}|scripts/gate-selftest\.sh)$")
 
 
 def stop(why):
@@ -77,7 +76,7 @@ def added(tag):
     changed = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "--diff-filter=d", tag).split(b"\0")
     for raw in changed:
         name = os.fsdecode(raw)
-        if not name or NOT_OURS.match(name):
+        if not name or name == SELF:  # it quotes the rules
             continue
         text = git("diff", "--no-ext-diff", "--no-renames", "--no-color", "-U0", tag, "--", f":(top,literal){name}")
         line, body = 0, False
@@ -89,7 +88,7 @@ def added(tag):
                 line += 1
     for name in untracked():
         path = REPO / name
-        if NOT_OURS.match(name) or path.is_symlink() or not path.is_file():
+        if name == SELF or path.is_symlink() or not path.is_file():
             continue
         data = path.read_bytes()
         if b"\0" not in data[:8000]:
@@ -244,6 +243,10 @@ CRASHED = re.compile(r"  process didn't exit successfully: .*(\(.*\))$")
 OUTPUT_OF = re.compile(r"---- (.+) stdout ----$")
 OUTPUT_ENDS = re.compile(r"^(successes|failures):$")
 SKIPPED = re.compile(r"^\s*(\w+: )?(SKIP|SKIPPED|skipping)\b|; skipping$")
+# A test that asks programs which not every computer has names those that are missing here.
+MISSING = re.compile(r"^\s*not checked: (.*)$")
+
+
 def anchor(heading):
     """What GitHub makes of a heading."""
     text = re.sub(r"[`*]|\[([^]]*)\]\([^)]*\)", lambda m: m[1] or "", heading).strip().lower()
@@ -325,7 +328,7 @@ def tests(log, code):
         else:
             (programs[-1][1] if programs else head).append(l)
     passed = ignored = 0
-    wrong, skipped = [], []
+    wrong, skipped, missing = [], [], {}
     for name, lines in programs:
         named, result, test = 0, None, None
         for l in lines:
@@ -341,6 +344,8 @@ def tests(log, code):
                     named += 1
             elif SKIPPED.search(l):
                 skipped.append(f"{test} skipped itself: {l.strip()[:160]}")
+            elif m := MISSING.search(l):
+                missing[m[1][:80]] = None
         if result is None:
             why = next((" " + m[1] for l in lines if (m := CRASHED.search(l))), "")
             wrong.append(f"{name} ended without a report{why}")
@@ -361,7 +366,8 @@ def tests(log, code):
         more = f" (and {len(wrong) - 1} more)" if wrong[1:] else ""
         print(f"{wrong[0]}{more}; {passed} tests passed")
         return 1
-    print(f"{passed} passed, 0 failed, {ignored} ignored, in {len(programs)} programs")
+    less = f"; not checked: {', '.join(missing)}" if missing else ""
+    print(f"{passed} passed, 0 failed, {ignored} ignored, in {len(programs)} programs{less}")
     return 0
 
 

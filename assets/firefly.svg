@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Firefly">
+  <defs>
+    <radialGradient id="glow" cx="64" cy="86" r="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f4ff8f" stop-opacity=".95"/>
+      <stop offset=".4" stop-color="#d4ee3f" stop-opacity=".38"/>
+      <stop offset="1" stop-color="#d4ee3f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="light" x1="0" y1="62" x2="0" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e2c52c"/>
+      <stop offset="1" stop-color="#f8ffb8"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#141a2e"/>
+  <circle cx="64" cy="86" r="50" fill="url(#glow)"/>
+  <g fill="none" stroke="#c9d4ee" stroke-width="3" stroke-linecap="round">
+    <path d="M58 27C55 19 48 15 41 16"/>
+    <path d="M70 27c3-8 10-12 17-11"/>
+  </g>
+  <path d="M64 64c-7 0-12 6-12 16 0 13 5 28 12 28s12-15 12-28c0-10-5-16-12-16z" fill="url(#light)"/>
+  <g stroke="#141a2e" stroke-width="2.4" stroke-linecap="round" opacity=".55">
+    <path d="M53.5 84h21M55.5 94h17"/>
+  </g>
+  <g fill="#9fb2dc" fill-opacity=".8">
+    <path d="M58 46C40 44 22 56 17 78c-1 5 4 8 8 5 13-8 25-18 33-29z"/>
+    <path d="M70 46c18-2 36 10 41 32 1 5-4 8-8 5-13-8-25-18-33-29z"/>
+  </g>
+  <path d="M64 40c-9 0-14 5-14 12 0 8 6 14 14 14s14-6 14-14c0-7-5-12-14-12z" fill="#e8553d"/>
+  <circle cx="64" cy="34" r="9.5" fill="#e8edf9"/>
+</svg>

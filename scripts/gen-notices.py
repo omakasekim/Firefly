@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Write THIRD-PARTY-NOTICES.txt: the licence texts of everything linked into `firefly`, on macOS and Linux.
+"""Write THIRD-PARTY-NOTICES.txt: the licence texts of everything linked into `firefly`, on macOS and Linux, and of data
+that was taken from other software.
 
   scripts/gen-notices.py            write the file
   scripts/gen-notices.py --check    exit 1 when the file is out of date
@@ -26,6 +27,14 @@ TARGETS = {
     "x86_64-unknown-linux-gnu": APPS,
 }
 NAMES = re.compile(r"^(un)?(licen[cs]e|copying|copyright|notice)", re.I)
+# What is no crate but data from other software, with the file that has its licence.
+DATA = (
+    (
+        "pefile 2024.8.26", "MIT", "https://github.com/erocarrera/pefile",
+        "the names of the functions that two Windows libraries export by number",
+        "crates/firefly-triage/src/ordinals.LICENSE",
+    ),
+)
 SKIP = {".rs", ".toml", ".py", ".sh", ".html"}
 
 
@@ -109,6 +118,10 @@ def build():
     ]
     out += [f"  {a} ({b}){' ' + c if c else ''}" for a, b, c in rows]
     out += ["", "SQLite, compiled in through libsqlite3-sys, is in the public domain."]
+    out += ["", "Data taken from other software:", ""]
+    for label, licence, address, what, file in DATA:
+        out.append(f"  {label} ({licence}) {address}: {what}")
+        by_text.setdefault((REPO / file).read_text(encoding="utf-8").strip("\n"), []).append(label)
     if bare:
         out += [
             "",

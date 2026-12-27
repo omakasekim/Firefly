@@ -31,7 +31,7 @@ firefly doctor
 printf '89f831f089f921f1d1e101c8c3' >sum.hex
 firefly run sum.hex --raw 0x1000 --hex >run.txt 2>&1
 says "$(cat run.txt)" "1  simplified, proven to be the same"
-says "$(firefly show sum.hex.firefly 0x1000)" "return (u64)("
+says "$(firefly show sum.hex.firefly 0x1000)" "return edi + esi;"
 says "$(firefly verify sum.hex.firefly)" "1 proof verified, 0 wrong"
 grep -q '</html>' sum.hex.firefly/report.html
 printf 'garbage' >bad.bin

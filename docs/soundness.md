@@ -55,17 +55,26 @@ A proof says something about the lifted function, not about the machine. The fol
   slightly wrong candidates, each of which has to be refused.
 - a mistake in the solver that says "impossible" where there is a solution. A second solver helps against that.
 
-The assumptions of each result are printed with it. The usual ones are that no access to memory faults, that no other thread
-changes memory, that the program does not change its own code and is loaded where it was linked for, that no pointer from outside
-points into the function's own frame, and that callees follow the calling convention.
+The assumptions of each result are printed with it. The usual ones are
+
+- that no access to memory faults, and that no other thread changes memory;
+- that the program does not change its own code, and is loaded where it was linked for;
+- that no pointer from outside points into the function's own frame;
+- that callees follow the calling convention, and do the same when they are given the same;
+- that the function does not look at what a callee has left on its own part of the stack.
+
+[proof.md](proof.md) lists all of them and says why each is needed.
 
 Real malware breaks such assumptions on purpose, code that changes itself most of all. Then the simplified function describes
 the code in the file, not what runs later. Read the assumptions.
 
 ## What is not covered
 
-- Only x86-64, and only instructions the lifter has a model for. With others the function is lifted with a hole (`trap 255`), and
-  an assumption says so, or refused with `--strict`.
+- Only x86-64, and only instructions the lifter has a model for: no floating point, no AVX, no x87, no `cpuid` and no system
+  calls ([lifter.md](lifter.md) has the list). A function with others is lifted with a hole (`trap 255`), and an assumption
+  says so, or refused with `--strict`. A proof about it holds only for runs that do not come to a hole.
+- What lies behind a hole. The graph of such a function is only a part of the real one: what is reached only through the
+  hole is missing, and so are ways elsewhere that are open only after it.
 - Packed code. Firefly shows signs of a packer and does not unpack.
 - Whether a function is found at all, and where it ends, is found out by rules. A wrong border gives a true statement about
   the wrong piece of code.
