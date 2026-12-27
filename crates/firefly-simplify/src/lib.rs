@@ -24,7 +24,7 @@ use firefly_ir::{Expr, Flag, Function, Loc, Seg, Stmt, Term, UnOp};
 use graph::{Graph, V};
 pub use narrow::class;
 pub use ssa::order;
-pub use tidy::{live_temporaries, loops, reads, sweep, sweep_for, with};
+pub use tidy::{live_temporaries, loops, over, reads, sweep, sweep_for, with};
 
 /// Answers whether a condition is the same in every state. It may say that it does not know.
 pub trait Oracle {
@@ -208,6 +208,7 @@ fn round(f: &Function, options: &Options) -> Option<(Function, BTreeSet<Pattern>
 fn round_with(mut g: Graph, f: &Function, options: &Options) -> Option<(Function, BTreeSet<Pattern>, usize)> {
     let mut f = f.clone();
     tidy::own_entry(&mut f);
+    tidy::share_names(&mut f);
     let frame = if options.promote_frame { frame::study(&f) } else { frame::Frame::default() };
     let keep = options.keep_stack_arguments;
     let mut ssa = ssa::build(&f, &mut g, &frame, keep, &Default::default())?;

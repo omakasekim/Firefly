@@ -100,7 +100,7 @@ impl Graph {
         if let Node::Const(c) = self.node(v) { Some(c) } else { None }
     }
 
-    fn zeros(&self, v: V) -> u128 {
+    pub fn zeros(&self, v: V) -> u128 {
         self.known[v.0 as usize].0
     }
 

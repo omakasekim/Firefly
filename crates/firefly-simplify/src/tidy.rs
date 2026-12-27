@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use firefly_ir::{BinOp, Expr, Function, Loc, Stmt, Term};
+use firefly_ir::{BinOp, Expr, Function, Loc, Stmt, Term, Width};
 
 use crate::graph::{Graph, Leaf, Node, V};
 use crate::ssa::order;
@@ -453,19 +453,24 @@ pub fn live_temporaries(f: &Function) -> Vec<HashSet<Loc>> {
 
 /// Leaves out what is set and never read, and nothing else. `None`: there is no such thing.
 pub fn sweep(f: &Function) -> Option<Function> {
-    sweep_for(f, &[Loc::Reg(0), Loc::Reg(2), Loc::Xmm(0)])
+    sweep_for(f, &[Loc::Reg(0), Loc::Reg(2), Loc::Xmm(0)], &|_| None)
 }
 
-/// The same if a caller looks at these results, beside what the convention preserves.
-pub fn sweep_for(f: &Function, results: &[Loc]) -> Option<Function> {
+/// The same if a caller looks at these results, beside what the convention preserves, and the callee at the end of a block
+/// only at those places that `taken` names, if it does.
+pub fn sweep_for(
+    f: &Function,
+    results: &[Loc],
+    taken: &dyn Fn(&firefly_ir::Block) -> Option<Vec<Loc>>,
+) -> Option<Function> {
     let mut g = f.clone();
-    let volatile = |l: &Loc| match l {
-        _ if results.contains(l) => false,
+    let changed_by_callee = |l: &Loc| match l {
         Loc::Reg(r) => !f.abi.preserved().contains(r) && *r != firefly_ir::RSP,
         Loc::Xmm(n) => f.abi == firefly_ir::Abi::SysV || !(6..16).contains(n),
-        Loc::Flag(_) | Loc::Tmp(..) => true,
-        Loc::Base(_) => false,
+        Loc::Flag(_) => true,
+        Loc::Tmp(..) | Loc::Base(_) => false,
     };
+    let volatile = |l: &Loc| !results.contains(l) && (changed_by_callee(l) || matches!(l, Loc::Tmp(..)));
     // Named by what is not needed: all of the machine counts unless it is known not to.
     let mut set: HashSet<Loc> = HashSet::new();
     for s in f.blocks.iter().flat_map(|b| &b.stmts) {
@@ -474,13 +479,20 @@ pub fn sweep_for(f: &Function, results: &[Loc]) -> Option<Function> {
         }
     }
     let after = |b: &firefly_ir::Block, live: &[HashSet<Loc>]| -> HashSet<Loc> {
-        let mut now: HashSet<Loc> = match &b.term {
-            Some(Term::Ret(_)) => set.iter().filter(|l| !volatile(l)).copied().collect(),
-            // A callee may read any register, and what it leaves alone may be read after it.
-            Some(Term::Call(..)) => set.iter().filter(|l| matches!(l, Loc::Reg(_) | Loc::Xmm(_))).copied().collect(),
-            _ => HashSet::new(),
-        };
-        now.extend(b.term.iter().flat_map(Term::targets).flat_map(|t| live[t].iter().copied()));
+        let mut now: HashSet<Loc> =
+            b.term.iter().flat_map(Term::targets).flat_map(|t| live[t].iter().copied()).collect();
+        match &b.term {
+            Some(Term::Ret(_)) => now.extend(set.iter().filter(|l| !volatile(l))),
+            Some(Term::Call(..)) => match taken(b) {
+                Some(taken) => {
+                    now.retain(|l| !changed_by_callee(l));
+                    now.extend(taken);
+                }
+                // A callee may read any register, and what it leaves alone may be read after it.
+                None => now.extend(set.iter().filter(|l| matches!(l, Loc::Reg(_) | Loc::Xmm(_)))),
+            },
+            _ => {}
+        }
         now
     };
     let add = |e: &Expr, now: &mut HashSet<Loc>| {
@@ -587,6 +599,31 @@ fn arrange(f: &mut Function) {
     }
 }
 
+/// Temporaries that are read only in the block that sets them get the same names in every block. What is remembered of all
+/// variables for each block depends on the largest block then, and not on all of them together.
+pub fn share_names(f: &mut Function) {
+    let live: HashSet<Loc> = live_temporaries(f).into_iter().flatten().collect();
+    let first = live.iter().filter_map(|l| if let Loc::Tmp(n, _) = l { Some(*n) } else { None }).max();
+    let first = first.map_or(0, |n| n.saturating_add(1));
+    if first > u32::MAX / 2 {
+        return;
+    }
+    let mut shared: HashMap<(Width, usize), Loc> = HashMap::new();
+    for b in &mut f.blocks {
+        let mut own: HashMap<Loc, Loc> = HashMap::new();
+        let mut count: HashMap<Width, usize> = HashMap::new();
+        rename_block(b, &mut |l| match l {
+            Loc::Tmp(_, w) if !live.contains(&l) => *own.entry(l).or_insert_with(|| {
+                let k = count.entry(w).or_default();
+                *k += 1;
+                let next = first + shared.len() as u32;
+                *shared.entry((w, *k)).or_insert(Loc::Tmp(next, w))
+            }),
+            l => l,
+        });
+    }
+}
+
 /// Numbers the temporaries in the order in which they appear.
 fn number(f: &mut Function) {
     let mut to: HashMap<Loc, Loc> = HashMap::new();
@@ -601,23 +638,25 @@ fn number(f: &mut Function) {
 }
 
 fn rename_all(f: &mut Function, name: &mut impl FnMut(Loc) -> Loc) {
-    for b in &mut f.blocks {
-        for s in &mut b.stmts {
-            match s {
-                Stmt::Set(l, e) => {
-                    *e = rename(e, name);
-                    *l = name(*l);
-                }
-                Stmt::Store { addr, value, .. } => {
-                    *addr = rename(addr, name);
-                    *value = rename(value, name);
-                }
-                Stmt::Havoc(l) => *l = name(*l),
+    f.blocks.iter_mut().for_each(|b| rename_block(b, name));
+}
+
+fn rename_block(b: &mut firefly_ir::Block, name: &mut impl FnMut(Loc) -> Loc) {
+    for s in &mut b.stmts {
+        match s {
+            Stmt::Set(l, e) => {
+                *e = rename(e, name);
+                *l = name(*l);
             }
+            Stmt::Store { addr, value, .. } => {
+                *addr = rename(addr, name);
+                *value = rename(value, name);
+            }
+            Stmt::Havoc(l) => *l = name(*l),
         }
-        if let Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e)) = &mut b.term {
-            *e = rename(e, name);
-        }
+    }
+    if let Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e)) = &mut b.term {
+        *e = rename(e, name);
     }
 }
 

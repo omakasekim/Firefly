@@ -43,9 +43,14 @@ struct Emit<'a> {
     memory_after: HashMap<usize, V>,
     /// Joins that are used: the block, and the variable whose values join there.
     joins: BTreeMap<V, (usize, usize)>,
+    /// Those that have a temporary which is set on every way to the block. The others are in a register.
+    moved: BTreeSet<V>,
     /// What the registers hold at the start of a block, and after its call.
     hold: Vec<Hold>,
     hold_after: Vec<Hold>,
+    /// The same for values with fewer bits, of which a register holds just these.
+    low: Vec<Hold>,
+    low_after: Vec<Hold>,
     /// `rsp` is set once at the start, to this value.
     rsp_at_start: Option<V>,
     names: HashMap<V, Loc>,
@@ -103,8 +108,11 @@ pub fn emit(f: &Function, g: &mut Graph, ssa: &Ssa, frame: &Frame, options: &Opt
         dead: HashSet::new(),
         memory_after: HashMap::new(),
         joins: BTreeMap::new(),
+        moved: BTreeSet::new(),
         hold: vec![Hold::new(); n],
         hold_after: vec![Hold::new(); n],
+        low: Vec::new(),
+        low_after: Vec::new(),
         rsp_at_start: None,
         names: HashMap::new(),
         thin: HashMap::new(),
@@ -444,6 +452,92 @@ impl Emit<'_> {
             }
         }
         self.hold = hold.into_iter().map(Option::unwrap_or_default).collect();
+        self.follow_joins();
+    }
+
+    /// A register that has another value on each way to a block may still hold what it holds in the function itself: what
+    /// different callees left there, for example. Then the value that joins there is in it already.
+    fn follow_joins(&mut self) {
+        let places: Vec<(Loc, usize)> = crate::places().map(|l| (l, self.var(l))).collect();
+        // What the call at the end of a block changes: the registers that were set for it, and those of the callee.
+        let mut called: BTreeMap<usize, Hold> = BTreeMap::new();
+        for b in self.order.clone() {
+            if let End::Call(..) = self.block(b).end {
+                let mut set: Hold = self.call_values(b).into_iter().collect();
+                clobber(self.f.abi, |l| {
+                    set.insert(l, self.hold_after[b][&l]);
+                });
+                called.insert(b, set);
+            }
+        }
+        // For each block and place so many of the lowest bits are there what they are in the function itself. First all
+        // are, until one way is found on which they are not.
+        let mut same: Vec<Vec<Width>> = vec![places.iter().map(|p| p.0.width()).collect(); self.f.blocks.len()];
+        let holds = |h: &Hold, l: Loc, v: V| h.get(&l).is_some_and(|x| *x == v || self.short.get(&v) == Some(x));
+        let at_end = |b: usize, n: usize, same: &[Vec<Width>]| -> Width {
+            let ((l, var), block) = (places[n], self.block(b));
+            let after = block.after[var];
+            match called.get(&b) {
+                Some(set) if set.contains_key(&l) => l.width() * Width::from(holds(set, l, after)),
+                _ if holds(&self.hold[b], l, after) => l.width(),
+                _ if block.start[var] == after => same[b][n],
+                _ => 0,
+            }
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &self.order {
+                for (n, (l, var)) in places.iter().enumerate() {
+                    if same[b][n] == 0 {
+                        continue;
+                    }
+                    let v = self.block(b).start[*var];
+                    let least = self.preds[b].iter().map(|p| at_end(*p, n, &same)).min();
+                    let least = least.unwrap_or_else(|| l.width() * Width::from(holds(&self.hold[b], *l, v)));
+                    let now = match self.g.node(v) {
+                        // Only so many bits are used of what joins here. The others can be anything.
+                        Node::Zext(a) if matches!(self.g.node(a), Node::Leaf(Leaf::Phi(at, _)) if at as usize == b) => {
+                            let (w, rest) = (self.g.width(a), mask(l.width() - self.g.width(a)));
+                            let clear = |p: &usize| self.g.zeros(self.block(*p).after[*var]) >> w & rest == rest;
+                            match least {
+                                _ if least == l.width() && self.preds[b].iter().all(clear) => least,
+                                _ if least >= w => w,
+                                _ => 0,
+                            }
+                        }
+                        _ => least,
+                    };
+                    changed |= now < same[b][n];
+                    same[b][n] = now.min(same[b][n]);
+                }
+            }
+        }
+        self.low = vec![Hold::new(); self.f.blocks.len()];
+        self.low_after = self.low.clone();
+        for b in self.order.clone() {
+            for (n, (l, var)) in places.iter().enumerate() {
+                let v = self.block(b).start[*var];
+                let kept = called.get(&b).is_none_or(|c| !c.contains_key(l));
+                let (now, after, v) = match self.g.node(v) {
+                    _ if same[b][n] == l.width() && (self.is_join(v) || !self.hold[b].contains_key(l)) => {
+                        (&mut self.hold, &mut self.hold_after, v)
+                    }
+                    Node::Zext(a) if self.g.width(a) <= same[b][n] => (&mut self.low, &mut self.low_after, a),
+                    _ => continue,
+                };
+                now[b].insert(*l, v);
+                if kept {
+                    after[b].insert(*l, v);
+                }
+            }
+        }
+    }
+
+    /// Whether a value joins two ways, or is that of so many bits that are used of it.
+    fn is_join(&self, v: V) -> bool {
+        let v = if let Node::Zext(a) = self.g.node(v) { a } else { v };
+        matches!(self.g.node(v), Node::Leaf(Leaf::Phi(..)))
     }
 
     fn hold_at(&self, (b, i): Place) -> &Hold {
@@ -451,7 +545,8 @@ impl Emit<'_> {
     }
 
     /// The register that holds a value at a place, or `rsp` and an offset.
-    fn held(&self, v: V, hold: &Hold) -> Option<Expr> {
+    fn held(&self, v: V, at: Place) -> Option<Expr> {
+        let hold = self.hold_at(at);
         if let Node::Leaf(Leaf::Entry(l) | Leaf::After(_, l)) = self.g.node(v)
             && hold.get(&l) == Some(&v)
         {
@@ -460,13 +555,21 @@ impl Emit<'_> {
         let (base, o) = self.g.offset(v);
         if self.g.is_frame(base)
             && let Some(sp) = hold.get(&Loc::Reg(RSP))
-            && let (b, at) = self.g.offset(*sp)
+            && let (b, from) = self.g.offset(*sp)
             && b == base
         {
-            return Some(plus(Expr::reg(RSP), 64, o.wrapping_sub(at)));
+            return Some(plus(Expr::reg(RSP), 64, o.wrapping_sub(from)));
         }
-        if let Node::Leaf(_) = self.g.node(v) {
-            return hold.iter().find(|x| *x.1 == v).map(|x| Expr::Loc(*x.0));
+        if let Node::Leaf(leaf) = self.g.node(v) {
+            if let Some((l, _)) = hold.iter().find(|x| *x.1 == v) {
+                return Some(Expr::Loc(*l));
+            }
+            // The register has more bits than are used of it.
+            let low = if at.1 > self.end_of(at.0) { &self.low_after[at.0] } else { &self.low[at.0] };
+            let wide = hold.iter().find(|x| self.g.node(*x.1) == Node::Zext(v));
+            if let (Leaf::Phi(..), Some((l, _))) = (leaf, wide.or_else(|| low.iter().find(|x| *x.1 == v))) {
+                return Some(Expr::extract(self.g.width(v) - 1, 0, Expr::Loc(*l)));
+            }
         }
         None
     }
@@ -569,7 +672,9 @@ impl Emit<'_> {
         let mut roots: Vec<(V, Place)> = roots.into_iter().map(|r| (r.0, r.1)).collect();
         let whole: Vec<(V, Width)> = roots.iter().map(|r| (r.0, self.g.width(r.0))).collect();
         let mut args: HashMap<V, Vec<V>> = HashMap::new();
-        for (v, (b, _)) in self.joins.clone() {
+        self.moved = self.joins_to_set(roots.iter().map(|r| r.0).collect());
+        for v in self.moved.clone() {
+            let (b, _) = self.joins[&v];
             self.new_name(v);
             for p in self.preds[b].clone() {
                 // After a call, and otherwise at the end of the block.
@@ -590,9 +695,11 @@ impl Emit<'_> {
             places.dedup();
             let mut place = None;
             match self.g.node(v) {
-                Node::Const(_) | Node::Leaf(Leaf::Phi(..)) => continue,
+                Node::Const(_) => continue,
+                // Set on every way to the block.
+                Node::Leaf(Leaf::Phi(..)) if self.moved.contains(&v) => continue,
                 Node::Leaf(l) => {
-                    if places.iter().all(|p| self.held(v, self.hold_at(*p)).is_some()) {
+                    if places.iter().all(|p| self.held(v, *p).is_some()) {
                         continue;
                     }
                     place = Some(match l {
@@ -606,6 +713,7 @@ impl Emit<'_> {
                             self.new_name(v);
                             continue;
                         }
+                        Leaf::Phi(b, _) => (b as usize, 0),
                         _ => (0, 0),
                     });
                     let n = asked.get(&v).map_or(128, |n| class((*n).max(8)));
@@ -624,7 +732,7 @@ impl Emit<'_> {
                 _ => {
                     // An offset from rsp is written as such.
                     let frame = self.g.is_frame(self.g.offset(v).0);
-                    if frame && places.iter().all(|p| self.held(v, self.hold_at(*p)).is_some()) {
+                    if frame && places.iter().all(|p| self.held(v, *p).is_some()) {
                         continue;
                     }
                     if self.worth_a_name(v, count[&v]) {
@@ -650,6 +758,27 @@ impl Emit<'_> {
         Some(())
     }
 
+    /// The joins that these values are made of, but for those that are in a register where the ways meet.
+    fn joins_to_set(&mut self, mut work: Vec<V>) -> BTreeSet<V> {
+        let mut out = BTreeSet::new();
+        let mut seen: HashSet<V> = HashSet::new();
+        while let Some(v) = work.pop() {
+            if self.g.width(v) == 0 || !seen.insert(v) {
+                continue;
+            }
+            if let Some((b, _)) = self.joins.get(&v).copied()
+                && self.held(v, (b, 0)).is_none()
+            {
+                out.insert(v);
+                for p in self.preds[b].clone() {
+                    work.push(self.argument(v, p));
+                }
+            }
+            work.extend(self.g.children(v));
+        }
+        out
+    }
+
     // ----- writing -----
 
     fn leaf(&self, v: V, at: Place, own: Option<V>) -> Result<Expr, V> {
@@ -667,7 +796,7 @@ impl Emit<'_> {
             let whole = lo == 0 && hi + 1 == l.width();
             return Ok(if whole { Expr::Loc(*l) } else { Expr::extract(hi, lo, Expr::Loc(*l)) });
         }
-        if let Some(e) = self.held(v, self.hold_at(at)) {
+        if let Some(e) = self.held(v, at) {
             return Ok(e);
         }
         if let Node::Load(n, a, _) = self.g.node(v)
@@ -749,7 +878,8 @@ impl Emit<'_> {
         let call = matches!(self.block(from).end, End::Call(..));
         let at = (from, self.end_of(from) + usize::from(call));
         let mut sets = Vec::new();
-        for (v, _) in self.joins.clone().into_iter().filter(|j| j.1.0 == to) {
+        let moved: Vec<V> = self.moved.iter().copied().filter(|v| self.joins[v].0 == to).collect();
+        for v in moved {
             let arg = self.argument(v, from);
             sets.push((self.names[&v], self.expr(arg, at, None).ok()?));
         }

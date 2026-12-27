@@ -498,6 +498,60 @@ fn memory_is_read_when_the_function_reads_it() {
     assert!(!o.blocks[0].stmts.iter().any(|s| s.to_string().contains("rsi + 8]")), "{o}");
 }
 
+/// What one of two callees left in the registers is in the same ones where the ways meet, and at the next call and at the
+/// return. Nothing has to be copied for that. Where another call comes in between, a copy is needed.
+#[test]
+fn what_is_in_its_register_stays_there() {
+    let f = function(
+        "bb0: rsp = rsp - 8 if rdi[31:0] == 0 goto bb1 else bb2
+         bb1: rcx = 1 call 0x2000 then bb3
+         bb2: rcx = 2 call 0x3000 then bb3
+         bb3: rdi = 3 rbx = rbx + 0 goto bb4
+         bb4: call 0x4000 then bb5
+         bb5: rsp = rsp + 0x10 ret mem64[rsp - 8]",
+    );
+    let o = simplify(&f, &Options::default(), &mut Nobody).unwrap().function;
+    same(&f, &o);
+    let text = o.to_string();
+    assert!(o.blocks.len() == 5 && !text.contains("xmm") && !text.contains("t0"), "{o}");
+    let f = function(
+        "bb0: rsp = rsp - 8 if rdi[31:0] == 0 goto bb1 else bb2
+         bb1: call 0x2000 then bb3
+         bb2: call 0x3000 then bb3
+         bb3: mem64[rsp] = rax rdi = 3 call 0x4000 then bb4
+         bb4: rax = rax + mem64[rsp] rsp = rsp + 0x10 ret mem64[rsp - 8]",
+    );
+    let o = simplify(&f, &Options::default(), &mut Nobody).unwrap().function;
+    same(&f, &o);
+    assert!(o.blocks.len() == 5 && o.to_string().matches(" = rax\n").count() == 1, "{o}");
+}
+
+/// The names of temporaries that only one block uses mean nothing: a function with many blocks is no larger for them.
+#[test]
+fn many_small_blocks() {
+    let mut body = String::from("bb0: t0:64 = rdi goto bb1\n");
+    for b in 1..3000 {
+        let n = 3 * b;
+        body += &format!(
+            "bb{b}: t{n}:64 = mem64[rsi + {}] t{}:64 = t{n}:64 ^ rdx t{}:64 = t{}:64 + 1 t0:64 = t0:64 + t{}:64
+             if t{}:64 == 0 goto bb3000 else bb{}\n",
+            8 * b,
+            n + 1,
+            n + 2,
+            n + 1,
+            n + 2,
+            n + 1,
+            b + 1
+        );
+    }
+    let f = function(&(body + "bb3000: rax = t0:64 rsp = rsp + 8 ret mem64[rsp - 8]"));
+    let start = std::time::Instant::now();
+    let options = Options { time: std::time::Duration::from_secs(60), ..Options::default() };
+    let o = simplify(&f, &options, &mut Nobody);
+    println!("{} blocks in {:?}", f.blocks.len(), start.elapsed());
+    same(&f, &o.unwrap().function);
+}
+
 /// What lies below rsp at a call belongs to the callee: the return address of a tail call is read before it.
 #[test]
 fn the_return_address_of_a_tail_call() {

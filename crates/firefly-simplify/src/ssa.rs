@@ -58,7 +58,9 @@ pub struct Block {
     pub memory: Vec<V>,
     pub effects: Vec<Effect>,
     pub end: End,
-    /// Values of the variables where the block ends (before a call).
+    /// Values of the variables where the block begins.
+    pub start: Vec<V>,
+    /// The same where it ends (before a call).
     pub out: Vec<V>,
     /// The same at the start of the next block.
     pub after: Vec<V>,
@@ -106,7 +108,11 @@ impl Ssa {
     }
 }
 
-/// `f` must not go back to block 0. The joins in `widths` are cut to so many bits. `None`: it did not settle.
+/// What is remembered for all blocks together is not more than this many values.
+const VALUES: usize = 20_000_000;
+
+/// `f` must not go back to block 0. The joins in `widths` are cut to so many bits. `None`: it did not settle, or is too
+/// large.
 pub fn build(f: &Function, g: &mut Graph, frame: &Frame, keep_arguments: bool, widths: &Widths) -> Option<Ssa> {
     let mut vars: Vec<Var> = (0..16).map(|r| Var::Loc(Loc::Reg(r))).collect();
     vars.extend(firefly_ir::Flag::ALL.map(|x| Var::Loc(Loc::Flag(x))));
@@ -150,6 +156,9 @@ pub fn build(f: &Function, g: &mut Graph, frame: &Frame, keep_arguments: bool, w
         parts.insert(*o, i);
         index.insert(Var::Part(i), vars.len());
         vars.push(Var::Part(i));
+    }
+    if vars.len().saturating_mul(f.blocks.len()) > VALUES {
+        return None;
     }
     g.private_frame = frame.private;
     g.home = home(f.abi, 0).map_or(0, |h| h.1);
@@ -250,8 +259,9 @@ impl Run<'_> {
     }
 
     /// Runs a block on the values at its start.
-    fn block(&mut self, i: usize, mut s: Vec<V>, facts: &Facts) -> Block {
+    fn block(&mut self, i: usize, start: Vec<V>, facts: &Facts) -> Block {
         let f = self.f;
+        let mut s = start.clone();
         self.reads.clear();
         let mem = self.index[&Var::Memory];
         let mut memory = vec![s[mem]];
@@ -332,7 +342,8 @@ impl Run<'_> {
             None => End::Trap(0),
         };
         let after = after.unwrap_or_else(|| s.clone());
-        Block { memory, effects, end, out: s, after, joins: Vec::new(), reads: std::mem::take(&mut self.reads) }
+        let reads = std::mem::take(&mut self.reads);
+        Block { memory, effects, end, start, out: s, after, joins: Vec::new(), reads }
     }
 
     fn decided(&mut self, c: V, facts: &Facts) -> Option<bool> {
