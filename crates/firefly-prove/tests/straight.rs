@@ -190,3 +190,13 @@ fn an_early_end_of_time_is_no_proof() {
     let a = with_ret("bb0:\n rax = rdi + 1\n RET");
     assert_eq!(run(&a, &with_ret("bb0:\n rax = 1 + rdi + rsi - rsi\n RET"), &o).verdict.word(), "unknown");
 }
+
+#[test]
+fn mixed_arithmetic_with_products() {
+    let a = with_ret("bb0:\n rax = (rdi & rsi) * (rdi | rsi) + (rdi & ~rsi) * (~rdi & rsi)\n RET");
+    let r = proven(&a, &with_ret("bb0:\n rax = rdi * rsi\n RET"));
+    let Verdict::Proven { certificate, .. } = r.verdict else { panic!() };
+    // The solver alone cannot do this, and the certificate says which step was not its own.
+    assert!(!certificate.merges.is_empty());
+    refuted(&a, &with_ret("bb0:\n rax = rdi * rsi + (rdi & 1)\n RET"));
+}

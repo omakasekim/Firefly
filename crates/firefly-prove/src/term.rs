@@ -680,40 +680,34 @@ impl Terms {
         self.reachable(roots).into_iter().filter(is).collect()
     }
 
-    /// The same terms with other terms in the place of some of them. A replaced term is not looked into.
-    pub fn replace(&mut self, roots: &[T], with: &HashMap<T, T>) -> Vec<T> {
-        let mut new: HashMap<T, T> = HashMap::new();
-        for t in self.reachable(roots) {
-            let r = match with.get(&t) {
-                Some(r) => *r,
-                None => {
-                    let (c, n) = self.children(t);
-                    if c[..n].iter().all(|x| new[x] == *x) {
-                        t
-                    } else {
-                        let k = c.map(|x| new.get(&x).copied().unwrap_or(0));
-                        match self.node(t) {
-                            Node::Const(..) | Node::Var(..) | Node::Mem(_) => t,
-                            Node::Un(o, _) => self.un(o, k[0]),
-                            Node::Bin(o, ..) => self.bin(o, k[0], k[1]),
-                            Node::Cmp(o, ..) => self.cmp(o, k[0], k[1]),
-                            Node::Ite(..) => self.ite(k[0], k[1], k[2]),
-                            Node::Zext(w, _) => self.zext(w, k[0]),
-                            Node::Sext(w, _) => self.sext(w, k[0]),
-                            Node::Extract(h, l, _) => self.extract(h, l, k[0]),
-                            Node::Concat(..) => self.concat(k[0], k[1]),
-                            Node::Select(..) => {
-                                let taint = self.tainted(t);
-                                self.select(k[0], k[1], taint)
-                            }
-                            Node::Store(..) => self.store(k[0], k[1], k[2]),
-                        }
-                    }
-                }
-            };
-            new.insert(t, r);
+    pub fn children_of(&self, t: T) -> Vec<T> {
+        let (c, n) = self.children(t);
+        c[..n].to_vec()
+    }
+
+    /// The same operator on other operands.
+    pub fn replace_children(&mut self, t: T, with: &HashMap<T, T>) -> T {
+        let (c, n) = self.children(t);
+        let k = c.map(|x| with.get(&x).copied().unwrap_or(x));
+        if c[..n] == k[..n] {
+            return t;
         }
-        roots.iter().map(|r| new[r]).collect()
+        match self.node(t) {
+            Node::Const(..) | Node::Var(..) | Node::Mem(_) => t,
+            Node::Un(o, _) => self.un(o, k[0]),
+            Node::Bin(o, ..) => self.bin(o, k[0], k[1]),
+            Node::Cmp(o, ..) => self.cmp(o, k[0], k[1]),
+            Node::Ite(..) => self.ite(k[0], k[1], k[2]),
+            Node::Zext(w, _) => self.zext(w, k[0]),
+            Node::Sext(w, _) => self.sext(w, k[0]),
+            Node::Extract(h, l, _) => self.extract(h, l, k[0]),
+            Node::Concat(..) => self.concat(k[0], k[1]),
+            Node::Select(..) => {
+                let taint = self.tainted(t);
+                self.select(k[0], k[1], taint)
+            }
+            Node::Store(..) => self.store(k[0], k[1], k[2]),
+        }
     }
 
     fn sort(&self, t: T) -> String {

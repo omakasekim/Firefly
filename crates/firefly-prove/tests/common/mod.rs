@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod random;
+
 use firefly_ir::{Function, text};
 use firefly_prove::{Options, Report, Verdict, check};
 

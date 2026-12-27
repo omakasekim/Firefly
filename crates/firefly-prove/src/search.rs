@@ -15,7 +15,7 @@ use crate::certificate::{self, Certificate, with_results};
 use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
 use crate::guess::{Place, Sample, sort};
-use crate::kernel::{Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, targets};
+use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, targets};
 use crate::proof::{Cover, Cut, Edge, Item, Memory, Proof, Side, Site, Value};
 use crate::solver::{Clock, Sat, Solver};
 use crate::term::{Node, T};
@@ -34,6 +34,8 @@ pub struct Search<'a> {
     pub questions: u32,
     /// Questions that were answered with "impossible".
     settled: HashSet<String>,
+    /// Questions that got no answer.
+    hopeless: HashSet<String>,
     /// Inputs whose runs take different ways.
     inputs: Vec<Input>,
     /// Differences that depend on undefined values.
@@ -52,6 +54,8 @@ enum Attempt {
 /// More rounds of weakening than this mean that something is wrong with the approach.
 const ROUNDS: usize = 600;
 const TRACES: usize = 48;
+/// So long a question may take before its terms are brought into normal form.
+const FIRST_MS: u64 = 1000;
 /// So many visits to cuts are looked at in one run.
 const VISITS: usize = 64;
 
@@ -68,6 +72,7 @@ impl<'a> Search<'a> {
             tested: Tested::default(),
             questions: 0,
             settled: HashSet::new(),
+            hopeless: HashSet::new(),
             inputs: vec![],
             witness: None,
         }
@@ -83,19 +88,45 @@ impl<'a> Search<'a> {
         Solver { timeout_ms: ms, ..self.o.solver.clone() }
     }
 
-    fn ask(&mut self, text: &str) -> Result<Sat, Error> {
+    fn ask(&mut self, text: &str, ms: u64) -> Result<Sat, Error> {
         if self.settled.contains(text) {
             return Ok(Sat::No);
+        }
+        if self.hopeless.contains(text) {
+            return Ok(Sat::Unknown);
         }
         if !self.alive()? {
             return Ok(Sat::Unknown);
         }
         self.questions += 1;
-        let a = self.solver().check(text)?;
-        if a == Sat::No {
-            self.settled.insert(text.into());
-        }
+        let mut solver = self.solver();
+        solver.timeout_ms = solver.timeout_ms.min(ms);
+        let a = solver.check(text)?;
+        match a {
+            Sat::No => self.settled.insert(text.into()),
+            Sat::Unknown => self.hopeless.insert(text.into()),
+            Sat::Yes => false,
+        };
         Ok(a)
+    }
+
+    /// Asks whether goals can fail: as they are, and if that takes long, in the normal form. The answer comes with
+    /// whether the normal form was needed.
+    fn ask_goals(&mut self, k: &mut Kernel, o: &Obligation, goals: &[&Goal]) -> Result<(Sat, bool), Error> {
+        let plain = k.question(o, goals, false, Extra::default());
+        let a = self.ask(&plain.text, FIRST_MS)?;
+        if a != Sat::Unknown {
+            return Ok((a, false));
+        }
+        let form = k.question(o, goals, true, Extra::default());
+        if !form.merges.is_empty() {
+            let a = self.ask(&form.text, u64::MAX)?;
+            if a != Sat::Unknown {
+                return Ok((a, true));
+            }
+        }
+        self.hopeless.remove(&plain.text);
+        Ok((self.ask(&plain.text, u64::MAX)?, false))
     }
 
     fn model(&mut self, text: &str, terms: &[String]) -> Result<Option<HashMap<String, u128>>, Error> {
@@ -105,6 +136,28 @@ impl<'a> Search<'a> {
         self.questions += 1;
         let (sat, values) = self.solver().model(text, terms)?;
         Ok((sat == Sat::Yes).then_some(values))
+    }
+
+    /// The values of the terms in `extra.also`, if the goals can fail.
+    fn values(
+        &mut self,
+        k: &mut Kernel,
+        o: &Obligation,
+        goals: &[&Goal],
+        extra: Extra,
+    ) -> Result<Option<HashMap<T, u128>>, Error> {
+        for normal in [false, true] {
+            let asked = k.question(o, goals, normal, extra);
+            let names: Vec<String> = asked.also.iter().map(|t| k.t.smt_ref(*t)).collect();
+            if let Some(m) = self.model(&asked.text, &names)? {
+                let of = |(t, n): (&T, &T)| match k.t.node(*n) {
+                    Node::Const(_, v) => (*t, v),
+                    _ => (*t, m.get(&k.t.smt_ref(*n)).copied().unwrap_or(0)),
+                };
+                return Ok(Some(extra.also.iter().zip(&asked.also).map(of).collect()));
+            }
+        }
+        Ok(None)
     }
 
     /// Runs both sides on one input. `Some` is a difference that counts.
@@ -391,6 +444,7 @@ impl<'a> Search<'a> {
             calls: meeting.calls.iter().map(|c| (*c, self.known_args(covers, *c))).collect(),
             havoc: self.undefined(covers, facts),
             written: [0, 1].map(|s: usize| facts[s].written.clone()),
+            normal: BTreeSet::new(),
             states: vec![vec![]],
         };
         for at in meeting.cuts {
@@ -462,8 +516,8 @@ impl<'a> Search<'a> {
                     }
                     Err(e) => return Ok(Attempt::Stuck(e.to_string())),
                 };
-                for o in obligations.iter().filter(|o| !matches!(o.to, To::Extra(_))) {
-                    match self.settle(&mut k, cut, o, &mut w)? {
+                for (n, o) in obligations.iter().enumerate().filter(|(_, o)| !matches!(o.to, To::Extra(_))) {
+                    match self.settle(&mut k, [cut, n], o, &mut w)? {
                         Step::Holds => {}
                         Step::Weaker => changed = true,
                         Step::Refuted(c) => return Ok(Attempt::Refuted(c)),
@@ -477,23 +531,30 @@ impl<'a> Search<'a> {
                 done.insert(key);
             }
             if !changed {
-                return self.finish(proof);
+                let normal = w.normal.iter().copied().collect();
+                return self.finish(Proof { normal, ..proof });
             }
         }
         Ok(Attempt::Stuck("no invariant was found".into()))
     }
 
-    fn settle(&mut self, k: &mut Kernel, cut: usize, o: &Obligation, w: &mut Work) -> Result<Step, Error> {
+    fn settle(&mut self, k: &mut Kernel, [cut, n]: [usize; 2], o: &Obligation, w: &mut Work) -> Result<Step, Error> {
         let all: Vec<&Goal> = o.goals.iter().collect();
-        match self.ask(&k.question(o, &all, false, &[]))? {
-            Sat::No => Ok(Step::Holds),
+        let (answer, form) = self.ask_goals(k, o, &all)?;
+        match answer {
+            Sat::No => {
+                if form {
+                    w.normal.insert((cut, n));
+                }
+                Ok(Step::Holds)
+            }
             Sat::Yes => self.violated(k, cut, o, &all, w),
             Sat::Unknown => {
                 // One hard goal hides the others.
                 let mut weaker = false;
                 for g in &all {
                     let one = [*g];
-                    match self.ask(&k.question(o, &one, false, &[]))? {
+                    match self.ask_goals(k, o, &one)?.0 {
                         Sat::No => {}
                         Sat::Yes => match self.violated(k, cut, o, &one, w)? {
                             Step::Holds => {}
@@ -534,7 +595,6 @@ impl<'a> Search<'a> {
         want.extend(o.goals.iter().map(|g| g.term));
         want.extend(o.goals.iter().filter_map(|g| g.at));
         want.extend(o.ways.iter().map(|x| x.1));
-        let names: Vec<String> = want.iter().map(|t| k.t.smt_ref(*t)).collect();
         // From the entry a violation may be a real one. Then the assumption about the frame has to hold too.
         if cut == 0
             && !matches!(o.to, To::Cut(_))
@@ -542,14 +602,10 @@ impl<'a> Search<'a> {
         {
             return Ok(Step::Refuted(c));
         }
-        let text = k.question(o, goals, false, &want);
-        let Some(values) = self.model(&text, &names)? else {
+        let Some(value) = self.values(k, o, goals, Extra { assume: false, also: &want })? else {
             return Ok(Step::Stuck(format!("the solver finds no answer in time for {}", o.what)));
         };
-        let value = |t: T| match k.t.node(t) {
-            Node::Const(_, v) => v,
-            _ => values.get(&k.t.smt_ref(t)).copied().unwrap_or(0),
-        };
+        let value = |t: T| value.get(&t).copied().unwrap_or(0);
         let failed: Vec<&&Goal> = goals.iter().filter(|g| value(g.term) == 0).collect();
         let first = failed.first().copied().or(goals.first()).map_or(String::new(), |g| g.what.clone());
         let sp = value(k.t.sp()) as u64;
@@ -636,13 +692,8 @@ impl<'a> Search<'a> {
         let inputs = k.inputs.clone();
         let mut want: Vec<T> = inputs.iter().map(|x| x.1).collect();
         want.extend(bytes.iter().flat_map(|(a, b)| [*a, *b]));
-        let names: Vec<String> = want.iter().map(|t| k.t.smt_ref(*t)).collect();
-        let text = k.question(o, goals, true, &want);
-        let Some(values) = self.model(&text, &names)? else { return Ok(None) };
-        let value = |t: T| match k.t.node(t) {
-            Node::Const(_, v) => v,
-            _ => values.get(&k.t.smt_ref(t)).copied().unwrap_or(0),
-        };
+        let Some(value) = self.values(k, o, goals, Extra { assume: true, also: &want })? else { return Ok(None) };
+        let value = |t: T| value.get(&t).copied().unwrap_or(0);
         let mut memory: BTreeMap<u64, u8> = BTreeMap::new();
         for (a, b) in &bytes {
             memory.insert(value(*a) as u64, value(*b) as u8);
@@ -669,13 +720,13 @@ impl<'a> Search<'a> {
             Err(e) => return Ok(Attempt::Stuck(e.to_string())),
         };
         for q in &made.questions {
-            if self.ask(&q.text)? != Sat::No {
+            if self.ask(&q.text, u64::MAX)? != Sat::No {
                 return Ok(Attempt::Stuck(format!("not confirmed: {}", q.what)));
             }
         }
         let mut different = BTreeSet::new();
         for (l, q) in &made.extras {
-            if !different.contains(l) && self.ask(&q.text)? != Sat::No {
+            if !different.contains(l) && self.ask(&q.text, u64::MAX)? != Sat::No {
                 different.insert(*l);
             }
         }
@@ -693,6 +744,7 @@ impl<'a> Search<'a> {
             proof,
             also_same,
             questions,
+            merges: made.merges,
             solver: self.o.solver.version()?,
             max_terms: self.o.max_terms,
         };
@@ -789,6 +841,7 @@ struct Work<'a> {
     calls: Vec<([usize; 2], Option<u32>)>,
     havoc: Vec<(Site, Site)>,
     written: [Vec<(i64, u8)>; 2],
+    normal: BTreeSet<(usize, usize)>,
     /// The states that the runs had at each place: the entry stack pointer and both sides.
     states: Vec<Vec<(u64, State, State)>>,
 }
@@ -887,6 +940,7 @@ impl Work<'_> {
             calls: self.calls.clone(),
             havoc: self.havoc.clone(),
             outputs,
+            normal: self.normal.iter().copied().collect(),
             written: self.written.clone(),
         }
     }

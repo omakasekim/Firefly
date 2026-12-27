@@ -4,11 +4,13 @@
 //! nothing else, not even this program: `z3 file.smt2` has to print `unsat` for each file. That the questions are
 //! the right ones is checked by [`Certificate::verify`], which makes them anew from the functions and the proof.
 
+use std::collections::BTreeSet;
+
 use firefly_ir::{Function, text};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::kernel::{Kernel, Refusal, To, check_shape};
+use crate::kernel::{Extra, Kernel, Refusal, To, check_shape};
 use crate::proof::Proof;
 use crate::solver::{Sat, Solver};
 use crate::{Assumption, Error};
@@ -33,6 +35,9 @@ pub struct Certificate {
     /// The registers that turned out to be the same at the return, beside those that had to be.
     pub also_same: Vec<Loc>,
     pub questions: Vec<Question>,
+    /// Equations that the normal form for mixed arithmetic decided and that some of the questions rest on. A solver
+    /// would answer these with `unsat` too, but often not in any reasonable time.
+    pub merges: Vec<Question>,
     pub solver: String,
     pub max_terms: usize,
 }
@@ -44,15 +49,18 @@ pub struct Made {
     /// Questions about registers that nobody promised.
     pub extras: Vec<(Loc, Question)>,
     pub assumptions: Vec<Assumption>,
+    /// See [`Certificate::merges`].
+    pub merges: Vec<Question>,
 }
 
 pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, Refusal> {
     check_shape(f, proof)?;
-    let mut made = Made { questions: vec![], extras: vec![], assumptions: vec![] };
+    let mut made = Made { questions: vec![], extras: vec![], assumptions: vec![], merges: vec![] };
     let (mut frame, mut aligned) = (false, false);
     for cut in 0..proof.cuts.len() {
         let mut k = Kernel::new(f, proof, max_terms);
         let obligations = k.obligations(cut)?;
+        let mut merged = BTreeSet::new();
         for (n, o) in obligations.iter().enumerate() {
             let goals: Vec<_> = o.goals.iter().collect();
             let at = proof.cuts[cut].at;
@@ -60,7 +68,15 @@ pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, 
             for g in &goals {
                 text.push_str(&format!("; {}\n", g.what.replace(['\n', '\r'], " ")));
             }
-            text.push_str(&k.question(o, &goals, false, &[]));
+            let asked = k.question(o, &goals, proof.normal.contains(&(cut, n)), Extra::default());
+            text.push_str(&asked.text);
+            for (a, b) in asked.merges {
+                if merged.insert((a, b)) {
+                    let name = format!("cut{cut}-normal{}.smt2", merged.len());
+                    let what = "two terms have the same normal form".to_string();
+                    made.merges.push(Question { name, what, text: k.differ(a, b) });
+                }
+            }
             let q = Question { name: format!("cut{cut}-{n}.smt2"), what: o.what.clone(), text };
             match o.to {
                 To::Extra(l) => made.extras.push((l, q)),
@@ -133,6 +149,20 @@ impl Certificate {
         Ok(())
     }
 
+    /// Asks a solver about the equations that the normal form decided. Returns the names of those that it does not
+    /// confirm in time. An equation that it refutes is an error.
+    pub fn recheck_merges(&self, solver: &Solver) -> Result<Vec<String>, Error> {
+        let mut open = vec![];
+        for q in &self.merges {
+            match solver.check(&q.text)? {
+                Sat::No => {}
+                Sat::Yes => return Err(Error::Input(format!("{} is refuted: {}", q.name, q.what))),
+                Sat::Unknown => open.push(q.name.clone()),
+            }
+        }
+        Ok(open)
+    }
+
     /// Makes the questions anew from the functions and the proof, compares them with those that are stored, and
     /// asks them. Returns the assumptions, which are made anew as well.
     pub fn verify(&self, solver: &Solver) -> Result<Vec<Assumption>, Error> {
@@ -145,6 +175,9 @@ impl Certificate {
         let extras = made.extras.iter().filter(|(l, _)| self.also_same.contains(l)).map(|e| &e.1);
         if !made.questions.iter().chain(extras).eq(&self.questions) {
             return Err(Error::Input("the questions of the certificate are not those of the proof".into()));
+        }
+        if made.merges != self.merges {
+            return Err(Error::Input("the normal forms of the certificate are not those of the proof".into()));
         }
         self.recheck(solver)?;
         Ok(with_results(made.assumptions, &self.proof, &self.also_same))

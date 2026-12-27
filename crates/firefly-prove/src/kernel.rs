@@ -8,6 +8,7 @@ use std::fmt;
 
 use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term};
 
+use crate::mba::{Merge, Normal};
 use crate::proof::{Edge, Item, Memory, Proof, Relation, STACK, Side, Site, Value};
 use crate::term::{T, Terms};
 
@@ -165,6 +166,7 @@ pub struct Kernel<'a> {
     bases: [T; 2],
     written: [BTreeSet<i64>; 2],
     cuts: [BTreeSet<usize>; 2],
+    normal: Normal,
 }
 
 const WINDOW: i64 = STACK as i64;
@@ -391,6 +393,7 @@ impl<'a> Kernel<'a> {
             bases,
             written,
             cuts,
+            normal: Normal::new(),
         };
         for (a, b) in &proof.havoc {
             let w = site(f[0], proof, 0, *a).unwrap_or(1);
@@ -1423,28 +1426,59 @@ impl<'a> Kernel<'a> {
     }
 
     /// The question whether an obligation can be violated. `unsat` means that it holds. The terms in `also` are
-    /// defined, so that a model can tell their values.
-    pub fn question(&self, o: &Obligation, goals: &[&Goal], assume: bool, also: &[T]) -> String {
+    /// defined, so that a model can tell their values. With `normal`, terms are brought into a normal form first
+    /// ([`crate::mba`]).
+    pub fn question(&mut self, o: &Obligation, goals: &[&Goal], normal: bool, extra: Extra) -> Asked {
         use std::fmt::Write;
         let mut roots = o.given.clone();
-        if assume || o.assume {
+        if extra.assume || o.assume {
             roots.extend(&self.assumed);
         }
-        let given = roots.clone();
+        let given = roots.len();
         roots.extend(goals.iter().map(|g| g.term));
-        roots.extend(also);
+        let all = roots.len();
+        roots.extend(extra.also);
+        let mut merges = vec![];
+        if normal {
+            let mut form = std::mem::take(&mut self.normal);
+            (roots, merges) = form.shrink(&mut self.t, &roots);
+            self.normal = form;
+        }
         let mut s = String::from("(set-logic QF_ABV)\n");
         self.t.smt(&roots, &mut s);
-        for g in given {
-            let _ = writeln!(s, "(assert (= {} #b1))", self.t.smt_ref(g));
+        for g in &roots[..given] {
+            let _ = writeln!(s, "(assert (= {} #b1))", self.t.smt_ref(*g));
         }
         s.push_str("(assert (or false");
-        for g in goals {
-            let _ = write!(s, " (= {} #b0)", self.t.smt_ref(g.term));
+        for g in &roots[given..all] {
+            let _ = write!(s, " (= {} #b0)", self.t.smt_ref(*g));
         }
         s.push_str("))\n(check-sat)\n");
-        s
+        Asked { text: s, also: roots.split_off(all), merges }
     }
+
+    /// The question whether two terms can differ.
+    pub fn differ(&self, a: T, b: T) -> String {
+        let mut s = String::from("(set-logic QF_ABV)\n");
+        self.t.smt(&[a, b], &mut s);
+        s + &format!("(assert (not (= {} {})))\n(check-sat)\n", self.t.smt_ref(a), self.t.smt_ref(b))
+    }
+}
+
+/// What else a question contains.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Extra<'a> {
+    /// The assumption about the frame, even where the encoding makes it unnecessary.
+    pub assume: bool,
+    pub also: &'a [T],
+}
+
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub text: String,
+    /// The terms of [`Extra::also`] as they are named in the text.
+    pub also: Vec<T>,
+    pub merges: Vec<Merge>,
 }
 
 fn d_text(d: &crate::proof::Def) -> String {

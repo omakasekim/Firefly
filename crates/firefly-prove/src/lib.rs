@@ -11,8 +11,10 @@
 pub mod certificate;
 pub mod concrete;
 pub mod cover;
+pub mod expr;
 pub mod guess;
 pub mod kernel;
+pub mod mba;
 pub mod proof;
 pub mod search;
 pub mod solver;

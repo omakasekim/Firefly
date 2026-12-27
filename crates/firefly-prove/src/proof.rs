@@ -241,6 +241,8 @@ pub struct Proof {
     pub havoc: Vec<(Site, Site)>,
     /// What is compared at a return beside the return address, rax, the preserved registers and memory.
     pub outputs: Vec<Loc>,
+    /// Questions for which the solver needs the normal form of [`crate::mba`]: number of the cut and of the question.
+    pub normal: Vec<(usize, usize)>,
     /// Bytes of the frame that a side writes at constant distances.
     pub written: [Vec<(i64, u8)>; 2],
 }
