@@ -23,6 +23,10 @@ opt-level = 2
 
 [profile.dev.package.firefly-ir]
 opt-level = 2
+# Tests run solvers and interpreters; without this they spend their time on arithmetic checks.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

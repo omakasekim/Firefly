@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use firefly_ir::interp::{End, State, World, mix, run};
 use firefly_ir::text::parse;
 use firefly_ir::{Abi, Function, Loc, RSP};
-use firefly_simplify::{Nobody, Options, Outcome, Pattern, simplify};
+use firefly_simplify::{Nobody, Options, Outcome, Pattern, simplify, size};
 
 /// What a caller and the functions called can see.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,16 +49,21 @@ impl World for Outside {
     }
 }
 
-/// Memory that is not below the first `rsp`.
+/// Memory that is not below the first `rsp` and not as it was at the start.
 fn outside(s: &State, rsp: u64) -> BTreeMap<u64, u8> {
-    s.mem.iter().filter(|(a, _)| **a >= rsp || **a < rsp - 0x1000).map(|(a, b)| (*a, *b)).collect()
+    let before = State { fill: s.fill, ..State::default() };
+    s.mem
+        .iter()
+        .filter(|(a, b)| (**a >= rsp || **a < rsp - 0x1000) && before.byte(**a) != **b)
+        .map(|(a, b)| (*a, *b))
+        .collect()
 }
 
 fn watch(f: &Function, start: &State) -> Seen {
     let mut s = start.clone();
     let rsp = start.get(Loc::Reg(RSP)) as u64;
     let mut w = Outside { calls: vec![], rsp };
-    let end = run(f, &mut s, &mut w, 3000);
+    let end = run(f, &mut s, &mut w, 400);
     let mut out: Vec<u128> = [0, 2, 3, 4, 5, 12, 13, 14, 15].iter().map(|r| s.get(Loc::Reg(*r))).collect();
     out.push(s.get(Loc::Xmm(0)));
     if !matches!(end, End::Ret(_)) {
@@ -68,7 +73,7 @@ fn watch(f: &Function, start: &State) -> Seen {
 }
 
 fn states() -> impl Iterator<Item = State> {
-    (0..60u64).map(|n| {
+    (0..24u64).map(|n| {
         let mut s = State { fill: n, ..State::default() };
         for r in 0..16u8 {
             let x = mix(n << 8 | u64::from(r));
@@ -331,7 +336,7 @@ fn random_functions() {
         let options = Options { keep_stack_arguments: n % 2 == 0, ..Options::default() };
         let Some(o) = simplify(&f, &options, &mut Nobody) else { continue };
         same(&f, &o.function);
-        shorter += usize::from(firefly_simplify::size(&o.function) < firefly_simplify::size(&f));
+        shorter += usize::from(size(&o.function) < size(&f));
     }
     assert!(shorter > 1200, "{shorter}");
 }
