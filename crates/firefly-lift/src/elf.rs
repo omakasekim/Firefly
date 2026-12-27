@@ -299,7 +299,7 @@ fn read_dynamic(e: &Elf, img: &mut Image, at: u64, size: u64) -> Result<(), Load
         }
         if s.section == 0 {
             undefined.insert(i, img.imports.len());
-            img.imports.push(Import { name: n, library: None, slot: None });
+            img.imports.push(Import { name: n, library: None, slot: None, delayed: false });
         } else if s.kind != 6 {
             if s.bind != 0 {
                 img.exports.push(Export { name: n.clone(), addr: s.value });
@@ -347,7 +347,7 @@ fn read_dynamic(e: &Elf, img: &mut Image, at: u64, size: u64) -> Result<(), Load
                         } else if slot && let Some((s, n)) = sym(index).and_then(|s| name(&s).map(|n| (s, n))) {
                             if s.section == 0 && img.take_name(&n) {
                                 undefined.insert(index, img.imports.len());
-                                img.imports.push(Import { name: n, library: None, slot: Some(place) });
+                                img.imports.push(Import { name: n, library: None, slot: Some(place), delayed: false });
                             } else if img.name_bytes < crate::image::MAX_NAME_BYTES {
                                 img.name_bytes += n.len();
                                 img.slots.insert(place, n);

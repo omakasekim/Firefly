@@ -64,7 +64,7 @@ fn bind(img: &mut Image, slot: u64, name: &str, ordinal: i64, addend: u64) -> Re
     img.fix(slot, Fix::Unknown)?;
     if addend == 0 && img.take_name(name) {
         let library = library(img, ordinal);
-        img.imports.push(Import { name: name.into(), library, slot: Some(slot) });
+        img.imports.push(Import { name: name.into(), library, slot: Some(slot), delayed: false });
     }
     Ok(())
 }
@@ -284,7 +284,7 @@ fn symbols(img: &mut Image, r: &Reader, wide: bool, off: u64, n: u64, strings: R
                     break;
                 }
                 let library = library(img, (desc >> 8).into());
-                img.imports.push(Import { name, library, slot: None });
+                img.imports.push(Import { name, library, slot: None, delayed: false });
             }
             0x0e if img.kind != Kind::Object => {
                 if !img.take_name(&name) {

@@ -530,8 +530,7 @@ current-version: 1311
 exports:
   - targets:     [ x86_64-macos, arm64-macos ]
     symbols:     [ _puts, _getpid, _mprotect, _exit, dyld_stub_binder ]
-...
-""",
+""" + "...\n",
 }
 
 

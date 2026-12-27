@@ -253,7 +253,7 @@ fn thunks(img: &mut Image, map: &Map, library: &str, names: u64, slots: u64, wid
         if wide {
             img.fix(slot, Fix::Unknown)?;
         }
-        img.imports.push(Import { name, library: Some(library.into()), slot: Some(slot) });
+        img.imports.push(Import { name, library: Some(library.into()), slot: Some(slot), delayed: false });
     }
     Ok(())
 }
@@ -293,7 +293,9 @@ fn delayed(img: &mut Image, map: &Map, dir: Option<(u64, u64)>, wide: bool) -> R
             continue;
         }
         let library = map.text(lib.into()).unwrap_or_default();
+        let before = img.imports.len();
         thunks(img, map, &library, names.into(), slots.into(), wide)?;
+        img.imports[before..].iter_mut().for_each(|i| i.delayed = true);
         img.libraries.push(library);
     }
     Ok(())

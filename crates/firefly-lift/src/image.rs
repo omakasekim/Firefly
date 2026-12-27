@@ -132,6 +132,8 @@ pub struct Import {
     pub library: Option<String>,
     /// Where the loader writes its address.
     pub slot: Option<u64>,
+    /// Loaded only when it is called the first time (PE).
+    pub delayed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
