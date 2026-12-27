@@ -10,6 +10,7 @@ use firefly_ir::{Function, text};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::bounded::Bound;
 use crate::kernel::{Extra, Kernel, Refusal, To, check_shape};
 use crate::proof::Proof;
 use crate::solver::{Sat, Solver};
@@ -54,11 +55,16 @@ pub struct Made {
 }
 
 pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, Refusal> {
+    questions(f, proof, max_terms, None)
+}
+
+/// The questions of a proof, or with a bound those of a check that is none.
+pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Option<Bound>) -> Result<Made, Refusal> {
     check_shape(f, proof)?;
     let mut made = Made { questions: vec![], extras: vec![], assumptions: vec![], merges: vec![] };
     let (mut frame, mut aligned, mut constants) = (false, false, BTreeSet::new());
     for cut in 0..proof.cuts.len() {
-        let mut k = Kernel::new(f, proof, max_terms);
+        let mut k = Kernel::new(f, proof, max_terms).bounded(bound);
         let obligations = k.obligations(cut)?;
         let mut merged = BTreeSet::new();
         for (n, o) in obligations.iter().enumerate() {

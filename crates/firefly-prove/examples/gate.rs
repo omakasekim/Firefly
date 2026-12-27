@@ -61,7 +61,10 @@ fn main() -> ExitCode {
                     }
                 }
                 Verdict::Refuted(c) => println!("{}", c.difference),
-                Verdict::Bounded { limit, why } => println!("{limit}; {why}"),
+                Verdict::Bounded { limit, why, assumptions } => {
+                    println!("only if {limit}; {why}");
+                    assumptions.iter().for_each(|a| println!("assumed: {a}"));
+                }
                 Verdict::Unknown { why } => println!("{why}"),
             }
             ExitCode::from(u8::from(!v.proven()))

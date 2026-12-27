@@ -8,6 +8,7 @@ use std::fmt;
 
 use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term};
 
+use crate::bounded::Bound;
 use crate::mba::{Merge, Normal};
 use crate::proof::{Edge, Item, Memory, Proof, Relation, STACK, Side, Site, Value};
 use crate::term::{T, Terms};
@@ -169,6 +170,8 @@ pub struct Kernel<'a> {
     normal: Normal,
     /// Which of [`Proof::constants`] were used.
     pub constants: BTreeSet<usize>,
+    /// Only in a check that is no proof.
+    bound: Option<Bound>,
 }
 
 const WINDOW: i64 = STACK as i64;
@@ -406,6 +409,7 @@ impl<'a> Kernel<'a> {
             cuts,
             normal: Normal::new(),
             constants: BTreeSet::new(),
+            bound: None,
         };
         for (a, b) in &proof.havoc {
             let w = site(f[0], proof, 0, *a).unwrap_or(1);
@@ -414,6 +418,16 @@ impl<'a> Kernel<'a> {
             k.havoc.insert((Side::Candidate, *b), v);
         }
         k
+    }
+
+    /// Leaves a part of the runs out. What is shown then is no proof.
+    pub fn bounded(mut self, bound: Option<Bound>) -> Kernel<'a> {
+        self.bound = bound;
+        self
+    }
+
+    fn left_out(&self, s: &Stop) -> bool {
+        matches!((s, self.bound), (Stop::Trap(a), Some(Bound { trap: Some(b), .. })) if *a == b)
     }
 
     fn all_locs(&self, s: Side) -> BTreeSet<Loc> {
@@ -1329,7 +1343,16 @@ impl<'a> Kernel<'a> {
     pub fn obligations(&mut self, cut: usize) -> Result<Vec<Obligation>, Refusal> {
         let proof = self.proof;
         let from = &proof.cuts[cut];
-        let (states, facts) = if cut == 0 { (self.entry(), vec![]) } else { self.at_cut(&from.relation) };
+        let (states, mut facts) = if cut == 0 { (self.entry(), vec![]) } else { self.at_cut(&from.relation) };
+        if let (0, Some(Bound { bits: Some(bits), .. })) = (cut, self.bound) {
+            for (l, v) in self.inputs.clone() {
+                if l.width() >= 64 && l.width() > bits && l != Loc::Reg(RSP) && !matches!(l, Loc::Base(_)) {
+                    let top = self.t.extract(l.width() - 1, bits, v);
+                    let zero = self.t.int(l.width() - bits, 0);
+                    facts.push(self.t.eq(top, zero));
+                }
+            }
+        }
         let yes = self.t.bool(true);
         let [a, b] = states;
         let ends = [self.run(Side::Original, from.at[0], a, yes)?, self.run(Side::Candidate, from.at[1], b, yes)?];
@@ -1340,6 +1363,7 @@ impl<'a> Kernel<'a> {
                 out.push(self.nowhere(what, vec![e.guard], vec![]));
             }
         }
+        let ends = ends.map(|e| e.into_iter().filter(|e| !self.left_out(&e.stop)).collect::<Vec<End>>());
         for x in ends[0].iter().filter(|e| !matches!(e.stop, Stop::Never)) {
             let mut others = self.t.bool(false);
             let mut ways = vec![];

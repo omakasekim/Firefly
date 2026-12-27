@@ -8,6 +8,7 @@
 //! [`Verdict::Proven`] is said only if the solver refuted every question. A question that runs out of time, or a
 //! check of some iterations only, gives [`Verdict::Bounded`] or [`Verdict::Unknown`].
 
+pub mod bounded;
 pub mod certificate;
 pub mod concrete;
 pub mod cover;
@@ -89,7 +90,8 @@ pub struct Options {
     pub callee_args: BTreeMap<u64, u32>,
     /// Memory that never changes, with its bytes: jump tables and other read-only data. A proof that uses it says so.
     pub constants: Vec<Constant>,
-    /// How many times a loop runs in the bounded check that comes after a failed proof.
+    /// How often a function may go back in its loops in the bounded check that comes after a failed proof. With 0
+    /// there is no such check.
     pub unroll: u32,
     /// Formulas with more nodes are given up.
     pub max_terms: usize,
@@ -203,8 +205,12 @@ pub enum Verdict {
     Refuted(Box<Counterexample>),
     /// Shown only for a part of the inputs. This is no proof.
     Bounded {
+        /// Which inputs were looked at.
         limit: String,
+        /// Why there is no proof.
         why: String,
+        /// What was assumed besides, as for a proof.
+        assumptions: Vec<Assumption>,
     },
     /// Not known. This is not a yes.
     Unknown {

@@ -11,6 +11,7 @@ use std::time::Duration;
 use firefly_ir::interp::State;
 use firefly_ir::{Function, Loc, Stmt};
 
+use crate::bounded::{Bound, has_loop, unroll, unused_trap};
 use crate::certificate::{self, Certificate, with_results};
 use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
@@ -21,6 +22,7 @@ use crate::solver::{Clock, Sat, Solver};
 use crate::term::{Node, T};
 use crate::{Assumption, Counterexample, Error, Input, Options, StackArgs, Tested, Verdict};
 
+const BLOCKS_UNROLLED: usize = 4000;
 /// So many blocks are run by the first test, more or less.
 const BLOCKS: u64 = 1_000_000;
 /// Runs with more steps than this do not help to find where the loops meet, if there are others.
@@ -42,6 +44,9 @@ pub fn eyes(original: &Function, o: &Options) -> Eyes {
 
 pub struct Search<'a> {
     f: [&'a Function; 2],
+    /// The functions that inputs are tried on: those that were given, also when `f` are unrolled ones.
+    real: [&'a Function; 2],
+    bound: Option<Bound>,
     o: &'a Options,
     eyes: Eyes,
     clock: Clock,
@@ -81,6 +86,8 @@ impl<'a> Search<'a> {
     pub fn new(f: [&'a Function; 2], o: &'a Options) -> Search<'a> {
         Search {
             f,
+            real: f,
+            bound: None,
             o,
             eyes: eyes(f[0], o),
             clock: Clock::new(o.total_ms),
@@ -177,7 +184,7 @@ impl<'a> Search<'a> {
 
     /// Runs both sides on one input. `Some` is a difference that counts.
     fn try_input(&mut self, input: &Input) -> Option<Box<Counterexample>> {
-        match concrete::compare(self.f, &self.eyes, input, self.o.steps) {
+        match concrete::compare(self.real, &self.eyes, input, self.o.steps) {
             Differ::No => None,
             Differ::Perhaps(d) => {
                 self.witness.get_or_insert(d);
@@ -185,7 +192,7 @@ impl<'a> Search<'a> {
             }
             Differ::Yes(d) => {
                 let (mut input, a, b, difference) = *d;
-                if self.o.private_frame && concrete::meets_frame(self.f[0], &mut input, self.o.steps) {
+                if self.o.private_frame && concrete::meets_frame(self.real[0], &mut input, self.o.steps) {
                     self.tested.skipped += 1;
                     return None;
                 }
@@ -238,6 +245,83 @@ impl<'a> Search<'a> {
         if let Some(c) = self.test()? {
             return Ok(Verdict::Refuted(Box::new(c)));
         }
+        if self.o.unroll == 0 {
+            return self.prove();
+        }
+        // The check of a part comes only after the proof has failed, but it needs some time as well.
+        let whole = self.clock;
+        self.clock = Clock::new(u64::try_from(whole.left().as_millis()).unwrap_or(u64::MAX) / 4 * 3);
+        let v = self.prove()?;
+        self.clock = whole;
+        match v {
+            Verdict::Unknown { why } => self.bounded(why),
+            v => Ok(v),
+        }
+    }
+
+    /// Looks at a part of the inputs after no proof was found.
+    fn bounded(&mut self, why: String) -> Result<Verdict, Error> {
+        let Some(trap) = unused_trap(self.f) else { return Ok(Verdict::Unknown { why }) };
+        let loops = self.f.iter().any(|f| has_loop(f));
+        let times = if loops { self.o.unroll } else { 0 };
+        let bits: &[Option<u8>] = if loops { &[None, Some(8)] } else { &[Some(8)] };
+        let [Some((a, from)), Some((b, _))] = self.f.map(|f| unroll(f, times, trap, BLOCKS_UNROLLED)) else {
+            return Ok(Verdict::Unknown { why });
+        };
+        let mut s = Search::new([&a, &b], self.o);
+        s.real = self.real;
+        s.clock = self.clock;
+        for i in &self.inputs {
+            let mut input = i.clone();
+            let x = concrete::run(&a, 0, &mut input, None, self.o.steps, |_, _| true);
+            let y = concrete::run(&b, 1, &mut input, Some(&x.calls), self.o.steps, |_, _| true);
+            if ![&x.stop, &y.stop].contains(&&Stop::Trapped(trap)) {
+                s.inputs.push(i.clone());
+            }
+        }
+        let mut found = Verdict::Unknown { why: why.clone() };
+        for bits in bits {
+            s.bound = Some(Bound { trap: Some(trap), bits: *bits });
+            match s.prove()? {
+                Verdict::Bounded { mut assumptions, .. } => {
+                    let mut limit = vec![];
+                    if loops {
+                        limit.push(format!("neither function goes back in a loop more than {times} times"));
+                    }
+                    if let Some(n) = bits {
+                        limit.push(format!("the registers at the entry, but for rsp, are below 2^{n}"));
+                    }
+                    for a in &mut assumptions {
+                        if let Assumption::NoStackArgs(names) = a {
+                            *names = self.callees(&from);
+                        }
+                    }
+                    found = Verdict::Bounded { limit: limit.join(", and "), why, assumptions };
+                    break;
+                }
+                Verdict::Refuted(c) => {
+                    found = Verdict::Refuted(c);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        self.questions += s.questions;
+        self.tested.skipped += s.tested.skipped;
+        Ok(found)
+    }
+
+    /// The calls of the original in the blocks that were unrolled.
+    fn callees(&self, from: &[usize]) -> Vec<String> {
+        let blocks: BTreeSet<usize> = from.iter().copied().collect();
+        let name = |b: usize| match &self.f[0].blocks[b].term {
+            Some(firefly_ir::Term::Call(e, _)) => Some(format!("the callee of bb{b} ({e})")),
+            _ => None,
+        };
+        blocks.into_iter().filter_map(name).collect()
+    }
+
+    fn prove(&mut self) -> Result<Verdict, Error> {
         let (Some(a), Some(b)) = (cover::facts(self.f[0]), cover::facts(self.f[1])) else {
             return Ok(Verdict::Unknown { why: "the functions are too large".into() });
         };
@@ -558,7 +642,7 @@ impl<'a> Search<'a> {
                 if done.contains(&key) {
                     continue;
                 }
-                let mut k = Kernel::new(self.f, &proof, self.o.max_terms);
+                let mut k = Kernel::new(self.f, &proof, self.o.max_terms).bounded(self.bound);
                 let obligations = match k.obligations(cut) {
                     Ok(o) => o,
                     Err(Refusal::Frame(s)) => return Ok(Attempt::Frame(s)),
@@ -778,7 +862,7 @@ impl<'a> Search<'a> {
 
     /// Everything was shown. Now the kernel makes the questions again, and only what it asks counts.
     fn finish(&mut self, proof: Proof) -> Result<Attempt, Error> {
-        let made = match certificate::make(self.f, &proof, self.o.max_terms) {
+        let made = match certificate::questions(self.f, &proof, self.o.max_terms, self.bound) {
             Ok(m) => m,
             Err(e) => return Ok(Attempt::Stuck(e.to_string())),
         };
@@ -800,6 +884,10 @@ impl<'a> Search<'a> {
         let mut questions = made.questions;
         questions.extend(made.extras.into_iter().filter(|(l, _)| also_same.contains(l)).map(|e| e.1));
         let assumptions: Vec<Assumption> = with_results(made.assumptions, &proof, &also_same);
+        if self.bound.is_some() {
+            // `bounded` says what was left out.
+            return Ok(Attempt::Proven(Verdict::Bounded { limit: String::new(), why: String::new(), assumptions }));
+        }
         let certificate = Certificate {
             version: 1,
             original: self.f[0].to_string(),
