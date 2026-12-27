@@ -146,3 +146,23 @@ fn a_name_goes_before_an_address() {
     assert!(c.good("get_pseudo_code", code("401010"))["code"].as_str().unwrap().contains(" _401010_401000("));
     c.end();
 }
+
+#[test]
+fn names_as_the_tools_of_a_mac_show_them() {
+    let p = Place::new();
+    for name in ["plain-O0.macho", "plain-O0.elf"] {
+        let from = format!("{}/../../corpus/bin/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::copy(from, p.path(name)).unwrap();
+    }
+    let run = |file: &str| p.run(&["run", file, "-f", "_mix", "-o", "out", "--time", "20"]);
+    run("plain-O0.elf").ends(2);
+    run("plain-O0.macho").ends(0);
+    for before in [&["show", "out"][..], &["prompt", "out"], &["lift", "plain-O0.macho"]] {
+        let of = |what: &str| p.run(&[before, &[what]].concat()).ends(0).out();
+        assert_eq!(of("_mix"), of("mix"));
+    }
+    let mut c = Client::new(&p, &["--allow", "."]);
+    let code = c.good("get_pseudo_code", serde_json::json!({"path": "plain-O0.macho", "function": "_mix"}));
+    assert!(code["code"].as_str().unwrap().contains(" mix("), "{code}");
+    c.end();
+}

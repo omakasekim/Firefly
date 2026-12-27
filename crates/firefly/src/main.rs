@@ -289,7 +289,7 @@ struct Run {
     /// Where the analysis is kept (default: the name of the file with .firefly, in this folder)
     #[arg(short, long, value_name = "DIR")]
     out: Option<PathBuf>,
-    /// Only this function, by name or address. Can be given several times
+    /// Only this function, by name or address (0x...). Can be given several times
     #[arg(short, long, value_name = "NAME")]
     function: Vec<String>,
     /// No more functions than this
@@ -810,7 +810,9 @@ fn prove(a: &Path, b: &Path, out: Option<&Path>, json: bool, check: &Check) -> R
 
 fn pick<'a>(r: &'a Report, what: &str) -> Result<&'a report::Item, String> {
     let of = |i: &'a report::Item| (firefly::text::address(&i.addr).unwrap_or(0), &*i.name);
-    sample::named(&r.functions, of, what)?.ok_or_else(|| format!("no function `{}` in this analysis", short(what, 80)))
+    let format = r.triage.as_ref().map_or("", |t| &t.file.format);
+    sample::named(&r.functions, of, format, what)?
+        .ok_or_else(|| format!("no function `{}` in this analysis", short(what, 80)))
 }
 
 fn show(dir: &Path, function: Option<&str>, form: Form) -> Result<(), String> {
