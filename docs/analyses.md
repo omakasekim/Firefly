@@ -13,6 +13,9 @@
 | `MANIFEST.json` | the sample's hash and the SHA-256 of all files above (`firefly-manifest/1`) |
 | `session.db` | the analysis itself, an SQLite database. All others are made from it by `firefly report` |
 
+A simpler form that could not be proven is never shown as the function. The report has it apart, under what is known about it
+(`open` in `report.json`), and `firefly show FOLDER FUNCTION --form tested` prints it.
+
 ## Stopping and going on
 
 Every piece of work ends in one transaction. A run can be stopped with Ctrl-C, killed, or lose power at any moment: the same

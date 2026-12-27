@@ -46,7 +46,7 @@ pub fn tidy(f: &mut Function) {
     skip_empty(f);
     join(f);
     arrange(f);
-    number(f);
+    number(f, &[]);
 }
 
 /// Jumps to a block that only jumps go to where it leads.
@@ -453,17 +453,57 @@ pub fn live_temporaries(f: &Function) -> Vec<HashSet<Loc>> {
 
 /// Leaves out what is set and never read, and nothing else. `None`: there is no such thing.
 pub fn sweep(f: &Function) -> Option<Function> {
-    sweep_for(f, &[Loc::Reg(0), Loc::Reg(2), Loc::Xmm(0)], &|_| None)
+    let mut g = sweep_for(f, &[Loc::Reg(0), Loc::Reg(2), Loc::Xmm(0)], &|_| None)?;
+    number(&mut g, &[]);
+    Some(g)
 }
 
 /// The same if a caller looks at these results, beside what the convention preserves, and the callee at the end of a block
-/// only at those places that `taken` names, if it does.
-pub fn sweep_for(
-    f: &Function,
-    results: &[Loc],
-    taken: &dyn Fn(&firefly_ir::Block) -> Option<Vec<Loc>>,
-) -> Option<Function> {
+/// only at those places that `taken` names, if it does. Temporaries keep their numbers.
+pub fn sweep_for(f: &Function, results: &[Loc], taken: Taken) -> Option<Function> {
     let mut g = f.clone();
+    let mut any = false;
+    for (new, mut now) in g.blocks.iter_mut().zip(live_after(f, results, taken)) {
+        let mut keep = vec![true; new.stmts.len()];
+        backward(new, &mut now, &mut |n, needed| keep[n] = needed);
+        any |= keep.contains(&false);
+        let mut k = keep.into_iter();
+        new.stmts.retain(|_| k.next() == Some(true));
+    }
+    any.then_some(g)
+}
+
+/// What the callee at the end of a block looks at.
+pub type Taken<'a> = &'a dyn Fn(&firefly_ir::Block) -> Option<Vec<Loc>>;
+
+/// Goes backward through a block, from what is read behind it to what is read before it. A statement that is not needed
+/// reads nothing.
+fn backward(b: &firefly_ir::Block, now: &mut HashSet<Loc>, keep: &mut dyn FnMut(usize, bool)) {
+    let add = |e: &Expr, now: &mut HashSet<Loc>| {
+        e.visit(&mut |e| {
+            if let Expr::Loc(l) = e {
+                now.insert(*l);
+            }
+        });
+    };
+    if let Some(e) = b.term.as_ref().and_then(read_at_end) {
+        add(e, now);
+    }
+    for (n, s) in b.stmts.iter().enumerate().rev() {
+        if let Stmt::Set(l, _) | Stmt::Havoc(l) = s {
+            let needed = now.remove(l);
+            keep(n, needed);
+            if !needed {
+                continue;
+            }
+        }
+        read_by(s).into_iter().for_each(|e| add(e, now));
+    }
+}
+
+/// For each block the places whose values somebody reads behind it: a caller only these results, beside what the convention
+/// preserves, and the callee what `taken` names, or any register.
+pub fn live_after(f: &Function, results: &[Loc], taken: Taken) -> Vec<HashSet<Loc>> {
     let changed_by_callee = |l: &Loc| match l {
         Loc::Reg(r) => !f.abi.preserved().contains(r) && *r != firefly_ir::RSP,
         Loc::Xmm(n) => f.abi == firefly_ir::Abi::SysV || !(6..16).contains(n),
@@ -495,55 +535,20 @@ pub fn sweep_for(
         }
         now
     };
-    let add = |e: &Expr, now: &mut HashSet<Loc>| {
-        e.visit(&mut |e| {
-            if let Expr::Loc(l) = e {
-                now.insert(*l);
-            }
-        });
-    };
-    // Goes backward through a block. A statement that is not needed reads nothing.
-    let back = |b: &firefly_ir::Block, live: &[HashSet<Loc>], keep: &mut dyn FnMut(usize, bool)| {
-        let mut now = after(b, live);
-        if let Some(e) = b.term.as_ref().and_then(read_at_end) {
-            add(e, &mut now);
-        }
-        for (n, s) in b.stmts.iter().enumerate().rev() {
-            if let Stmt::Set(l, _) | Stmt::Havoc(l) = s {
-                let needed = now.remove(l);
-                keep(n, needed);
-                if !needed {
-                    continue;
-                }
-            }
-            read_by(s).into_iter().for_each(|e| add(e, &mut now));
-        }
-        now
-    };
     let mut live: Vec<HashSet<Loc>> = vec![HashSet::new(); f.blocks.len()];
     let mut changed = true;
     while changed {
         changed = false;
         for b in (0..f.blocks.len()).rev() {
-            let now = back(&f.blocks[b], &live, &mut |_, _| {});
+            let mut now = after(&f.blocks[b], &live);
+            backward(&f.blocks[b], &mut now, &mut |_, _| {});
             if now != live[b] {
                 live[b] = now;
                 changed = true;
             }
         }
     }
-    let mut any = false;
-    for (b, new) in g.blocks.iter_mut().enumerate() {
-        let mut keep = vec![true; new.stmts.len()];
-        back(&f.blocks[b], &live, &mut |n, needed| keep[n] = needed);
-        any |= keep.contains(&false);
-        let mut k = keep.into_iter();
-        new.stmts.retain(|_| k.next() == Some(true));
-    }
-    any.then(|| {
-        number(&mut g);
-        g
-    })
+    f.blocks.iter().map(|b| after(b, &live)).collect()
 }
 
 /// For each block the first blocks of the loops it lies in. A graph with so many loops inside of loops that this would
@@ -624,17 +629,18 @@ pub fn share_names(f: &mut Function) {
     }
 }
 
-/// Numbers the temporaries in the order in which they appear.
-fn number(f: &mut Function) {
+/// Numbers the temporaries in the order in which they appear, but for some, and says which one has become which.
+pub fn number(f: &mut Function, but: &[Loc]) -> HashMap<Loc, Loc> {
     let mut to: HashMap<Loc, Loc> = HashMap::new();
     let mut name = |l: Loc| match l {
-        Loc::Tmp(_, w) => {
+        Loc::Tmp(_, w) if !but.contains(&l) => {
             let n = to.len() as u32;
             *to.entry(l).or_insert(Loc::Tmp(n, w))
         }
         l => l,
     };
     rename_all(f, &mut name);
+    to
 }
 
 fn rename_all(f: &mut Function, name: &mut impl FnMut(Loc) -> Loc) {

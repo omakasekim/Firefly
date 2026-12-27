@@ -115,12 +115,17 @@ If it cannot be made simpler, answer with the single word NOTHING.
     p
 }
 
+/// How to read the text of a function.
+const C: &str = "\
+`uN` and `iN` are numbers of N bits,
+arithmetic wraps around, `rotl32(x, n)` and `rotr32(x, n)` rotate, and `frame` is the memory of the function on the
+stack. A comment behind a number says what the analysis found there.";
+
 /// The prompt for the annotator.
 pub fn annotator(code: &str, facts: &[String]) -> String {
     let mut p = format!(
         "{PREFACE}
-Your task: say what the function below does, so that an analyst finds it again. It is C-like text; `uN` and `iN` are
-numbers of N bits, arithmetic wraps around, and `rotl32(x, n)` and `rotr32(x, n)` rotate.
+Your task: say what the function below does, so that an analyst finds it again. It is C-like text; {C}
 
 Answer with one JSON object and nothing else:
 
@@ -133,7 +138,8 @@ Answer with one JSON object and nothing else:
     );
     p += &data("the function", code);
     if !facts.is_empty() {
-        p += "\nWhat the analysis knows beside it:\n";
+        p += "\nWhat the analysis knows of the code as it is in the file. The text above can lack what has no effect, such as a\n\
+              string that is built and not used:\n";
         p += &data("facts", &facts.iter().map(|h| short(h, 300)).collect::<Vec<_>>().join("\n"));
     }
     p
@@ -144,8 +150,7 @@ pub fn reviewer(code: &str, notes: &[(usize, String, String)]) -> String {
     let mut p = format!(
         "{PREFACE}
 Your task: somebody else gave the function below a name and described it. Check every remark against the code, and do not
-believe it because it sounds right. It is C-like text; `uN` and `iN` are numbers of N bits, arithmetic
-wraps around, and `rotl32(x, n)` and `rotr32(x, n)` rotate.
+believe it because it sounds right. It is C-like text; {C}
 
 Answer with one JSON object and nothing else, with one entry for each remark:
 

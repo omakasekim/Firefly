@@ -230,6 +230,8 @@ enum Form {
     Original,
     /// The difference between the lifted and the simplified function
     Diff,
+    /// The simpler form that was not taken, because it is only tested: C-like text
+    Tested,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -742,10 +744,19 @@ fn simplify(input: &Input, function: Option<&str>, form: Form, check: &Check) ->
     let (f, assumptions, l) = input.function(function, true)?;
     let mut s = check.settings()?;
     s.image = l.map(|l| l.image);
+    let formatted = |original: &Function, now: &Function| match form {
+        Form::C | Form::Tested => {
+            let names = s.image.as_ref().map(|i| work::callees(i, now)).unwrap_or_default();
+            pseudo::pseudo_c(now, &names)
+        }
+        Form::Ir => now.to_string(),
+        Form::Original => original.to_string(),
+        Form::Diff => firefly_store::diff(&original.to_string(), &now.to_string()),
+    };
     let built = builtin(&f, &s).map_err(|e| e.to_string())?;
     let Some(b) = built else {
         eprintln!("nothing to simplify");
-        print(&formatted(&f, &f, form));
+        print(&formatted(&f, &f));
         return Ok(ExitCode::SUCCESS);
     };
     let j = &b.judged;
@@ -758,17 +769,8 @@ fn simplify(input: &Input, function: Option<&str>, form: Form, check: &Check) ->
     if !good {
         eprintln!("this is not proven to be the same:");
     }
-    print(&formatted(&f, &j.function, form));
+    print(&formatted(&f, &j.function));
     Ok(if good { ExitCode::SUCCESS } else { NO })
-}
-
-fn formatted(original: &Function, now: &Function, form: Form) -> String {
-    match form {
-        Form::C => pseudo::pseudo_c(now, &pseudo::Names::default()),
-        Form::Ir => now.to_string(),
-        Form::Original => original.to_string(),
-        Form::Diff => firefly_store::diff(&original.to_string(), &now.to_string()),
-    }
 }
 
 fn prove(a: &Path, b: &Path, out: Option<&Path>, json: bool, check: &Check) -> Result<ExitCode, String> {
@@ -837,12 +839,22 @@ fn show(dir: &Path, function: Option<&str>, form: Form) -> Result<(), String> {
     let row = firefly::text::address(&i.addr).map(|a| store.function(a)).transpose().map_err(|e| e.to_string())?;
     let original = row.flatten().and_then(|f| f.original).ok_or("the function is not lifted yet")?;
     let ir = i.ir.clone().unwrap_or_default();
-    eprintln!("{}: {}", report::level_word(i), report::change(i));
+    if form == Form::Tested {
+        let open = i.open.as_ref().ok_or_else(|| {
+            format!("{} has no form that was only tested: it is shown as it is, {}", i.name, report::level_word(i))
+        })?;
+        eprintln!("{}: {}", report::unproven(open), open.why);
+        print(&open.pseudo_c);
+        return Ok(());
+    }
+    let hint =
+        if i.open.is_some() { ". This is the lifted function; --form tested shows the simpler form" } else { "" };
+    eprintln!("{}: {}{hint}", report::level_word(i), report::change(i));
     print(&match form {
         Form::C => i.pseudo_c.clone().unwrap_or_default(),
         Form::Ir => ir,
         Form::Diff => firefly_store::diff(&original, &ir),
-        Form::Original => original,
+        Form::Original | Form::Tested => original,
     });
     Ok(())
 }

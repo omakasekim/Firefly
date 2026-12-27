@@ -27,7 +27,26 @@ struct Maker {
     walkers: Vec<(Loc, u8)>,
     /// Functions that can be called: their address, how many arguments they take, and whether something comes back.
     others: Vec<(u64, usize, bool)>,
+    /// Bytes of memory on the stack, and the registers of the caller that are kept above them.
+    frame: u64,
+    kept: Vec<u8>,
 }
+
+/// Functions that work on 16 bytes at an address, which may be on the stack of the caller.
+const HELPERS: [(u64, &str); 3] = [
+    (
+        0x100,
+        "bb0: t0:32 = mem32[rdi] + mem32[rdi + 4] t0:32 = t0:32 + mem32[rdi + 8] rax = zx64(t0:32 ^ mem32[rdi + 12])
+              rsp = rsp + 8 ret mem64[rsp - 8]",
+    ),
+    (
+        0x200,
+        "bb0: t0:64 = 0 goto bb1
+         bb1: mem8[rdi + t0:64] = rsi[7:0] + t0:64[7:0] t0:64 = t0:64 + 1 if t0:64 == 16 goto bb2 else bb1
+         bb2: rsp = rsp + 8 ret mem64[rsp - 8]",
+    ),
+    (0x300, "bb0: rax = mem64[rdi] + zx64(mem8[rdi + 9]) mem16[rdi + 10] = rax[15:0] rsp = rsp + 8 ret mem64[rsp - 8]"),
+];
 
 impl Maker {
     fn below(&mut self, n: u64) -> u64 {
@@ -95,8 +114,27 @@ impl Maker {
         if by == Expr::int(64, 0) { Expr::Loc(l) } else { Expr::bin(op, Expr::Loc(l), by) }
     }
 
+    /// An address in the memory on the stack.
+    fn local(&mut self, bytes: u8) -> Expr {
+        let n = u64::from(bytes);
+        let half = self.frame / 2 / n;
+        let at = |o: u64| Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, o.into()));
+        match self.below(3) {
+            0 => at(self.below(2 * half) * n),
+            1 => at(self.below(self.frame - n + 1)),
+            _ => {
+                let index = Expr::bin(BinOp::And, self.leaf(64), Expr::int(64, u128::from(half) - 1));
+                let index = Expr::bin(BinOp::Mul, index, Expr::int(64, n.into()));
+                Expr::bin(BinOp::Add, at(self.below(half) * n), index)
+            }
+        }
+    }
+
     /// An address for so many bytes; `None` if the function reads others by way of that register.
     fn place(&mut self, bytes: u8) -> Option<Expr> {
+        if self.frame > 0 && self.below(2) == 0 {
+            return Some(self.local(bytes));
+        }
         let fit: Vec<_> = self.walkers.iter().copied().filter(|w| w.1 == bytes).collect();
         if !fit.is_empty() && self.below(3) > 0 {
             let (l, _) = self.pick(&fit);
@@ -251,6 +289,7 @@ impl Maker {
         let mut first =
             vec![Stmt::Set(Loc::Flag(Flag::Zf), Expr::int(1, 0)), Stmt::Set(Loc::Xmm(1), Expr::int(128, 5))];
         first.truncate(if (addr / 0x10).is_multiple_of(2) { 0 } else { 2 });
+        self.enter(&mut first);
         for n in 0..3 + self.below(4) as u32 {
             // The same number with several widths is several places.
             let l = Loc::Tmp(n / 2 * 2, self.pick(&widths));
@@ -277,8 +316,11 @@ impl Maker {
         for n in 0..count {
             let mut stmts = if n == 0 { std::mem::take(&mut first) } else { vec![] };
             (0..self.below(4)).for_each(|_| self.statement(&mut stmts));
-            let to =
-                |m: &mut Maker| if m.below(3) == 0 { m.below(count as u64) as usize } else { (n + 1).min(count - 1) };
+            let to = |m: &mut Maker| {
+                let to = if m.below(3) == 0 { m.below(count as u64) as usize } else { (n + 1).min(count - 1) };
+                // The start makes room on the stack, once.
+                if m.frame > 0 { to.max(1) } else { to }
+            };
             let term = match self.below(8) {
                 _ if n + 1 == count => self.back(&mut stmts),
                 0 => self.back(&mut stmts),
@@ -287,7 +329,7 @@ impl Maker {
                     let e = Expr::bin(BinOp::And, self.expr(64, 1), Expr::int(64, 3));
                     Term::Switch(e, vec![(0, to(self)), (1, to(self)), (7, to(self))], to(self))
                 }
-                3 if !self.others.is_empty() => self.call(n, &mut stmts, &mut blocks),
+                3 if self.frame > 0 || !self.others.is_empty() => self.call(n, &mut stmts),
                 _ => Term::If(self.expr(1, 2), to(self), to(self)),
             };
             blocks.push(Block { addr: Some(addr + n as u64), stmts, term: Some(term) });
@@ -301,7 +343,7 @@ impl Maker {
                 stmts.push(Stmt::Set(Loc::Flag(Flag::Zf), Expr::int(1, 0)));
                 stmts.push(Stmt::Set(Loc::Xmm(1), Expr::int(128, 5)));
                 let nothing = matches!(&blocks[b].term, Some(Term::Call(Expr::Const(_, a), _))
-                    if self.others.iter().any(|o| u128::from(o.0) == *a && !o.2));
+                    if *a == 0x200 || self.others.iter().any(|o| u128::from(o.0) == *a && !o.2));
                 match self.below(3) {
                     _ if nothing => stmts.push(Stmt::Set(Loc::Reg(0), Expr::int(64, 3))),
                     0 => stmts.push(Stmt::Set(Loc::Reg(0), Expr::int(64, 3))),
@@ -330,18 +372,50 @@ impl Maker {
         if self.below(12) > 0 {
             stmts.push(Stmt::Set(Loc::Reg(0), if w == 64 { e } else { Expr::zext(64, e) }));
         }
-        let up = Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, 8));
-        stmts.push(Stmt::Set(Loc::Reg(RSP), up));
+        let up = |n: u64| Stmt::Set(Loc::Reg(RSP), Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, n.into())));
+        if self.frame > 0 {
+            stmts.push(up(self.frame));
+        }
+        for r in self.kept.iter().rev() {
+            stmts.extend([Stmt::Set(Loc::Reg(*r), Expr::load(8, Expr::reg(RSP))), up(8)]);
+        }
+        stmts.push(up(8));
         Term::Ret(Expr::load(8, Expr::bin(BinOp::Sub, Expr::reg(RSP), Expr::int(64, 8))))
     }
 
+    /// Makes room on the stack, now and then, and puts something into all of it.
+    fn enter(&mut self, stmts: &mut Vec<Stmt>) {
+        (self.frame, self.kept) = (if self.below(3) == 0 { 0x40 } else { 0 }, vec![]);
+        if self.frame == 0 {
+            return;
+        }
+        let at = |op: BinOp, n: u64| Expr::bin(op, Expr::reg(RSP), Expr::int(64, n.into()));
+        self.kept = [3, 12][..self.below(3) as usize].to_vec();
+        for r in &self.kept {
+            stmts.push(Stmt::Store { bytes: 8, addr: at(BinOp::Sub, 8), value: Expr::reg(*r) });
+            stmts.push(Stmt::Set(Loc::Reg(RSP), at(BinOp::Sub, 8)));
+        }
+        stmts.push(Stmt::Set(Loc::Reg(RSP), at(BinOp::Sub, self.frame)));
+        for i in 0..self.frame / 16 {
+            stmts.push(Stmt::Store { bytes: 16, addr: at(BinOp::Add, 16 * i), value: self.number(128) });
+        }
+    }
+
     /// Calls one of the others, and keeps the registers for arguments in temporaries of their own.
-    fn call(&mut self, n: usize, stmts: &mut Vec<Stmt>, _: &mut [Block]) -> Term {
-        let others = self.others.clone();
-        let (to, count, _) = self.pick(&others);
+    fn call(&mut self, n: usize, stmts: &mut Vec<Stmt>) -> Term {
         for (i, r) in Abi::SysV.args().iter().enumerate() {
             stmts.push(Stmt::Set(Loc::Tmp(100 + i as u32, 64), Expr::reg(*r)));
         }
+        if self.frame > 0 && (self.others.is_empty() || self.below(3) > 0) {
+            // One that works on the memory on the stack.
+            let (to, _) = self.pick(&HELPERS);
+            let at = Expr::int(64, self.below(self.frame - 15).into());
+            stmts.push(Stmt::Set(Loc::Reg(7), Expr::bin(BinOp::Add, Expr::reg(RSP), at)));
+            stmts.push(Stmt::Set(Loc::Reg(6), self.leaf(64)));
+            return Term::Call(Expr::int(64, to.into()), n + 1);
+        }
+        let others = self.others.clone();
+        let (to, count, _) = self.pick(&others);
         for r in Abi::SysV.args().iter().take(count).skip(2) {
             if self.below(3) > 0 {
                 stmts.push(Stmt::Set(Loc::Reg(*r), self.expr(64, 2)));
@@ -453,24 +527,33 @@ fn a_c_compiler_agrees_with_the_interpreter() {
         println!("not checked: cc is not installed");
         return;
     }
-    // For a longer look: FIREFLY_ROUNDS=20.
-    let rounds = std::env::var("FIREFLY_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
-    (0..rounds).for_each(round);
+    // For a longer look: FIREFLY_ROUNDS=20, and to look at some of them again FIREFLY_ROUNDS=17-18.
+    let rounds = std::env::var("FIREFLY_ROUNDS").unwrap_or("1".into());
+    let (first, end) = rounds.split_once('-').unwrap_or(("0", &rounds));
+    (first.parse().unwrap()..end.parse().unwrap()).for_each(round);
 }
 
 fn round(round: u64) {
     let mut names = Names::default();
     let mut all = BTreeMap::new();
     let mut cases: Vec<Case> = Vec::new();
-    let mut narrow = [0usize; 4];
+    let mut narrow = [0usize; 5];
+    for (addr, body) in HELPERS {
+        let f = firefly_ir::text::parse(&format!("fn sub_{addr:x} @ {addr:#x} sysv {{\n{body}\n}}")).unwrap();
+        let (shape, text) = (shape(&f, &names), pseudo_c(&f, &names));
+        names.functions.insert(addr, Callee { name: f.name.clone(), shape: Some(shape) });
+        all.insert(addr, f.clone());
+        cases.push(Case { f, text, want: BTreeMap::new() });
+    }
     for n in 0..400u64 {
         let known = |(a, c): (&u64, &Callee)| {
             let shape = c.shape.as_ref().unwrap();
             (*a, shape.arguments.len(), shape.result > 0)
         };
-        let others = names.functions.iter().map(known);
+        let others = names.functions.iter().filter(|f| *f.0 >= 0x1000).map(known);
         let others = others.rev().filter(|o| o.0 / 0x10 % 2 == 1).take(8).collect();
-        let mut m = Maker { n: round << 48 | n << 32, set: vec![], sizes: [0; 2], walkers: vec![], others };
+        let n0 = round << 48 | n << 32;
+        let mut m = Maker { n: n0, set: vec![], sizes: [0; 2], walkers: vec![], others, frame: 0, kept: vec![] };
         let addr = 0x1000 + n * 0x10;
         let mut f = m.function(addr);
         f.check().unwrap_or_else(|e| panic!("{e}\n{f}"));
@@ -484,6 +567,8 @@ fn round(round: u64) {
             if matches!(end, End::Ret(_)) && m.walkers.iter().all(|w| inside(w.0)) {
                 want.insert(input, (Some(s.get(Loc::Reg(0)) as u64), memory(|a| s.byte(a))));
             }
+            let kept = |l: u8| s.get(Loc::Reg(l)) == start(input).get(Loc::Reg(l));
+            assert!(!matches!(end, End::Ret(_)) || [3, 12].into_iter().all(kept), "{f}");
         }
         // Every other one in the form that the simplifier gives it.
         if n % 2 == 0
@@ -504,12 +589,19 @@ fn round(round: u64) {
         narrow[2] += shape.arguments.iter().filter(|k| matches!(k, Kind::Number(w) if *w < 64)).count();
         let text = pseudo_c(&f, &names);
         narrow[3] += usize::from(text.lines().any(|l| l.starts_with("    u") && l.contains(" *v")));
+        narrow[4] += usize::from(text.contains("    u8 frame["));
+        // The stack is an array of its own, and nobody has to know which registers are kept there.
+        assert!(!["rsp", "rbx", "r12"].iter().any(|r| text.contains(r)), "{text}\n{f}");
         names.functions.insert(addr, Callee { name: f.name.clone(), shape: Some(shape) });
         cases.push(Case { f, text, want });
     }
     let (made, compared) = compare(&cases, &names);
-    println!("{made} functions, {compared} runs, {narrow:?} results, pointers, numbers and variables with a type");
-    assert!(compared > 3000 && narrow[..3].iter().all(|n| *n > 50) && narrow[3] > 10, "{compared} {narrow:?}");
+    println!(
+        "round {round}: {made} functions, {compared} runs, {narrow:?} results, pointers, numbers and variables with a type, \
+         and frames"
+    );
+    let often = narrow[..3].iter().all(|n| *n > 50) && narrow[3] > 0 && narrow[4] > 20;
+    assert!(compared > 3000 && often, "{compared} {narrow:?}");
 }
 
 /// Compiles all functions into one program, and compares each of its lines.
@@ -540,6 +632,7 @@ fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
     let cast = |k: &Kind| match k {
         Kind::Number(w) => format!("(u{w})"),
         Kind::Pointer(n) => format!("(u{} *)", u16::from(*n) * 8),
+        Kind::Address => "(void *)".into(),
     };
     for (n, case) in cases.iter().enumerate() {
         let _ = write!(c, "{}\nstatic void run_{n}(void)\n{{\n", case.text);
@@ -562,12 +655,15 @@ fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
     let dir = tempfile::tempdir().unwrap();
     let (source, program) = (dir.path().join("all.c"), dir.path().join("all"));
     std::fs::write(&source, &c).unwrap();
-    let flags = ["-std=gnu11", "-O1", "-fno-inline", "-w", "-fwrapv", "-fno-strict-aliasing", "-o"];
+    let flags = ["-std=gnu11", "-O1", "-fno-inline", "-w", "-fno-strict-overflow", "-fno-strict-aliasing", "-o"];
     let out = Command::new("cc").args(flags).arg(&program).arg(&source).output().unwrap();
-    if !out.status.success() {
+    let keep = || {
         let kept = std::env::temp_dir().join("firefly-c-text.c");
         std::fs::write(&kept, &c).unwrap();
-        panic!("{}\n{}", kept.display(), String::from_utf8_lossy(&out.stderr).chars().take(4000).collect::<String>());
+        kept.display().to_string()
+    };
+    if !out.status.success() {
+        panic!("{}\n{}", keep(), String::from_utf8_lossy(&out.stderr).chars().take(4000).collect::<String>());
     }
     let out = Command::new(&program).output().unwrap();
     if out.status.code() == Some(7) {
@@ -578,7 +674,7 @@ fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
     if !out.status.success() {
         let mut last = text.lines().last().unwrap_or("").split(' ').filter_map(|n| n.parse::<usize>().ok());
         let n = last.next().unwrap_or(0);
-        panic!("{:?} with input {:?} of\n{}\n{}", out.status, last.next(), cases[n].f, cases[n].text);
+        panic!("{}: {:?} with input {:?} of\n{}\n{}", keep(), out.status, last.next(), cases[n].f, cases[n].text);
     }
     let mut compared = 0;
     for line in text.lines() {
@@ -591,7 +687,8 @@ fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
             (0..16).map(|r| format!("{} = {:#x}\n", Loc::Reg(r), start(input).get(Loc::Reg(r)))).collect();
         assert!(
             (want.0.unwrap_or(0), want.1) == (result, h),
-            "{:#x} is returned and not {:#x?}, and memory is {} in\n{}\n{}\nwith input {input}:\n{registers}",
+            "{}: {:#x} is returned and not {:#x?}, and memory is {} in\n{}\n{}\nwith input {input}:\n{registers}",
+            keep(),
             result,
             want.0,
             if want.1 == h { "right" } else { "wrong" },

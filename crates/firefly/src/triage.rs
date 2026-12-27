@@ -1,5 +1,6 @@
 //! What the triage found, for the command line, the reports and the agents.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -96,6 +97,36 @@ pub fn facts(t: &Triage, addr: u64, size: Option<u64>) -> Vec<String> {
         out.push(format!("{:#x} is the hash of the API name {} by {}{sure}", h.hash, h.name, h.algorithm));
     }
     out.dedup();
+    out
+}
+
+/// What stands behind the numbers in the code of these functions (address and size): the text at an address, or the name
+/// behind a hash. It becomes a remark in the C text, so nothing in it may end one.
+pub fn notes(t: &Triage, functions: &[(u64, Option<u64>)]) -> BTreeMap<(u64, u128), String> {
+    let safe = |s: &str| short(s, 60).replace("*/", "* /");
+    let mut out = BTreeMap::new();
+    for s in &t.strings {
+        // What is built on the stack has no address.
+        let (Some(at), false) = (s.addr, matches!(s.encoding, Encoding::Stack | Encoding::StackUtf16)) else {
+            continue;
+        };
+        let mut note = format!("\"{}\"", safe(&s.text));
+        if !matches!(s.encoding, Encoding::Ascii | Encoding::Utf8) {
+            note += &format!(", {}", word(s.encoding));
+        }
+        out.extend(s.used_by.iter().map(|f| ((*f, at.into()), note.clone())));
+    }
+    let mut functions = functions.to_vec();
+    functions.sort_unstable();
+    for h in &t.api_hashes {
+        let Some(at) = h.addr else { continue };
+        let before = functions.partition_point(|f| f.0 <= at);
+        let Some((f, size)) = before.checked_sub(1).map(|n| functions[n]) else { continue };
+        if at - f < size.unwrap_or(1) {
+            let sure = if h.sure { "" } else { ", or by chance" };
+            out.insert((f, h.hash.into()), format!("{} by {}{sure}", safe(&h.name), safe(&h.algorithm)));
+        }
+    }
     out
 }
 

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use firefly_ir::{Function, text};
+use firefly_ir::{Block, Expr, Function, Term, text};
 use firefly_lift::{CallSite, Edge, Image, Limits, TRAP_HOLE};
 use firefly_prove::{Certificate, Error as ProveError};
 use firefly_store::{Call, Exchange, Flow, FunctionRow, Level, NewRewrite, Rejected, Rewrite, Status, Store, Task};
@@ -21,6 +21,7 @@ use crate::agent::{Agent, Trouble};
 use crate::builtin::builtin;
 use crate::contract::{self, Before, Proposal, Role};
 use crate::gate::{self, Judged, Proven, Settings};
+use crate::known::known;
 use crate::pseudo::{self, Callee, Names};
 use crate::sample::{self, Loaded};
 use crate::text::{count, short};
@@ -170,18 +171,27 @@ fn flows(image: &Image, addr: u64, holes: bool) -> Vec<Flow> {
 /// The names of all functions that are known, what they take and what they give back.
 pub fn names(store: &Store) -> firefly_store::Result<Names> {
     let mut names = Names::default();
+    let outside: BTreeMap<u64, String> =
+        store.meta("imports")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     for c in store.calls()? {
         if let (Some(to), Some(name)) = (c.to, c.name) {
-            names.functions.insert(to, Callee { name: short(&name, 80), shape: None });
+            let shape = outside.get(&to).and_then(|n| known(n));
+            names.functions.insert(to, Callee { name: short(&name, 80), shape });
         }
     }
+    names.imports = outside.into_iter().map(|(a, name)| (a, Callee { shape: known(&name), name })).collect();
     let simpler: BTreeMap<u64, String> =
         store.rewrites()?.into_iter().filter(|r| r.current).map(|r| (r.function, r.text)).collect();
     let mut read = Vec::new();
+    let mut places = Vec::new();
     for f in store.functions()? {
+        places.push((f.addr, f.size));
         let ir = simpler.get(&f.addr).or(f.original.as_ref());
         read.extend(ir.and_then(|t| text::parse(t).ok()).map(|x| (f.addr, x)));
         names.functions.insert(f.addr, Callee { name: short(&f.name, 80), shape: None });
+    }
+    if let Ok(Some(t)) = stored_triage(store) {
+        names.notes = crate::triage::notes(&t, &places);
     }
     // Twice, so that one that only hands on what it gets is known from what its callee takes.
     for _ in 0..2 {
@@ -222,6 +232,11 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     let addrs: Vec<u64> = rows.iter().map(|r| r.addr).collect();
     let mut store = Store::open(&plan.dir, &sample.about).map_err(text)?;
     store.set_meta("solver", &version).map_err(text)?;
+    // With the stubs that only jump to one of them.
+    let stubs = firefly_lift::functions(&sample.image).into_iter().filter(|f| f.stub);
+    let imports: BTreeMap<u64, String> =
+        slots(&sample.image).chain(stubs.map(|f| (f.addr, short(&f.name, 80)))).collect();
+    store.set_meta("imports", &serde_json::to_string(&imports).map_err(|e| e.to_string())?).map_err(text)?;
     store.add_functions(&rows).map_err(text)?;
     store.plan("lift", &addrs).map_err(text)?;
     if plan.again {
@@ -449,10 +464,23 @@ fn lift_one(s: &Shared, image: &Image, t: &Task) -> Done {
 }
 
 /// The names behind the calls of one function.
-pub fn callees(calls: &[CallSite]) -> Names {
-    let named = calls.iter().filter_map(|c| Some((c.target?, c.name.as_ref()?)));
-    let callee = |n: &String| Callee { name: short(n, 80), shape: None };
-    Names { functions: named.map(|(t, n)| (t, callee(n))).collect(), own: None }
+pub fn callees(image: &Image, f: &Function) -> Names {
+    let imports: BTreeMap<u64, Callee> =
+        slots(image).map(|(a, name)| (a, Callee { shape: known(&name), name })).collect();
+    let callee = |b: &Block| match b.term {
+        Some(Term::Call(Expr::Const(_, a), _)) => {
+            let a = a as u64;
+            let name = short(image.name_at(a)?, 80);
+            Some((a, Callee { name, shape: image.import_at_stub(a).and_then(known) }))
+        }
+        _ => None,
+    };
+    Names { functions: f.blocks.iter().filter_map(callee).collect(), imports, ..Names::default() }
+}
+
+/// Where the loader puts the addresses of functions from outside, and their names.
+fn slots(image: &Image) -> impl Iterator<Item = (u64, String)> + '_ {
+    image.imports.iter().filter_map(|i| Some((i.slot?, short(&i.name, 80))))
 }
 
 /// The proven form of a function, if there is one.

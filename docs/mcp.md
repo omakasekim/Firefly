@@ -78,8 +78,9 @@ does not model. Arguments: `path`, `function`. The language is described in [lan
 
 ### get_pseudo_code
 
-The function as C-like text: the proven simplified form if there is one, else the lifted one. `result` says which. Arguments:
-`path`, `function`.
+The function as C-like text ([c-text.md](c-text.md)): the proven simplified form if there is one, else the lifted one. `result`
+says which. If there is a simpler form that was not taken, because it is only tested, `not_taken` has its `code`, its `result`
+and `why` it was not proven. Arguments: `path`, `function`.
 
 ### propose_simplification
 

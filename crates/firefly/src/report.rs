@@ -84,6 +84,8 @@ pub struct Open {
     pub source: String,
     pub why: String,
     pub runs: u32,
+    pub pseudo_c: String,
+    pub ir: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -168,12 +170,17 @@ pub fn make(store: &Store) -> Result<Report, String> {
             assumptions: work::assumptions(f, now),
             limit: now.and_then(|r| r.limit.clone()),
             runs: now.map_or(0, |r| r.runs),
-            open: open.map(|r| Open {
-                level: r.level,
-                source: r.source.clone(),
-                why: r.limit.clone().unwrap_or_default(),
-                runs: r.runs,
-            }),
+            open: match open {
+                Some(r) => Some(Open {
+                    level: r.level,
+                    source: r.source.clone(),
+                    why: r.limit.clone().unwrap_or_default(),
+                    runs: r.runs,
+                    pseudo_c: pseudo_c(&read(&r.text)?, &names),
+                    ir: r.text.clone(),
+                }),
+                None => None,
+            },
             pseudo_c: shown.map(|f| pseudo_c(f, &names)),
             ir: shown.map(ToString::to_string),
             folder: original.as_ref().map(|_| Store::folder(f).to_string_lossy().into_owned()),
@@ -389,6 +396,9 @@ pub fn to_markdown(r: &Report) -> String {
             // Nothing inside can end the block.
             let _ = writeln!(o, "\n```c\n{}```", c.replace('`', "'"));
         }
+        if let Some(x) = &i.open {
+            let _ = writeln!(o, "\n{}:\n\n```c\n{}```", unproven(x), x.pseudo_c.replace('`', "'"));
+        }
     }
     if !r.rejected.is_empty() {
         o += "\n## Rewrites that did not pass\n\n";
@@ -398,6 +408,14 @@ pub fn to_markdown(r: &Report) -> String {
         }
     }
     o
+}
+
+/// What stands above a form that was not taken.
+pub fn unproven(o: &Open) -> String {
+    match o.level {
+        Level::Bounded => "The simpler form, which is only shown up to a bound".into(),
+        _ => format!("The simpler form, which is only tested, on {}", count(o.runs as usize, "input")),
+    }
 }
 
 fn review(n: &Note) -> String {
@@ -713,6 +731,10 @@ fn html_function(o: &mut String, r: &Report, i: &Item) {
     }
     if let Some(p) = &i.pseudo_c {
         let _ = writeln!(o, "<pre>{}</pre>", html(p));
+    }
+    if let Some(x) = &i.open {
+        let (head, code) = (unproven(x), html(&x.pseudo_c));
+        let _ = writeln!(o, "<details><summary>{head}</summary><div><pre>{code}</pre></div></details>");
     }
     if !i.facts.is_empty() {
         let all: String = i.facts.iter().map(|f| format!("<li>{}</li>", html(f))).collect();

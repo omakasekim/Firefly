@@ -584,14 +584,18 @@ impl Server {
             if let Some(i) = r.functions.iter().find(|i| i.addr == format!("{:#x}", f.addr))
                 && let Some(code) = &i.pseudo_c
             {
-                return Ok(json!({
+                let mut v = json!({
                     "code": cut(code), "result": report::level_word(i), "assumptions": i.assumptions,
                     "guesses": i.notes, "note": UNTRUSTED,
-                }));
+                });
+                if let Some(o) = &i.open {
+                    v["not_taken"] = json!({"code": cut(&o.pseudo_c), "result": o.level.word(), "why": o.why});
+                }
+                return Ok(v);
             }
         }
         let x = work::lift(&l.image, f.addr, true).map_err(|e| format!("not lifted: {e}"))?;
-        let code = pseudo::pseudo_c(&x.function, &work::callees(&x.calls));
+        let code = pseudo::pseudo_c(&x.function, &work::callees(&l.image, &x.function));
         Ok(json!({"code": cut(&code), "result": "as lifted", "assumptions": x.assumptions, "note": UNTRUSTED}))
     }
 
@@ -621,7 +625,7 @@ impl Server {
         };
         let mut v = judged(&j, &patterns);
         v["lift_assumptions"] = json!(x.assumptions);
-        v["code"] = cut(&pseudo::pseudo_c(&j.function, &work::callees(&x.calls))).into();
+        v["code"] = cut(&pseudo::pseudo_c(&j.function, &work::callees(&l.image, &j.function))).into();
         v["note"] = UNTRUSTED.into();
         v["stored"] = false.into();
         if let Some(mut store) = self.begin(&l, &f)? {

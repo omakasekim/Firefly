@@ -24,7 +24,7 @@ use firefly_ir::{Expr, Flag, Function, Loc, Seg, Stmt, Term, UnOp};
 use graph::{Graph, V};
 pub use narrow::class;
 pub use ssa::order;
-pub use tidy::{live_temporaries, loops, over, reads, sweep, sweep_for, with};
+pub use tidy::{Taken, live_after, live_temporaries, loops, number, over, reads, sweep, sweep_for, with};
 
 /// Answers whether a condition is the same in every state. It may say that it does not know.
 pub trait Oracle {

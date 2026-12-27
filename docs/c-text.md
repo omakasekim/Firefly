@@ -4,12 +4,17 @@ Firefly shows every function as C. This text is there for reading: the checks wo
 ([language.md](language.md)), and the text is made from the form that passed them. The part that writes it is tested, not
 proven: a test compiles the text of random functions with a C compiler and compares what they do with the interpreter.
 
-What it leaves out, because no caller can use it:
+What it leaves out, because no caller and no callee can use it:
 
-- changes of `rsp`, where nothing is read or written by way of it;
+- where a register of the caller is stored at the start and loaded again before the return. Between that the register is a
+  variable of the function;
+- changes of `rsp`, if it is known at every place how far it is from where it was at the entry;
 - flags and registers that a callee may change, at the end of a function;
 - what stays in `rax`, `rdx` or `xmm0`, if on some way to the end it is what the caller had there. A function whose `rax`
-  is left out is a `void` one.
+  is left out is a `void` one;
+- what is in registers for arguments, `rax` or `r10` at a call, if the function that is called does not read it;
+- what is stored on the stack and never read there;
+- steps of the processor in between: a value that is read once is written where it is read.
 
 What it adds, because the code shows it:
 
@@ -18,6 +23,10 @@ What it adds, because the code shows it:
 - A parameter is a pointer such as `u32 *rdi` if the function only reads and writes values of one size with it.
 - A variable that holds nothing but addresses of values of one size is a pointer too: `u32 *v0`, and `v0++` is the next value.
 - An argument that the function keeps over a call goes by its own name before and after it.
+- The memory of a function on the stack is one array of bytes, `frame`. The code does not say where one variable ends and the
+  next one begins. What lies above it is told from `rsp` at the entry: `*(u64 *)rsp` is the return address.
+- An address that is a number and something small is a table: `((u64 *)0x2b20)[i]`.
+- A comment behind a number says what it stands for: the text at that address, or the function with that hash.
 - The result has the smallest type that holds what is returned, `bool` if it is always 0 or 1.
 - A comment before the end, such as `/* left in rdx: edi & esi */`, names a new value in `rdx` or `xmm0`. It can be a second
   result, or only what a computation left behind.
@@ -29,14 +38,16 @@ These types come from the code, which does not say everything that the source sa
 `i32` where the sign matters. A parameter that is never read is missing if no other one follows it, and a structure is a
 number to which offsets are added.
 
-A call of a function that Firefly knows has the arguments that this function reads. For any other one they are the registers
-that were set right before the call, which can be too few or too many.
+A call of a function in the same file has the arguments that this function reads. For the functions of the C library, of POSIX
+and of Windows that programs use most, about 470, Firefly knows how many arguments they take and which of them are addresses: a
+`void *` in a declaration is such an address. For any other function the arguments are the registers that were set right before
+the call, which can be too few or too many. A call through a slot of the import table goes by the name of the import.
 
 ## Definitions
 
 With these lines in front, and a declaration for each function that is called, a C compiler takes the text. It has to be told
-that signed numbers wrap around and that memory can be read as another type than it was written as: `-fwrapv
--fno-strict-aliasing`.
+that signed numbers and addresses wrap around, and that memory can be read as another type than it was written as:
+`-fno-strict-overflow -fno-strict-aliasing`.
 
 C leaves open what a shift by the width of a number or more gives, and a division by 0. Firefly means 0 for the first, with the
 sign in all bits for `>>` of a signed number, and all ones for the second. In compiled code neither happens: the processor

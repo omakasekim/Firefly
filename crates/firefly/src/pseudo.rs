@@ -12,7 +12,8 @@ use firefly_simplify::{dominators, loops, order};
 
 use crate::cexpr::{Places, Printer, number, unsigned};
 pub use crate::shape::{Callee, Kind, Names, Shape, shape};
-use crate::shape::{Role, Shown, at_end, callee, given, shown};
+use crate::shape::{Role, Shown, at_end, callee, given, on_stack, shown};
+use crate::stack::{FRAME, argument};
 
 struct Writer<'a> {
     f: &'a Function,
@@ -141,7 +142,62 @@ fn write(f: &Function, names: &Names) -> String {
         head.truncate(rest.len() + 1);
     }
     head.push_str("}\n");
-    head
+    chains(&head)
+}
+
+/// An `else` with nothing inside but an `if` becomes an `else if`.
+fn chains(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    // For each line that opens something the one that closes it.
+    let (mut open, mut close) = (Vec::new(), vec![usize::MAX; lines.len()]);
+    for (n, l) in lines.iter().enumerate() {
+        if l.trim_start().starts_with('}')
+            && let Some(o) = open.pop()
+        {
+            close[o] = n;
+        }
+        if l.ends_with('{') {
+            open.push(n);
+        }
+    }
+    let is_else = |n: usize| lines.get(n).is_some_and(|l| l.trim_start() == "} else {");
+    // How many steps to the left it goes from a line on, and the lines that are not needed any more.
+    let (mut left, mut gone) = (vec![0i32; lines.len() + 1], vec![false; lines.len()]);
+    let mut joined = vec![false; lines.len()];
+    for n in (0..lines.len()).filter(|n| is_else(*n)) {
+        let inner = lines.get(n + 1).map_or("", |l| l.trim_start());
+        if !inner.starts_with("if (") || !inner.ends_with('{') {
+            continue;
+        }
+        let mut end = close[n + 1];
+        while is_else(end) {
+            end = close[end];
+        }
+        if end != usize::MAX && end + 1 == close[n] {
+            (joined[n], gone[end]) = (true, true);
+            left[n + 1] += 1;
+            left[close[n]] -= 1;
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut steps = 0;
+    let mut before = false;
+    for (n, l) in lines.iter().enumerate() {
+        steps += left[n];
+        if gone[n] {
+            continue;
+        }
+        let own = l.trim_start();
+        if !std::mem::replace(&mut before, joined[n]) {
+            let space = (l.len() - own.len()).saturating_sub(4 * steps.max(0) as usize);
+            out.extend(std::iter::repeat_n(' ', space));
+        }
+        out.push_str(if joined[n] { "} else " } else { own });
+        if !joined[n] {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 impl<'a> Writer<'a> {
@@ -155,6 +211,7 @@ impl<'a> Writer<'a> {
             .map(|(k, r)| match k {
                 Kind::Number(w) => format!("{} {}", unsigned(*w), self.shown.argument(*r)),
                 Kind::Pointer(n) => format!("{} *{}", unsigned(n * 8), self.shown.argument(*r)),
+                Kind::Address => format!("void *{}", self.shown.argument(*r)),
             })
             .collect();
         let args = if args.is_empty() { "void".into() } else { args.join(", ") };
@@ -167,6 +224,9 @@ impl<'a> Writer<'a> {
                 None => (unsigned(l.width()), self.shown.name(*l)),
             };
             all.entry(kind).or_default().push(name);
+        }
+        if let Some(size) = self.shown.frame {
+            all.entry("u8 ".into()).or_default().push(format!("{}[{}]", self.shown.name(FRAME), number(size.into())));
         }
         let mut all: Vec<_> = all.into_iter().collect();
         // Small ones first.
@@ -572,12 +632,27 @@ impl<'a> Writer<'a> {
                 (None, Some(Kind::Pointer(n))) if self.shown.points(own) == Some(*n) => self.shown.name(own),
                 (None, Some(Kind::Pointer(n))) => format!("({} *){}", unsigned(n * 8), self.shown.argument(*r)),
                 (Some(e), Some(Kind::Number(w))) => self.c().fit(e, *w),
-                (Some(e), None) => self.c().fit(e, 64),
+                (Some(e), Some(Kind::Address) | None) => self.c().anything(e),
+                (None, Some(Kind::Address) | None) => self.c().anything(&Expr::Loc(own)),
                 (None, _) if self.shown.points(own).is_some() => self.c().fit(&Expr::Loc(own), 64),
                 (None, _) => self.shown.argument(*r),
             }
         });
-        let given: Vec<String> = given.collect();
+        let more = on_stack(block, self.f.abi, self.names).filter_map(|k| {
+            let set = at_end(block, argument(k)).map(|x| x.1.clone());
+            let there = || {
+                let at = Expr::int(64, *self.shown.handed.get(&(b, k))? as u128);
+                Some(Expr::load(8, Expr::bin(BinOp::Add, Expr::Loc(FRAME), at)))
+            };
+            let own = || self.shown.variables.contains(&argument(k)).then_some(Expr::Loc(argument(k)));
+            let e = set.or_else(there).or_else(own)?;
+            Some(match kinds.get(k)? {
+                Kind::Pointer(n) => self.c().address(&e, *n),
+                Kind::Number(w) => self.c().fit(&narrow(&e, *w), *w),
+                Kind::Address => self.c().anything(&e),
+            })
+        });
+        let given: Vec<String> = given.chain(more).collect();
         let name = match (known, target) {
             (Some(c), _) => c.name.clone(),
             (None, Expr::Const(_, a)) => format!("sub_{a:x}"),
@@ -603,6 +678,20 @@ impl Places for Writer<'_> {
     fn item(&self, bytes: u8, addr: &Expr) -> Option<(String, Expr)> {
         let (l, index) = self.shown.element(bytes, addr)?;
         Some((self.shown.name(l), index))
+    }
+
+    fn note(&self, c: u128) -> Option<&str> {
+        self.names.notes.get(&(self.f.addr, c)).map(String::as_str)
+    }
+}
+
+/// The lower bits of a value for a parameter that has no more.
+fn narrow(e: &Expr, w: Width) -> Expr {
+    match e {
+        Expr::Zext(_, a) if a.width().is_ok_and(|x| x <= w) => e.clone(),
+        Expr::Const(_, c) => Expr::int(64, c & firefly_ir::mask(w)),
+        e if w < 64 => Expr::zext(64, Expr::extract(w - 1, 0, e.clone())),
+        e => e.clone(),
     }
 }
 
@@ -692,6 +781,8 @@ mod tests {
             ("ite(5 <=s rdi[31:0], 1, 2)", "(i32)edi >= 5 ? 1 : 2"),
             ("ite(rsi == mem64[rdi], 1, 2)", "*rdi == rsi ? 1 : 2"),
             ("ite((rdi & 4) == 0, 1, 2)", "(rdi & 4) == 0 ? 1 : 2"),
+            // One operand without a sign would take it from the other.
+            ("rdi %s (sx64(rdi[2:2]) | 1)", "(i64)rdi % ((i64)-(i32)((rdi >> 2) & 1) | 1)"),
         ] {
             let text = c(&format!("bb0: rax = {e} {RET}"));
             assert!(text.contains(&format!("return {want};")), "{e}: {text}");
@@ -758,7 +849,7 @@ mod tests {
         let text = c(&format!("bb0: rdi = rbx rbx = 5 rsi = 1 call 0x2000 then bb1 bb1: {RET}"));
         assert!(text.contains("rdi = rbx;") && text.contains("sub_2000(rdi, 1)"), "{text}");
         let text = c(&format!("bb0: rax = 1 rcx = rax rax = 2 mem8[rcx] = 0 {RET}"));
-        assert!(text.contains("rax = 1;") && text.contains("return 2;"), "{text}");
+        assert!(text.contains("*(u8 *)1 = 0;") && text.contains("return 2;"), "{text}");
     }
 
     #[test]
@@ -843,6 +934,132 @@ mod tests {
 }
 "
         );
+    }
+
+    #[test]
+    fn memory_on_the_stack_is_an_array() {
+        // Kept registers, a frame, a table of numbers, a sign, and an argument of its own on the stack.
+        let text = c("bb0: mem64[rsp - 8] = rbx rsp = rsp - 8 rsp = rsp - 0x20 rbx = zx64(rdi[31:0])
+                 mem32[rsp + 4] = 5 mem8[rsp + (rsi & 7)] = 1 rdi = rsp + 4 rsi = 2 call 0x2000 then bb1
+             bb1: rbx = rbx + mem64[0x4000 + rbx * 8] rax = rbx + sx64(mem8[rsp + 7]) + mem64[rsp + 0x30]
+                 rsp = rsp + 0x20 rbx = mem64[rsp] rsp = rsp + 8 rsp = rsp + 8 ret mem64[rsp - 8]");
+        assert_eq!(
+            text,
+            "u64 f(u32 edi, u64 rsi)
+{
+    u64 rbx;
+    u8 frame[0x28];
+
+    rbx = edi;
+    *(u32 *)(frame + 4) = 5;
+    frame[rsi & 7] = 1;
+    sub_2000(frame + 4, 2);
+    return rbx + ((u64 *)0x4000)[rbx] + (i8)frame[7] + *(u64 *)(rsp + 8);
+}
+"
+        );
+        // What is stored there and read by nobody is left out, and a value that was only for that as well.
+        let text = c(&format!("bb0: t0:64 = rsi * 3 mem64[rsp - 0x10] = t0:64 rax = rdi {RET}"));
+        assert_eq!(text, "u64 f(u64 rdi)\n{\n    return rdi;\n}\n");
+        // The names of the array and of the others are never the same.
+        let text = c(&format!(
+            "bb0: t4294967295:64 = rdi + 1 goto bb1
+             bb1: mem8[rsp - 8 + (t4294967295:64 & 7)] = 1 rax = zx64(mem8[rsp - 5]) {RET}"
+        ));
+        assert!(text.contains("frame[(rdi + 1) & 7] = 1;") || text.contains("frame[v0 & 7] = 1;"), "{text}");
+    }
+
+    #[test]
+    fn numbers_with_a_remark() {
+        let body = format!("bb0: rax = ite(rdi == 0x7c0dfcaa, 0x4000, zx64(mem8[0x4000 + zx64(rsi[7:0])])) {RET}");
+        let f = parse(&format!("fn f @ 0x1000 sysv {{\n{body}\n}}")).unwrap();
+        let mut names = Names::default();
+        names.notes.insert((0x1000, 0x4000), "\"text\"".into());
+        names.notes.insert((0x1000, 0x7c0dfcaa), "GetProcAddress by ror13".into());
+        // Of another function.
+        names.notes.insert((0x2000, 0), "no".into());
+        let text = pseudo_c(&f, &names);
+        let want = "rdi == 0x7c0dfcaa /* GetProcAddress by ror13 */ ? 0x4000 /* \"text\" */ : ((u8 *)0x4000 /* \"text\" */)[sil]";
+        assert!(text.contains(want), "{text}");
+    }
+
+    /// Calls of functions that a file takes from outside have the arguments that these take.
+    #[test]
+    fn functions_from_outside() {
+        let known = |n: &str| Callee { name: n.into(), shape: crate::known::known(n) };
+        let mut names = Names::default();
+        names.notes.insert((0x1000, 0x4000), "\"a.txt\"".into());
+        for (n, name) in ["CreateFileA", "CloseHandle", "WriteFile", "ExitProcess"].iter().enumerate() {
+            names.imports.insert(0x5000 + 8 * n as u64, known(name));
+        }
+        for (n, name) in ["printf", "free", "mprotect"].iter().enumerate() {
+            names.functions.insert(0x2000 + 0x10 * n as u64, known(name));
+        }
+        let text =
+            |abi: &str, body: &str| pseudo_c(&parse(&format!("fn f @ 0x1000 {abi} {{\n{body}\n}}")).unwrap(), &names);
+        // Three of them on the stack; the address is read first, as compilers do it.
+        let a = text(
+            "windows",
+            "bb0: rsp = rsp - 0x48 t0:64 = mem64[0x5000] mem64[rsp + 0x30] = 0 mem32[rsp + 0x28] = 0x80 mem32[rsp + 0x20] = 3
+                 r9 = 0 r8 = 1 rdx = 0x80000000 rcx = 0x4000 call t0:64 then bb1
+             bb1: rcx = rax call mem64[0x5008] then bb2 bb2: rax = 0 rsp = rsp + 0x48 rsp = rsp + 8 ret mem64[rsp - 8]",
+        );
+        assert!(a.contains("CreateFileA((u8 *)0x4000 /* \"a.txt\" */, 0x80000000, 1, 0, 3, 0x80, 0);"), "{a}");
+        assert!(a.contains("    CloseHandle(rax);\n    return 0;") && !a.contains("frame"), "{a}");
+        // One that another block puts there, or that is an address in the array itself.
+        let a = text(
+            "windows",
+            "bb0: rsp = rsp - 0x48 mem64[rsp + 0x20] = rdx if rdx == 0 goto bb1 else bb2 bb1: mem64[rsp + 0x20] = 5 goto bb2
+             bb2: r9 = rsp + 0x38 r8 = 9 rdx = 0x4000 call mem64[0x5010] then bb3
+             bb3: rax = zx64(mem32[rsp + 0x38]) rsp = rsp + 0x48 rsp = rsp + 8 ret mem64[rsp - 8]",
+        );
+        assert!(a.contains("WriteFile(rcx, 0x4000 /* \"a.txt\" */, 9, frame + 56, *(u64 *)(frame + 32));"), "{a}");
+        // As many as are set, if the function itself decides that; and none that the function does not take.
+        let a = text(
+            "sysv",
+            "bb0: t0:64 = rdi rdi = 0x4000 rsi = 7 rax = 0 rcx = 1 rdx = 2 call 0x2000 then bb1
+             bb1: rdi = t0:64 call 0x2010 then bb2 bb2: rsp = rsp + 8 ret mem64[rsp - 8]",
+        );
+        assert!(
+            a.contains("printf((u8 *)0x4000 /* \"a.txt\" */, 7, 2, 1);\n    free(rdi);") && !a.contains("rax"),
+            "{a}"
+        );
+        let a = text("sysv", "bb0: call 0x2010 then bb1 bb1: rsp = rsp + 8 ret mem64[rsp - 8]");
+        assert_eq!(a, "void f(void *rdi)\n{\n    free(rdi);\n}\n");
+    }
+
+    #[test]
+    fn one_question_after_the_other() {
+        let text = c(&format!(
+            "bb0: if rdi == 0 goto bb1 else bb2 bb1: mem8[rsi] = 1 goto bb9
+             bb2: if rdi == 1 goto bb3 else bb4 bb3: mem8[rsi] = 2 goto bb9
+             bb4: if rdi == 2 goto bb5 else bb6 bb5: mem8[rsi] = 3 goto bb9
+             bb6: mem8[rsi] = 4 if rdi == 3 goto bb7 else bb8 bb7: mem8[rsi + 1] = 5 goto bb9
+             bb8: goto bb9 bb9: mem8[rsi + 9] = 6 {RET}"
+        ));
+        assert_eq!(
+            text,
+            "void f(u64 rdi, u8 *rsi)
+{
+    if (rdi == 0) {
+        *rsi = 1;
+    } else if (rdi == 1) {
+        *rsi = 2;
+    } else if (rdi == 2) {
+        *rsi = 3;
+    } else {
+        *rsi = 4;
+        if (rdi == 3) {
+            rsi[1] = 5;
+        }
+    }
+    rsi[9] = 6;
+}
+"
+        );
+        // A question that leads to the same place either way is none.
+        let text = c(&format!("bb0: if rdi == 0 goto bb1 else bb1 bb1: mem8[rsi] = 1 {RET}"));
+        assert!(!text.contains("if") && !text.contains("goto"), "{text}");
     }
 
     /// Every statement of the function is in the text exactly once, whatever the graph looks like.

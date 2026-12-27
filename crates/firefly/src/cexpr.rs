@@ -7,6 +7,8 @@ use std::cmp::Ordering;
 use firefly_ir::{BinOp, CmpOp, Expr, Loc, UnOp, Width, eval, mask};
 use firefly_simplify::class;
 
+use crate::shape::table;
+
 /// Binding strength of the operators of C, the strongest highest.
 mod prec {
     pub const TERNARY: u8 = 1;
@@ -34,6 +36,8 @@ pub trait Places {
     fn given(&self, l: Loc) -> bool;
     /// The pointer and the number of the element that so many bytes at an address are, if they are one.
     fn item(&self, bytes: u8, addr: &Expr) -> Option<(String, Expr)>;
+    /// What is known of a number: the text at that address, or what it stands for.
+    fn note(&self, c: u128) -> Option<&str>;
 }
 
 /// A piece of C.
@@ -91,7 +95,7 @@ fn decimal(w: Width, c: u128) -> String {
 /// they get parentheses inside of anything else, and so does arithmetic inside of them.
 fn at(t: &Text, p: u8) -> String {
     let bits = matches!(t.p, LAND..=AND) && p >= LOR && t.p != p;
-    let test = matches!(t.p, EQUAL | LESS) && matches!(p, EQUAL..=SHIFT);
+    let test = matches!(t.p, EQUAL | LESS) && matches!(p, OR..=SHIFT);
     let shift = t.p == SHIFT && p >= LOR;
     let sum = matches!(t.p, ADD | MUL) && matches!(p, OR..=AND | SHIFT);
     if t.p < p || bits || test || shift || sum { format!("({})", t.s) } else { t.s.clone() }
@@ -235,7 +239,7 @@ impl Printer<'_> {
         if let (Expr::Zext(_, a), true) = (e, w > 1)
             && let Expr::Const(_, c) = **a
         {
-            return number(c);
+            return self.constant(c).s;
         }
         let mut t = self.text(e);
         if from < w || !whole(from) {
@@ -294,16 +298,45 @@ impl Printer<'_> {
             Some((name, Expr::Const(_, 0))) => format!("*{name}"),
             Some((name, Expr::Const(w, c))) => format!("{name}[{}]", decimal(w, c)),
             Some((name, i)) => format!("{name}[{}]", self.text(&i).stripped().s),
-            None => format!("*({} *){}", unsigned(bytes * 8), self.operand(addr)),
+            None => self.memory_as(&unsigned(bytes * 8), bytes, addr),
         }
+    }
+
+    /// The same as a value of some type, if no pointer leads there.
+    fn memory_as(&self, to: &str, bytes: u8, addr: &Expr) -> String {
+        match table(addr, bytes) {
+            Some((at, i)) => format!("(({to} *){})[{}]", self.constant(at.into()).s, self.text(&i).stripped().s),
+            None => format!("*{}", self.cast(addr, to)),
+        }
+    }
+
+    fn constant(&self, c: u128) -> Text {
+        let t = Text::constant(c);
+        match self.0.note(c) {
+            Some(note) => Text { s: format!("{} /* {note} */", t.s), ..t },
+            None => t,
+        }
+    }
+
+    /// An address as a pointer to something else than it is one to.
+    fn cast(&self, addr: &Expr, to: &str) -> String {
+        // One of bytes goes on by bytes, as a number does.
+        let from = self.pointer(addr, 1).unwrap_or_else(|| self.text(addr));
+        format!("({to} *){}", at(&from, UNARY))
     }
 
     /// The address of values with so many bytes.
     pub fn address(&self, e: &Expr, bytes: u8) -> String {
         match self.pointer(e, bytes) {
             Some(t) => t.s,
-            None => format!("({} *){}", unsigned(bytes * 8), self.operand(e)),
+            None => self.cast(e, &unsigned(bytes * 8)),
         }
+    }
+
+    /// The value for a parameter of which nothing is known.
+    pub fn anything(&self, e: &Expr) -> String {
+        let pointer = [1, 2, 4, 8, 16].into_iter().find_map(|n| self.pointer(e, n));
+        pointer.map_or_else(|| self.fit(e, 64), |t| t.s)
     }
 
     /// The address of an element, told from a pointer: `p + 1`.
@@ -424,7 +457,15 @@ impl Printer<'_> {
                 return done(format!("(i{}){}", class(w), at(&Text::constant(*c), UNARY)), UNARY);
             }
             Expr::Sext(_, a) => return self.with_sign(a),
-            _ if w == 1 => return done(format!("-{}", self.operand(e)), UNARY),
+            Expr::Load(n, a) if self.0.item(*n, a).is_none() => {
+                return done(self.memory_as(&format!("i{w}"), *n, a), UNARY);
+            }
+            _ if w == 1 => {
+                // The bit can come from a type without a sign.
+                let t = self.text(e).exact(1);
+                let t = if t.signed { t } else { done(format!("(i32){}", at(&t, UNARY)), UNARY) };
+                return Text { bits: t.bits, ..done(format!("-{}", at(&t, UNARY)), UNARY) };
+            }
             _ => {}
         }
         let t = self.text(e);
@@ -628,9 +669,13 @@ impl Printer<'_> {
             }
             Expr::Un(UnOp::Neg, a) if w == 1 => self.text(a),
             Expr::Bin(op, a, b) if w == 1 => self.one_bit(*op, a, b),
-            Expr::Const(_, c) => Text::constant(*c),
+            Expr::Const(_, c) => self.constant(*c),
             Expr::Loc(l) if self.0.points(*l) => Text { p: UNARY, ..Text::atom(format!("(u64){}", self.0.loc(*l)), w) },
             Expr::Loc(l) => Text::atom(self.0.loc(*l), w),
+            // Bytes count as numbers do.
+            Expr::Bin(BinOp::Add | BinOp::Sub, ..) if let Some(p) = self.pointer(e, 1) => {
+                Text { p: UNARY, ..Text::atom(format!("(u64){}", at(&p, UNARY)), w) }
+            }
             Expr::Load(n, a) => Text { p: UNARY, ..Text::atom(self.memory(*n, a), w) },
             Expr::Un(op, a) => {
                 let t = self.text(a).roomy(w);
