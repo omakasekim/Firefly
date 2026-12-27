@@ -333,13 +333,21 @@ The result names each of these that it needs.
 Always taken for granted, whatever the result says:
 
 - The lifted functions mean what the machine code does. That is a matter of `firefly-lift`.
-- The bases of `fs` and `gs` do not change.
-- At most 1 MiB of stack is used by one frame.
+- The calling convention is the one that the function is marked with, and the caller relies on nothing else.
+  `firefly-lift` takes it from the format of the file. A function with another one (`ms_abi` in an ELF file, or one that
+  a compiler or a person made up) has other registers to preserve, and these are not compared.
 - After the return nobody looks at a register that is not compared. These are the ones that every callee may change and
   that carry no result: on System V `rcx`, `rsi`, `rdi`, `r8` to `r11` and `xmm2` to `xmm15`. Code by hand may do so,
-  and so may a compiler that knows both the function and its caller. Then name the register as an output.
-- A callee returns, or it never comes back. An exception that passes through the function, and somebody who walks the
-  stack or looks at registers meanwhile, are not covered.
+  and so may a compiler that knows both the function and its caller. Then name the register as an output. Of `rdx`,
+  `xmm0`, `xmm1` and the flags the result says which differ; of these it does not.
+- Nobody but the callees looks at memory while the function runs. Between two calls a candidate may leave out a store
+  that is overwritten later, or make it at another time, and of a run that never ends only the calls count. Another
+  thread or a device can see such a difference.
+- A callee returns once, or it never comes back. `setjmp` and `vfork` return twice, and a function that calls them is
+  not covered. Neither are an exception that passes through the function, and somebody who walks the stack or looks at
+  registers meanwhile.
+- The bases of `fs` and `gs` do not change.
+- At most 1 MiB of stack is used by one frame.
 - Time, and everything a processor does that is not in the state (caches, flags of the floating-point unit), do not
   count.
 - The solver is right when it says `unsat`. A second one can be asked with `recheck`.
