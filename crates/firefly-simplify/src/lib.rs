@@ -156,11 +156,12 @@ fn rounds(f: &Function, options: &Options, oracle: &mut dyn Oracle) -> Option<Ou
     let mut asked = HashMap::new();
     for _ in 0..ROUNDS {
         let before = now.clone();
-        if Instant::now() < end && options.unflatten {
-            if let Some(better) = unflatten::unflatten(&now, options) {
-                patterns.insert(if better.dispatcher { Pattern::Flattening } else { Pattern::KnownBranch });
-                now = better.function;
-            }
+        if Instant::now() < end
+            && options.unflatten
+            && let Some(better) = unflatten::unflatten(&now, options)
+        {
+            patterns.insert(if better.dispatcher { Pattern::Flattening } else { Pattern::KnownBranch });
+            now = better.function;
         }
         if Instant::now() < end && decide(&mut now, oracle, &mut asked) {
             patterns.insert(Pattern::OpaquePredicate);

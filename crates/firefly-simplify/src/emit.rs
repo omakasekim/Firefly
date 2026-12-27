@@ -4,6 +4,7 @@
 //! where it is used. It gets a temporary only if it is used more than once and is not short, if it joins two
 //! ways, or if the register or memory it comes from is overwritten before its use.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use firefly_ir::{Abi, BinOp, Block as IrBlock, Expr, Function, Loc, RSP, Stmt, Term, UnOp, Width, mask};
@@ -731,8 +732,8 @@ impl Emit<'_> {
                     let v = self.expr(v, at, None).ok()?;
                     let mut ways: BTreeMap<usize, usize> = BTreeMap::new();
                     for t in cases.iter().map(|c| c.1).chain([other]) {
-                        if !ways.contains_key(&t) {
-                            ways.insert(t, self.edge(b, t, &mut blocks)?);
+                        if let Entry::Vacant(way) = ways.entry(t) {
+                            way.insert(self.edge(b, t, &mut blocks)?);
                         }
                     }
                     Term::Switch(v, cases.iter().map(|c| (c.0, ways[&c.1])).collect(), ways[&other])

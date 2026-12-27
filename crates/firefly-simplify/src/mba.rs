@@ -877,7 +877,7 @@ mod tests {
             ("(rdi | rsi) - (rdi & rsi)", 64, "rdi ^ rsi"),
             ("(rdi & ~rsi) - (~rdi & rsi)", 64, "rdi - rsi"),
             ("rdi + rsi - 2 * (rdi & rsi)", 64, "rdi ^ rsi"),
-            ("(rdi | rsi) + (~rdi | rsi) - ~rdi", 64, "rsi + rdi"),
+            ("(rdi | rsi) + (~rdi | rsi) - ~rdi", 64, "rdi + rsi"),
             ("~(~rdi & ~rsi)", 64, "rdi | rsi"),
             (
                 "4 * (~rdi & rsi) - (rdi ^ rsi) - (rdi | rsi) + 4 * ~(rdi | rsi) - ~rsi - ~(rdi ^ rsi) + 2 * rdi + 5",
