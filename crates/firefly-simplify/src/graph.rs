@@ -40,7 +40,8 @@ pub enum Node {
     Concat(V, V),
     MemEntry,
     MemPhi(u32),
-    MemCall(u32, V),
+    /// Memory after the call at the end of a block: the memory before it, and rsp at the call.
+    MemCall(u32, V, V),
     /// Bytes, memory before, address, value.
     Store(u8, V, V, V),
 }
@@ -99,12 +100,12 @@ impl Graph {
     pub fn children(&self, v: V) -> impl Iterator<Item = V> + use<> {
         let c = match self.node(v) {
             Node::Const(_) | Node::Leaf(_) | Node::MemEntry | Node::MemPhi(_) => [None; 3],
-            Node::Un(_, a) | Node::Zext(a) | Node::Sext(a) | Node::Extract(_, _, a) | Node::MemCall(_, a) => {
-                [Some(a), None, None]
-            }
-            Node::Load(_, a, b) | Node::Bin(_, a, b) | Node::Cmp(_, a, b) | Node::Concat(a, b) => {
-                [Some(a), Some(b), None]
-            }
+            Node::Un(_, a) | Node::Zext(a) | Node::Sext(a) | Node::Extract(_, _, a) => [Some(a), None, None],
+            Node::Load(_, a, b)
+            | Node::Bin(_, a, b)
+            | Node::Cmp(_, a, b)
+            | Node::Concat(a, b)
+            | Node::MemCall(_, a, b) => [Some(a), Some(b), None],
             Node::Ite(a, b, c) | Node::Store(_, a, b, c) => [Some(a), Some(b), Some(c)],
         };
         c.into_iter().flatten()
@@ -217,8 +218,8 @@ impl Graph {
         self.intern(Node::MemPhi(block), 0)
     }
 
-    pub fn mem_call(&mut self, block: u32, before: V) -> V {
-        self.intern(Node::MemCall(block, before), 0)
+    pub fn mem_call(&mut self, block: u32, before: V, rsp: V) -> V {
+        self.intern(Node::MemCall(block, before, rsp), 0)
     }
 
     pub fn un(&mut self, op: UnOp, a: V) -> V {
@@ -1302,7 +1303,14 @@ impl Graph {
                     Lie::Inside(d) => return Err((d * 8, value)),
                     Lie::Unknown => break,
                 },
-                Node::MemCall(_, before) if self.private_frame && self.is_frame(self.offset(addr).0) => m = before,
+                // A callee leaves the frame alone, but what lies below rsp is its own.
+                Node::MemCall(_, before, rsp) if self.private_frame => {
+                    let ((base, at), (floor, low)) = (self.offset(addr), self.offset(rsp));
+                    if !(self.is_frame(base) && self.is_frame(floor) && at as i64 >= low as i64) {
+                        break;
+                    }
+                    m = before;
+                }
                 _ => break,
             }
         }
@@ -1445,7 +1453,7 @@ impl Graph {
             Node::Extract(hi, lo, _) => self.extract(hi, lo, c[0]),
             Node::Concat(..) => self.concat(c[0], c[1]),
             Node::Store(n, ..) => self.store(n, c[0], c[1], c[2]),
-            Node::MemCall(b, _) => self.mem_call(b, c[0]),
+            Node::MemCall(b, ..) => self.mem_call(b, c[0], c[1]),
             Node::Const(_) | Node::Leaf(_) | Node::MemEntry | Node::MemPhi(_) => v,
         }
     }

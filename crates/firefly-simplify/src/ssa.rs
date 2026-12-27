@@ -286,7 +286,8 @@ impl Run<'_> {
                 let e = self.eval(e, &s);
                 let mut next = s.clone();
                 clobber(f.abi, |l| next[self.index[&Var::Loc(l)]] = self.g.leaf(Leaf::After(i as u32, l), l.width()));
-                next[mem] = self.g.mem_call(i as u32, s[mem]);
+                let rsp = s[self.index[&Var::Loc(Loc::Reg(RSP))]];
+                next[mem] = self.g.mem_call(i as u32, s[mem], rsp);
                 after = Some(next);
                 End::Call(e, *t)
             }

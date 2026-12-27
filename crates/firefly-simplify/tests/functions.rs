@@ -391,3 +391,14 @@ fn a_test_before_a_load_stays_before_it() {
     let first = g.blocks[0].stmts.iter().map(ToString::to_string).collect::<String>();
     assert!(!first.contains("mem32"), "{g}");
 }
+
+/// What lies below rsp at a call belongs to the callee: the return address of a tail call is read before it.
+#[test]
+fn the_return_address_of_a_tail_call() {
+    let f = function(
+        "bb0: mem64[rsp - 8] = rbp rsp = rsp - 8 t0:64 = mem64[rsp] rsp = rsp + 8 rbp = t0:64
+         t1:64 = mem64[rsp] rsp = rsp + 8 call 0x2000 then bb1 bb1: ret t1:64",
+    );
+    let o = simplify(&f, &Options::default(), &mut Nobody).unwrap();
+    assert!(o.function.to_string().contains("then bb1\nbb1:\n  ret t0:64"), "{}", o.function);
+}
