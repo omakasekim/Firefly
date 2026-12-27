@@ -1,0 +1,192 @@
+//! Functions without loops and calls.
+
+mod common;
+
+use common::{f, options, proven, refused, refused_with, refuted, refuted_by_solver, run};
+use firefly_prove::{Assumption, Options, Verdict, check};
+
+const RET: &str = "t9:64 = mem64[rsp]\n rsp = rsp + 8\n ret t9:64";
+
+fn with_ret(s: &str) -> String {
+    s.replace("RET", RET)
+}
+
+#[test]
+fn an_expression_and_its_obfuscation() {
+    let a = with_ret("bb0:\n rax = (rdi ^ rsi) + 2 * (rdi & rsi)\n RET");
+    let b = with_ret("bb0:\n rax = rdi + rsi\n RET");
+    let r = proven(&a, &b);
+    assert!(r.questions > 0);
+    refuted(&a, &with_ret("bb0:\n rax = rdi + rsi + 1\n RET"));
+    refuted(&a, &with_ret("bb0:\n rax = rdi | rsi\n RET"));
+}
+
+#[test]
+fn an_opaque_predicate() {
+    let a = with_ret(
+        "bb0:\n t0:64 = rdi * (rdi + 1)\n zf = t0:64[0:0] == 0\n if zf goto bb1 else bb2\nbb1:\n rax = rsi\n RET\nbb2:\n rax = 0x1234\n mem64[rdi] = 7\n RET",
+    );
+    proven(&a, &with_ret("bb0:\n rax = rsi\n RET"));
+    refuted(&a, &with_ret("bb0:\n rax = 0x1234\n mem64[rdi] = 7\n RET"));
+}
+
+#[test]
+fn one_input_of_all() {
+    let a = with_ret("bb0:\n rax = rdi\n RET");
+    let b = with_ret(
+        "bb0:\n t0:64 = rdi * 0x9e3779b97f4a7c15 + rsi\n if t0:64 == 0x1badb002deadbeef goto bb1 else bb2\nbb1:\n rax = rdi + 1\n RET\nbb2:\n rax = rdi\n RET",
+    );
+    refuted_by_solver(&a, &b);
+    refuted(&a, &b);
+}
+
+#[test]
+fn memory_counts() {
+    let a = with_ret("bb0:\n mem32[rdi] = 1\n mem32[rsi] = 2\n RET");
+    // The two pointers may be the same, or overlap.
+    let b = with_ret("bb0:\n mem32[rsi] = 2\n mem32[rdi] = 1\n RET");
+    refuted_by_solver(&a, &b);
+    refuted(&a, &with_ret("bb0:\n mem32[rdi] = 1\n RET"));
+    refuted(&a, &with_ret("bb0:\n mem32[rdi] = 1\n mem32[rsi] = 2\n mem8[rdi + 100] = 0\n RET"));
+    // A load after a store that may alias.
+    let a = with_ret("bb0:\n t0:64 = mem64[rsi]\n mem8[rdi] = 0\n rax = mem64[rsi]\n RET");
+    refuted_by_solver(&a, &with_ret("bb0:\n t0:64 = mem64[rsi]\n mem8[rdi] = 0\n rax = t0:64\n RET"));
+    proven(&a, &with_ret("bb0:\n mem8[rdi] = 0\n rax = mem64[rsi]\n RET"));
+}
+
+#[test]
+fn the_frame_is_private_by_assumption() {
+    let a = with_ret("bb0:\n mem64[rsp - 8] = rdi\n mem64[rsi] = 5\n rax = mem64[rsp - 8]\n RET");
+    let b = with_ret("bb0:\n mem64[rsi] = 5\n rax = rdi\n RET");
+    let r = proven(&a, &b);
+    let Verdict::Proven { assumptions, .. } = r.verdict else { panic!() };
+    assert!(assumptions.contains(&Assumption::PrivateFrame));
+    // Without the assumption there is an input.
+    let o = Options { private_frame: false, runs: 0, ..options() };
+    assert_eq!(refused_with(&a, &b, &o).verdict.word(), "refuted");
+    // Without foreign pointers the assumption is not needed and not named.
+    let r = proven(
+        &with_ret("bb0:\n mem64[rsp - 8] = rdi\n rax = mem64[rsp - 8]\n RET"),
+        &with_ret("bb0:\n rax = rdi\n RET"),
+    );
+    let Verdict::Proven { assumptions, .. } = r.verdict else { panic!() };
+    assert!(!assumptions.contains(&Assumption::PrivateFrame));
+}
+
+#[test]
+fn a_candidate_cannot_use_the_assumption_for_itself() {
+    // If rdi is the entry stack pointer, the candidate's own load would point into the frame. That must not make
+    // the path impossible.
+    let a = with_ret("bb0:\n rax = 1\n RET");
+    let b = with_ret(
+        "bb0:\n if rdi == rsp goto bb1 else bb2\nbb1:\n t0:64 = mem64[rdi - 16]\n rax = 2\n RET\nbb2:\n rax = 1\n RET",
+    );
+    refuted_by_solver(&a, &b);
+}
+
+#[test]
+fn an_escaping_frame() {
+    // The address of the frame is stored where the second pointer may find it.
+    let a = with_ret(
+        "bb0:\n mem64[rsp - 16] = rdi\n mem64[rsi] = rsp - 16\n t0:64 = mem64[rdx]\n mem64[t0:64] = 9\n rax = mem64[rsp - 16]\n RET",
+    );
+    let b = with_ret("bb0:\n mem64[rsi] = rsp - 16\n t0:64 = mem64[rdx]\n mem64[t0:64] = 9\n rax = rdi\n RET");
+    refuted_by_solver(&a, &b);
+    proven(&a, &a.replace("rdx", "rdx + 0"));
+}
+
+#[test]
+fn what_a_return_shows() {
+    let a = with_ret("bb0:\n rax = 0\n RET");
+    refuted(&a, &with_ret("bb0:\n rax = 0\n rbx = 1\n RET"));
+    refuted(&a, &with_ret("bb0:\n rax = 0\n r12 = r12 ^ 1\n RET"));
+    refuted(&a, &with_ret("bb0:\n rax = 0\n rdx = 1\n RET"));
+    refuted(&a, "bb0:\n rax = 0\n t9:64 = mem64[rsp]\n ret t9:64");
+    refuted(&a, "bb0:\n rax = 0\n t9:64 = mem64[rsp] + 1\n rsp = rsp + 8\n ret t9:64");
+    // The return address may also be changed in memory.
+    refuted_by_solver(&a, &with_ret("bb0:\n rax = 0\n mem8[rsp] = 0x40\n RET"));
+    // Other registers may change, and the result says so.
+    let r = proven(&a, &with_ret("bb0:\n rax = 0\n xmm1 = 1\n cf = 1\n r10 = 5\n RET"));
+    let Verdict::Proven { assumptions, .. } = r.verdict else { panic!() };
+    let text = assumptions.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("does not use xmm1, cf after the return"), "{text}");
+}
+
+#[test]
+fn a_flag_at_the_exit() {
+    let a = with_ret("bb0:\n zf = rdi == 0\n rax = 0\n RET");
+    let b = with_ret("bb0:\n zf = rdi <=u 1\n rax = 0\n RET");
+    proven(&a, &b);
+    let zf = firefly_ir::Loc::Flag(firefly_ir::Flag::Zf);
+    let o = Options { outputs: vec![zf], runs: 0, ..options() };
+    assert_eq!(refused_with(&a, &b, &o).verdict.word(), "refuted");
+}
+
+#[test]
+fn traps() {
+    let a = with_ret("bb0:\n if rsi == 0 goto bb1 else bb2\nbb1:\n trap 0\nbb2:\n rax = rdi /u rsi\n RET");
+    proven(&a, &a);
+    refuted(&a, &a.replace("trap 0", "trap 3"));
+    refuted(&a, &with_ret("bb0:\n rax = rdi /u rsi\n RET"));
+}
+
+#[test]
+fn undefined_values() {
+    let a = with_ret("bb0:\n havoc cf\n rax = zx64(cf)\n RET");
+    proven(&a, &a);
+    // Zero is only one of the two things that the original may return.
+    refuted(&a, &with_ret("bb0:\n rax = 0\n RET"));
+    refuted(&with_ret("bb0:\n rax = 0\n RET"), &a);
+    // Two undefined values are not one.
+    let two = with_ret("bb0:\n havoc cf\n havoc zf\n rax = zx64(cf ^ zf)\n RET");
+    let same = with_ret("bb0:\n havoc cf\n havoc zf\n rax = zx64(cf ^ cf)\n RET");
+    refuted(&two, &same);
+    // What does not matter is not compared.
+    proven(&with_ret("bb0:\n havoc cf\n rax = zx64(cf) * 0\n RET"), &with_ret("bb0:\n rax = 0\n RET"));
+    // Too wide to try all values: not refuted, and certainly not proven.
+    refused(&with_ret("bb0:\n havoc rax\n RET"), &with_ret("bb0:\n rax = 0\n RET"));
+}
+
+#[test]
+fn jumps_through_a_table() {
+    let a = with_ret(
+        "bb0:\n switch rdi { 0: bb1, 1: bb2, 2: bb1, else: bb3 }\nbb1:\n rax = 10\n goto bb4\nbb2:\n rax = 20\n goto bb4\nbb3:\n rax = 30\n goto bb4\nbb4:\n RET",
+    );
+    let b = with_ret("bb0:\n rax = ite(rdi == 1, 20, ite((rdi == 0) | (rdi == 2), 10, 30))\n RET");
+    proven(&a, &b);
+    refuted_by_solver(&a, &with_ret("bb0:\n rax = ite(rdi == 1, 20, ite(rdi <=u 3, 10, 30))\n RET"));
+}
+
+#[test]
+fn an_aligned_stack() {
+    let a = with_ret(
+        "bb0:\n r11 = rsp\n rsp = (rsp - 40) & 0xfffffffffffffff0\n mem64[rsp + 8] = rdi\n mem64[rsi] = 1\n rax = mem64[rsp + 8]\n rsp = r11\n RET",
+    );
+    let r = proven(&a, &with_ret("bb0:\n mem64[rsi] = 1\n rax = rdi\n RET"));
+    let Verdict::Proven { assumptions, .. } = r.verdict else { panic!() };
+    assert!(assumptions.contains(&Assumption::AlignedStack));
+}
+
+#[test]
+fn an_array_in_the_frame() {
+    let a =
+        with_ret("bb0:\n mem64[rsp - 16] = rsi\n mem64[rsp - 8] = rdx\n rax = mem64[rsp - 16 + (rdi & 1) * 8]\n RET");
+    let b = with_ret("bb0:\n rax = ite(rdi[0:0], rdx, rsi)\n RET");
+    proven(&a, &b);
+    refuted(&a, &with_ret("bb0:\n rax = ite(rdi[0:0], rsi, rdx)\n RET"));
+}
+
+#[test]
+fn no_solver_no_verdict() {
+    let o = Options { solver: firefly_prove::Solver::z3("/no/such/z3"), ..options() };
+    let g = f(&with_ret("bb0:\n rax = rdi + 1\n RET"));
+    let h = f(&with_ret("bb0:\n rax = 1 + rdi + rsi - rsi\n RET"));
+    assert!(check(&g, &h, &o).unwrap_err().to_string().contains("needs z3"));
+}
+
+#[test]
+fn an_early_end_of_time_is_no_proof() {
+    let o = Options { total_ms: 0, ..options() };
+    let a = with_ret("bb0:\n rax = rdi + 1\n RET");
+    assert_eq!(run(&a, &with_ret("bb0:\n rax = 1 + rdi + rsi - rsi\n RET"), &o).verdict.word(), "unknown");
+}

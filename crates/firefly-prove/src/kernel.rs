@@ -1,0 +1,1479 @@
+//! Turns a proof into questions for a solver. If every question has the answer "impossible", the proof holds.
+//!
+//! This module, with [`crate::term`] and [`crate::mba`], is what has to be right; the search may be as wrong as it
+//! likes. The argument is written down in `docs/proof.md`, and the names there are the names here.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term};
+
+use crate::proof::{Edge, Item, Memory, Proof, Relation, STACK, Side, Site, Value};
+use crate::term::{T, Terms};
+
+/// Why there are no questions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The frame cannot be kept apart as [`Proof::memory`] says: its address is used or given away.
+    Frame(String),
+    /// A value that depends on the stack pointer is where the relation says that there is none. The definition of
+    /// this cut (or the frame of a side) has to be weakened.
+    Taint(usize, Tainted),
+    /// A write to the frame that [`Proof::written`] does not name.
+    Unwritten(Side, i64, u8),
+    /// The proof does not fit the functions.
+    Shape(String),
+    TooLarge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tainted {
+    Def(usize),
+    Frame(Side),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Refusal::Frame(s) | Refusal::Shape(s) => f.write_str(s),
+            Refusal::Taint(c, _) => write!(f, "cut {c} hides that a value depends on the stack pointer"),
+            Refusal::Unwritten(_, off, n) => write!(f, "a write of {n} bytes at sp + {off} that the proof leaves out"),
+            Refusal::TooLarge => f.write_str("the formulas become too large"),
+        }
+    }
+}
+
+/// What has to be shown for one goal, and what the search may do if it cannot be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    /// Without this there is no proof.
+    Must,
+    /// Definition number so of the relation at the target.
+    Def(usize),
+    Fact(usize),
+    /// Bytes on the stack that a callee could take as arguments; the number of the call in [`Proof::calls`].
+    StackArg(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct Goal {
+    pub tag: Tag,
+    pub what: String,
+    pub term: T,
+    /// For memory: the address that the goal is about.
+    pub at: Option<T>,
+}
+
+/// How both sides stop, where the proof does not expect it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Meet {
+    Cuts([usize; 2]),
+    Calls([usize; 2]),
+    Other,
+}
+
+/// Where an obligation leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum To {
+    Cut(usize),
+    Call(usize),
+    Ret,
+    Trap(u8),
+    /// This must not happen at all.
+    Nowhere,
+    /// The accesses of the candidate, see [`Kernel::owed`].
+    Frame,
+    /// A register at the return that is not promised. If it is not shown to be equal, the result says so.
+    Extra(Loc),
+}
+
+/// From `given` follow all `goals`.
+#[derive(Clone, Debug)]
+pub struct Obligation {
+    pub to: To,
+    pub what: String,
+    pub given: Vec<T>,
+    /// Whether [`Kernel::assumed`] is given too. With [`Memory::Split`] it is part of the encoding already, and
+    /// only a counterexample needs it in words.
+    pub assume: bool,
+    pub goals: Vec<Goal>,
+    /// The values of the items of the target, in the order of its definitions.
+    pub values: Vec<T>,
+    /// For [`To::Nowhere`]: the ways in which it could happen, with their conditions.
+    pub ways: Vec<(Meet, T)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct State {
+    pub locs: BTreeMap<Loc, T>,
+    pub slots: BTreeMap<i64, T>,
+    pub mem: T,
+    pub frame_tainted: bool,
+    /// Below this offset a callee has left something in every byte of the frame that `slots` does not hold.
+    pub lost: Option<i64>,
+}
+
+/// Where one side stops.
+#[derive(Clone, Debug)]
+pub enum Stop {
+    Cut(usize),
+    /// The node, and the address that is called.
+    Call(usize, T),
+    Ret(T),
+    Trap(u8),
+    Never,
+}
+
+#[derive(Clone, Debug)]
+pub struct End {
+    pub stop: Stop,
+    pub guard: T,
+    pub state: State,
+}
+
+/// What both sides can see of a call afterwards.
+#[derive(Clone, Debug)]
+pub struct After {
+    pub locs: BTreeMap<Loc, T>,
+    /// What the candidate finds in a register that was not the same on both sides before the call.
+    pub others: BTreeMap<Loc, T>,
+    pub mem: T,
+}
+
+/// Registers that carry the results of a call.
+pub fn results() -> [Loc; 4] {
+    [Loc::Reg(0), Loc::Reg(2), Loc::Xmm(0), Loc::Xmm(1)]
+}
+
+pub struct Kernel<'a> {
+    pub f: [&'a Function; 2],
+    pub proof: &'a Proof,
+    pub t: Terms,
+    pub max_terms: usize,
+    /// The assumption about the frame, for each access of the original to an address that was not computed from the
+    /// stack pointer.
+    pub assumed: Vec<T>,
+    /// The same for the candidate. It is not assumed: a candidate could make its own access impossible, and with
+    /// it the whole path. It has to follow from what is assumed of the original.
+    pub owed: Vec<T>,
+    /// The memory at the entry, if this is the segment from the entry.
+    pub entry_mem: Option<T>,
+    /// The registers at the entry.
+    pub inputs: Vec<(Loc, T)>,
+    unknown_slots: HashMap<(Side, i64), T>,
+    havoc: HashMap<(Side, Site), T>,
+    bases: [T; 2],
+    written: [BTreeSet<i64>; 2],
+    cuts: [BTreeSet<usize>; 2],
+}
+
+const WINDOW: i64 = STACK as i64;
+
+fn in_frame(off: i64) -> bool {
+    (-WINDOW..0).contains(&off)
+}
+
+/// The bytes below the entry stack pointer, the return address, and on Windows the home space of the arguments.
+pub fn dead_above(abi: Abi) -> u64 {
+    match abi {
+        Abi::SysV => 8,
+        Abi::Windows => 40,
+    }
+}
+
+/// Bytes at the stack pointer of a call that belong to the callee and hold no argument.
+pub fn home(abi: Abi) -> i64 {
+    match abi {
+        Abi::SysV => 0,
+        Abi::Windows => 32,
+    }
+}
+
+/// The vector registers that may carry arguments.
+pub fn vector_args(abi: Abi) -> u8 {
+    match abi {
+        Abi::SysV => 8,
+        Abi::Windows => 4,
+    }
+}
+
+/// Registers that nobody promises at a return, but that a caller might look at.
+pub fn extras() -> Vec<Loc> {
+    let mut v = vec![Loc::Reg(2), Loc::Xmm(0), Loc::Xmm(1)];
+    v.extend(Flag::ALL.map(Loc::Flag));
+    v
+}
+
+/// Every location that a function names.
+pub fn locs(f: &Function) -> BTreeSet<Loc> {
+    let mut out = BTreeSet::new();
+    for b in &f.blocks {
+        let mut see = |e: &Expr| {
+            e.visit(&mut |e| {
+                if let Expr::Loc(l) = e {
+                    out.insert(*l);
+                }
+            });
+        };
+        for s in &b.stmts {
+            match s {
+                Stmt::Set(_, e) => see(e),
+                Stmt::Store { addr, value, .. } => {
+                    see(addr);
+                    see(value);
+                }
+                Stmt::Havoc(_) => {}
+            }
+        }
+        if let Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e)) = &b.term {
+            see(e);
+        }
+        for s in &b.stmts {
+            if let Stmt::Set(l, _) | Stmt::Havoc(l) = s {
+                out.insert(*l);
+            }
+        }
+    }
+    out
+}
+
+fn side_name(s: Side) -> &'static str {
+    match s {
+        Side::Original => "the original",
+        Side::Candidate => "the candidate",
+    }
+}
+
+fn i(s: Side) -> usize {
+    s as usize
+}
+
+/// Checks what does not depend on values: every copy goes to copies of the right blocks, and all numbers exist.
+pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
+    let bad = |s: String| Err(Refusal::Shape(s));
+    if f[0].abi != f[1].abi {
+        return bad("the calling conventions differ".into());
+    }
+    for (f, c) in f.iter().zip(&p.covers) {
+        if c.nodes.first().is_none_or(|n| n.block != 0) {
+            return bad("a cover does not start at block 0".into());
+        }
+        for (n, node) in c.nodes.iter().enumerate() {
+            let Some(term) = f.blocks.get(node.block).and_then(|b| b.term.as_ref()) else {
+                return bad(format!("node {n} is a copy of no block"));
+            };
+            let targets = term.targets();
+            if targets.len() != node.next.len() {
+                return bad(format!("node {n} has the wrong number of edges"));
+            }
+            for (t, e) in targets.iter().zip(&node.next) {
+                let mut e = e;
+                loop {
+                    let ok = |m: &usize| *m != 0 && c.nodes.get(*m).is_some_and(|x| x.block == *t);
+                    match e {
+                        Edge::Never => break,
+                        Edge::To(m) if ok(m) => break,
+                        Edge::By(i, cases, rest) if cases.iter().all(|c| ok(&c.to)) => {
+                            check_item(*i)?;
+                            e = rest;
+                        }
+                        _ => return bad(format!("an edge of node {n} goes to a copy of the wrong block")),
+                    }
+                }
+            }
+        }
+    }
+    if p.cuts.first().is_none_or(|c| c.at != [0, 0]) {
+        return bad("the first cut is not the entry".into());
+    }
+    let mut pairs = BTreeSet::new();
+    for c in &p.cuts {
+        if !pairs.insert(c.at) || c.at[0] >= p.covers[0].nodes.len() || c.at[1] >= p.covers[1].nodes.len() {
+            return bad("a cut is there twice or nowhere".into());
+        }
+        check_relation(&c.relation)?;
+    }
+    let mut calls = BTreeSet::new();
+    for (c, _) in &p.calls {
+        if !calls.insert(*c) {
+            return bad("a call is there twice".into());
+        }
+    }
+    let (mut a, mut b) = (BTreeSet::new(), BTreeSet::new());
+    for (x, y) in &p.havoc {
+        // A site of one side that is paired twice would make two free choices of the other side one.
+        if !a.insert(*x) || !b.insert(*y) {
+            return bad("an undefined value is paired twice".into());
+        }
+        if site(f[0], p, 0, *x) != site(f[1], p, 1, *y) || site(f[0], p, 0, *x).is_none() {
+            return bad("undefined values of different kinds are paired".into());
+        }
+    }
+    Ok(())
+}
+
+fn site(f: &Function, p: &Proof, side: usize, s: Site) -> Option<u8> {
+    match f.blocks.get(p.covers[side].nodes.get(s.0)?.block)?.stmts.get(s.1)? {
+        Stmt::Havoc(l) => Some(l.width()),
+        _ => None,
+    }
+}
+
+fn check_item(i: Item) -> Result<(), Refusal> {
+    match i {
+        Item::Slot(off, n) if !matches!(n, 1..=16) || !in_frame(off) || off + i64::from(n) > 0 => {
+            Err(Refusal::Shape(format!("{i} is not in the frame")))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_relation(r: &Relation) -> Result<(), Refusal> {
+    let bad = |s: String| Err(Refusal::Shape(s));
+    let mut seen: BTreeSet<(Side, Item)> = BTreeSet::new();
+    let mut bytes = BTreeSet::new();
+    let known = |v: &Value, seen: &BTreeSet<(Side, Item)>| {
+        let mut ok = true;
+        v.items(&mut |s, i| ok &= seen.contains(&(s, i)));
+        ok
+    };
+    for d in &r.defs {
+        check_item(d.item)?;
+        if let Some(v) = &d.is
+            && (v.width() != Some(d.item.width()) || !known(v, &seen))
+        {
+            return bad(format!("the definition of {} is not well formed", d.item));
+        }
+        if let Item::Slot(off, n) = d.item
+            && !(0..n.into()).all(|k| bytes.insert((d.side, off + k)))
+        {
+            return bad(format!("{} overlaps another slot", d.item));
+        }
+        if matches!(d.item, Item::Loc(Loc::Base(_))) || !seen.insert((d.side, d.item)) {
+            return bad(format!("{} is defined twice", d.item));
+        }
+    }
+    for f in &r.facts {
+        if f.1.width().is_none() || f.1.width() != f.2.width() || !known(&f.1, &seen) || !known(&f.2, &seen) {
+            return bad("a fact is not well formed".into());
+        }
+    }
+    Ok(())
+}
+
+impl<'a> Kernel<'a> {
+    /// The proof must have passed [`check_shape`].
+    pub fn new(f: [&'a Function; 2], proof: &'a Proof, max_terms: usize) -> Kernel<'a> {
+        let mut t = Terms::new(proof.aligned);
+        let bases = Seg::ALL.map(|s| t.var(64, s.name(), false));
+        let written = [0, 1].map(|s: usize| {
+            proof.written[s].iter().flat_map(|(o, n)| (0..i64::from(*n)).map(move |k| o.wrapping_add(k))).collect()
+        });
+        let cuts = [0, 1].map(|s: usize| proof.cuts.iter().map(|c| c.at[s]).collect());
+        let mut k = Kernel {
+            f,
+            proof,
+            t,
+            max_terms,
+            assumed: vec![],
+            owed: vec![],
+            entry_mem: None,
+            inputs: vec![],
+            unknown_slots: HashMap::new(),
+            havoc: HashMap::new(),
+            bases,
+            written,
+            cuts,
+        };
+        for (a, b) in &proof.havoc {
+            let w = site(f[0], proof, 0, *a).unwrap_or(1);
+            let v = k.t.var(w, "undefined", false);
+            k.havoc.insert((Side::Original, *a), v);
+            k.havoc.insert((Side::Candidate, *b), v);
+        }
+        k
+    }
+
+    fn all_locs(&self, s: Side) -> BTreeSet<Loc> {
+        let mut out: BTreeSet<Loc> = (0..16).flat_map(|r| [Loc::Reg(r), Loc::Xmm(r)]).collect();
+        out.extend(Flag::ALL.map(Loc::Flag));
+        out.extend(locs(self.f[i(s)]));
+        out.retain(|l| !matches!(l, Loc::Base(_)));
+        out
+    }
+
+    /// The states of both sides at the entry: the same registers and the same memory. A temporary that was not set
+    /// is 0, as in the interpreter.
+    pub fn entry(&mut self) -> [State; 2] {
+        let mem = self.t.mem("memory");
+        self.entry_mem = Some(mem);
+        let mut common: BTreeMap<Loc, T> = BTreeMap::new();
+        for l in (0..16).flat_map(|r| [Loc::Reg(r), Loc::Xmm(r)]).chain(Flag::ALL.map(Loc::Flag)) {
+            let v = if l == Loc::Reg(RSP) { self.t.sp() } else { self.t.var(l.width(), &l.to_string(), false) };
+            common.insert(l, v);
+        }
+        self.inputs = common.iter().map(|(l, v)| (*l, *v)).collect();
+        self.inputs.extend(Seg::ALL.map(|s| (Loc::Base(s), self.bases[s as usize])));
+        Side::BOTH.map(|s| {
+            let mut locs = common.clone();
+            for l in self.all_locs(s) {
+                if let Loc::Tmp(_, w) = l {
+                    locs.insert(l, self.t.int(w, 0));
+                }
+            }
+            State { locs, slots: BTreeMap::new(), mem, frame_tainted: false, lost: None }
+        })
+    }
+
+    /// The states of both sides at a cut, and the facts there.
+    pub fn at_cut(&mut self, r: &Relation) -> ([State; 2], Vec<T>) {
+        let mem = self.t.mem("memory");
+        let mut states = Side::BOTH.map(|s| {
+            let locs = self
+                .all_locs(s)
+                .into_iter()
+                .map(|l| {
+                    (l, self.t.var(l.width(), &format!("{}_{l}", if s == Side::Original { "o" } else { "c" }), true))
+                })
+                .collect();
+            State { locs, slots: BTreeMap::new(), mem, frame_tainted: r.frame_tainted[i(s)], lost: None }
+        });
+        let mut known: HashMap<(Side, Item), T> = HashMap::new();
+        for d in &r.defs {
+            let v = match &d.is {
+                Some(v) => self.value(v, &known),
+                None => {
+                    let name = format!("{}_{}", if d.side == Side::Original { "o" } else { "c" }, d.item);
+                    self.t.var(d.item.width(), &name.replace(['|', '\\'], "_"), d.tainted)
+                }
+            };
+            known.insert((d.side, d.item), v);
+            let st = &mut states[i(d.side)];
+            match d.item {
+                Item::Loc(l) => {
+                    st.locs.insert(l, v);
+                }
+                Item::Slot(off, n) => {
+                    st.frame_tainted |= self.t.tainted(v);
+                    self.put_slot(st, off, n, v);
+                }
+            }
+        }
+        let facts = r
+            .facts
+            .iter()
+            .map(|f| {
+                let (a, b) = (self.value(&f.1, &known), self.value(&f.2, &known));
+                self.t.cmp(f.0, a, b)
+            })
+            .collect();
+        (states, facts)
+    }
+
+    /// Writes bytes of the frame, whatever the memory model.
+    fn put_slot(&mut self, st: &mut State, off: i64, n: u8, v: T) {
+        if self.proof.memory == Memory::Split {
+            for k in 0..n {
+                let b = self.t.extract(8 * k + 7, 8 * k, v);
+                st.slots.insert(off + i64::from(k), b);
+            }
+        } else {
+            let sp = self.t.sp();
+            let a = self.t.add_int(sp, off as u64 as u128);
+            st.mem = self.t.store_all(st.mem, a, n, v);
+        }
+    }
+
+    fn value(&mut self, v: &Value, known: &HashMap<(Side, Item), T>) -> T {
+        match v {
+            Value::Const(w, c) => self.t.int(*w, *c),
+            Value::Sp(o) => {
+                let sp = self.t.sp();
+                self.t.add_int(sp, *o as u64 as u128)
+            }
+            // `check_relation` has seen that it is there.
+            Value::Item(s, i) => known[&(*s, *i)],
+            Value::Bin(op, a, b) => {
+                let (a, b) = (self.value(a, known), self.value(b, known));
+                self.t.bin(op.bin(), a, b)
+            }
+            Value::Zext(w, a) => {
+                let a = self.value(a, known);
+                self.t.zext(*w, a)
+            }
+            Value::Sext(w, a) => {
+                let a = self.value(a, known);
+                self.t.sext(*w, a)
+            }
+            Value::Extract(h, l, a) => {
+                let a = self.value(a, known);
+                self.t.extract(*h, *l, a)
+            }
+        }
+    }
+
+    /// A byte of the frame, for [`Memory::Split`].
+    fn slot(&mut self, side: Side, st: &State, off: i64) -> T {
+        if let Some(v) = st.slots.get(&off) {
+            return *v;
+        }
+        if st.lost.is_some_and(|l| off < l) {
+            return self.t.var(8, "left_by_callee", true);
+        }
+        if let Some(m) = self.entry_mem {
+            let sp = self.t.sp();
+            let a = self.t.add_int(sp, off as u64 as u128);
+            return self.t.select(m, a, false);
+        }
+        if let Some(v) = self.unknown_slots.get(&(side, off)) {
+            return *v;
+        }
+        let v = self.t.var(8, &format!("unknown_{}", off.unsigned_abs()), true);
+        self.unknown_slots.insert((side, off), v);
+        v
+    }
+
+    pub fn item(&mut self, side: Side, st: &State, item: Item) -> T {
+        match item {
+            Item::Loc(Loc::Base(s)) => self.bases[s as usize],
+            Item::Loc(l) => match st.locs.get(&l) {
+                Some(v) => *v,
+                // A register that the function never names.
+                None => self.t.var(l.width(), "unknown", true),
+            },
+            Item::Slot(off, n) if self.proof.memory == Memory::Split => {
+                let mut r = self.slot(side, st, off);
+                for k in 1..n {
+                    let b = self.slot(side, st, off + i64::from(k));
+                    r = self.t.concat(b, r);
+                }
+                r
+            }
+            Item::Slot(off, n) => {
+                let sp = self.t.sp();
+                let a = self.t.add_int(sp, off as u64 as u128);
+                self.t.load(st.mem, a, n, st.frame_tainted)
+            }
+        }
+    }
+
+    /// The assumption about the frame, for an access of `n` bytes at an address that was not computed from the
+    /// stack pointer.
+    fn outside(&mut self, side: Side, a: T, n: u8, guard: T) {
+        let sp = self.t.sp();
+        let size = self.t.int(64, STACK.into());
+        for k in [0, n - 1] {
+            let a = self.t.add_int(a, k.into());
+            let d = self.t.bin(BinOp::Sub, a, sp);
+            let d = self.t.add_int(d, STACK.into());
+            let out = self.t.cmp(CmpOp::Ule, size, d);
+            let not = self.t.not(guard);
+            let fact = self.t.or(not, out);
+            if !self.t.is_true(fact) {
+                match side {
+                    Side::Original => self.assumed.push(fact),
+                    Side::Candidate => self.owed.push(fact),
+                }
+            }
+        }
+    }
+
+    fn eval(&mut self, side: Side, st: &State, e: &Expr, guard: T) -> Result<T, Refusal> {
+        Ok(match e {
+            Expr::Const(w, v) => self.t.int(*w, *v),
+            Expr::Loc(l) => self.item(side, st, Item::Loc(*l)),
+            Expr::Load(n, a) => {
+                let a = self.eval(side, st, a, guard)?;
+                self.load(side, st, a, *n, guard)?
+            }
+            Expr::Un(op, a) => {
+                let a = self.eval(side, st, a, guard)?;
+                self.t.un(*op, a)
+            }
+            Expr::Bin(op, a, b) => {
+                let (a, b) = (self.eval(side, st, a, guard)?, self.eval(side, st, b, guard)?);
+                self.t.bin(*op, a, b)
+            }
+            Expr::Cmp(op, a, b) => {
+                let (a, b) = (self.eval(side, st, a, guard)?, self.eval(side, st, b, guard)?);
+                self.t.cmp(*op, a, b)
+            }
+            Expr::Ite(c, a, b) => {
+                let c = self.eval(side, st, c, guard)?;
+                let n = self.t.not(c);
+                let (yes, no) = (self.t.and(guard, c), self.t.and(guard, n));
+                // The interpreter evaluates only one of the two.
+                let (a, b) = (self.eval(side, st, a, yes)?, self.eval(side, st, b, no)?);
+                self.t.ite(c, a, b)
+            }
+            Expr::Zext(w, a) => {
+                let a = self.eval(side, st, a, guard)?;
+                self.t.zext(*w, a)
+            }
+            Expr::Sext(w, a) => {
+                let a = self.eval(side, st, a, guard)?;
+                self.t.sext(*w, a)
+            }
+            Expr::Extract(h, l, a) => {
+                let a = self.eval(side, st, a, guard)?;
+                self.t.extract(*h, *l, a)
+            }
+            Expr::Concat(a, b) => {
+                let (a, b) = (self.eval(side, st, a, guard)?, self.eval(side, st, b, guard)?);
+                self.t.concat(a, b)
+            }
+        })
+    }
+
+    fn load(&mut self, side: Side, st: &State, a: T, n: u8, guard: T) -> Result<T, Refusal> {
+        if self.t.is_false(guard) {
+            // Not executed.
+            return Ok(self.t.int(n * 8, 0));
+        }
+        let off = self.t.sp_offset(a);
+        match (self.proof.memory, off) {
+            (Memory::Flat, _) => Ok(self.t.load(st.mem, a, n, false)),
+            (Memory::Split, Some(off)) => {
+                let mut r = None;
+                for k in 0..n {
+                    let at = off.wrapping_add(k.into());
+                    let b = if in_frame(at) {
+                        self.slot(side, st, at)
+                    } else {
+                        let a = self.t.add_int(a, k.into());
+                        self.t.select(st.mem, a, false)
+                    };
+                    r = Some(match r {
+                        None => b,
+                        Some(r) => self.t.concat(b, r),
+                    });
+                }
+                r.ok_or_else(|| Refusal::Shape("a load of no bytes".into()))
+            }
+            (Memory::Split, None) if self.t.tainted(a) => Err(self.address(side)),
+            (Memory::Private, _) if self.t.tainted(a) => Ok(self.t.load(st.mem, a, n, st.frame_tainted)),
+            _ => {
+                self.outside(side, a, n, guard);
+                Ok(self.t.load(st.mem, a, n, false))
+            }
+        }
+    }
+
+    fn address(&self, side: Side) -> Refusal {
+        Refusal::Frame(format!("{} computes addresses in its frame that are not constant", side_name(side)))
+    }
+
+    fn escapes(&self, side: Side, how: &str) -> Refusal {
+        Refusal::Frame(format!("{} {how} an address of its frame", side_name(side)))
+    }
+
+    fn store(&mut self, side: Side, st: &mut State, a: T, n: u8, v: T, guard: T) -> Result<(), Refusal> {
+        let off = self.t.sp_offset(a);
+        if let Some(off) = off {
+            for k in 0..i64::from(n) {
+                let at = off.wrapping_add(k);
+                if in_frame(at) && !self.written[i(side)].contains(&at) {
+                    return Err(Refusal::Unwritten(side, off, n));
+                }
+            }
+        }
+        match (self.proof.memory, off) {
+            (Memory::Flat, _) => {}
+            (Memory::Split, Some(off)) => {
+                for k in 0..n {
+                    let at = off.wrapping_add(k.into());
+                    let b = self.t.extract(8 * k + 7, 8 * k, v);
+                    if in_frame(at) {
+                        st.slots.insert(at, b);
+                    } else {
+                        if self.t.tainted(b) {
+                            return Err(self.escapes(side, "stores"));
+                        }
+                        let a = self.t.add_int(a, k.into());
+                        st.mem = self.t.store(st.mem, a, b);
+                    }
+                }
+                return Ok(());
+            }
+            (Memory::Split, None) if self.t.tainted(a) => return Err(self.address(side)),
+            (Memory::Private, _) if self.t.tainted(a) => {
+                if self.t.tainted(v) {
+                    let inside = off.is_some_and(|o| in_frame(o) && o + i64::from(n) <= 0);
+                    if !inside {
+                        return Err(self.escapes(side, "stores"));
+                    }
+                    st.frame_tainted = true;
+                }
+            }
+            _ => {
+                if self.t.tainted(v) {
+                    return Err(self.escapes(side, "stores"));
+                }
+                self.outside(side, a, n, guard);
+            }
+        }
+        st.mem = self.t.store_all(st.mem, a, n, v);
+        Ok(())
+    }
+
+    fn merge(&mut self, side: Side, mut ways: Vec<(T, State)>) -> Option<(T, State)> {
+        let (mut guard, mut st) = ways.pop()?;
+        while let Some((g, s)) = ways.pop() {
+            for (l, v) in &s.locs {
+                let old = st.locs.get(l).copied().unwrap_or(*v);
+                let new = self.t.ite(g, *v, old);
+                st.locs.insert(*l, new);
+            }
+            let slots: BTreeSet<i64> = st.slots.keys().chain(s.slots.keys()).copied().collect();
+            for off in slots {
+                let (a, b) = (self.slot(side, &s, off), self.slot(side, &st, off));
+                let v = self.t.ite(g, a, b);
+                st.slots.insert(off, v);
+            }
+            st.mem = self.t.ite(g, s.mem, st.mem);
+            st.frame_tainted |= s.frame_tainted;
+            st.lost = st.lost.max(s.lost);
+            guard = self.t.or(g, guard);
+        }
+        Some((guard, st))
+    }
+
+    /// The copies of blocks that are reached from a node without passing a cut, each after all that lead to it.
+    fn order(&self, side: Side, start: usize) -> Result<Vec<usize>, Refusal> {
+        let nodes = &self.proof.covers[i(side)].nodes;
+        let next = |n: usize| {
+            let mut out = vec![];
+            // A call is a cut as well: what follows it belongs to the next segment.
+            if !matches!(self.f[i(side)].blocks[nodes[n].block].term, Some(Term::Call(..))) {
+                for e in &nodes[n].next {
+                    targets(e, &mut |t| out.push(t));
+                }
+            }
+            out.retain(|t| !self.cuts[i(side)].contains(t));
+            out
+        };
+        // 1: on the way, 2: done.
+        let mut mark = HashMap::from([(start, 1)]);
+        let mut stack = vec![(start, next(start))];
+        let mut order = vec![];
+        while let Some((n, rest)) = stack.last_mut() {
+            match rest.pop() {
+                None => {
+                    mark.insert(*n, 2);
+                    order.push(*n);
+                    stack.pop();
+                }
+                Some(t) => match mark.get(&t) {
+                    Some(1) => {
+                        return Err(Refusal::Shape(format!("a loop of {} has no cut", side_name(side))));
+                    }
+                    Some(_) => {}
+                    None => {
+                        mark.insert(t, 1);
+                        stack.push((t, next(t)));
+                    }
+                },
+            }
+        }
+        order.reverse();
+        Ok(order)
+    }
+
+    /// Where an edge leads, with the condition and the state there. `None` is a place that is claimed not to be
+    /// reached.
+    pub fn follow(&mut self, side: Side, e: &Edge, guard: T, st: State) -> Vec<(Option<usize>, T, State)> {
+        let mut out = vec![];
+        let (mut e, mut guard) = (e, guard);
+        loop {
+            match e {
+                _ if self.t.is_false(guard) => break,
+                Edge::Never => {
+                    out.push((None, guard, st));
+                    break;
+                }
+                Edge::To(n) => {
+                    out.push((Some(*n), guard, st));
+                    break;
+                }
+                Edge::By(item, cases, rest) => {
+                    let v = self.item(side, &st, *item);
+                    for c in cases {
+                        let k = self.t.int(item.width(), c.value);
+                        let is = self.t.eq(v, k);
+                        let g = self.t.and(guard, is);
+                        if !self.t.is_false(g) {
+                            let mut st = st.clone();
+                            // Under the condition the item has this value, so it may be written down as a number.
+                            match *item {
+                                Item::Loc(l) => {
+                                    st.locs.insert(l, k);
+                                }
+                                Item::Slot(off, n) => self.put_slot(&mut st, off, n, k),
+                            }
+                            out.push((Some(c.to), g, st));
+                        }
+                        let not = self.t.not(is);
+                        guard = self.t.and(guard, not);
+                    }
+                    e = rest;
+                }
+            }
+        }
+        out
+    }
+
+    /// Runs one side from a node until it returns, stops, calls or reaches a cut, over all paths at once.
+    pub fn run(&mut self, side: Side, start: usize, st: State, guard: T) -> Result<Vec<End>, Refusal> {
+        let order = self.order(side, start)?;
+        let (f, proof) = (self.f[i(side)], self.proof);
+        let mut waiting: HashMap<usize, Vec<(T, State)>> = HashMap::from([(start, vec![(guard, st)])]);
+        let mut cuts: BTreeMap<usize, Vec<(T, State)>> = BTreeMap::new();
+        let mut traps: BTreeMap<u8, Vec<(T, State)>> = BTreeMap::new();
+        let mut rets: Vec<(T, T, State)> = vec![];
+        let mut never = vec![];
+        let mut ends = vec![];
+        for n in order {
+            let Some(ways) = waiting.remove(&n) else { continue };
+            let Some((guard, mut st)) = self.merge(side, ways) else { continue };
+            let node = &proof.covers[i(side)].nodes[n];
+            let b = &f.blocks[node.block];
+            for (at, s) in b.stmts.iter().enumerate() {
+                match s {
+                    Stmt::Set(l, e) => {
+                        let v = self.eval(side, &st, e, guard)?;
+                        st.locs.insert(*l, v);
+                    }
+                    Stmt::Store { bytes, addr, value } => {
+                        let a = self.eval(side, &st, addr, guard)?;
+                        let v = self.eval(side, &st, value, guard)?;
+                        self.store(side, &mut st, a, *bytes, v, guard)?;
+                    }
+                    Stmt::Havoc(l) => {
+                        let v = match self.havoc.get(&(side, (n, at))) {
+                            Some(v) => *v,
+                            None => self.t.var(l.width(), "undefined", false),
+                        };
+                        st.locs.insert(*l, v);
+                    }
+                }
+            }
+            if self.t.len() > self.max_terms {
+                return Err(Refusal::TooLarge);
+            }
+            let mut ways: Vec<(usize, T)> = vec![];
+            match &b.term {
+                None => return Err(Refusal::Shape("a block does not end".into())),
+                Some(Term::Goto(_)) => ways.push((0, guard)),
+                Some(Term::If(c, ..)) => {
+                    let c = self.eval(side, &st, c, guard)?;
+                    let not = self.t.not(c);
+                    ways.push((0, self.t.and(guard, c)));
+                    ways.push((1, self.t.and(guard, not)));
+                }
+                Some(Term::Switch(e, cases, _)) => {
+                    let v = self.eval(side, &st, e, guard)?;
+                    let mut left = guard;
+                    for (k, (c, _)) in cases.iter().enumerate() {
+                        let c = self.t.int(64, (*c).into());
+                        let is = self.t.eq(v, c);
+                        ways.push((k, self.t.and(left, is)));
+                        let not = self.t.not(is);
+                        left = self.t.and(left, not);
+                    }
+                    ways.push((cases.len(), left));
+                }
+                Some(Term::Call(e, _)) => {
+                    let v = self.eval(side, &st, e, guard)?;
+                    ends.push(End { stop: Stop::Call(n, v), guard, state: st });
+                    continue;
+                }
+                Some(Term::Ret(e)) => {
+                    let v = self.eval(side, &st, e, guard)?;
+                    rets.push((guard, v, st));
+                    continue;
+                }
+                Some(Term::Trap(c)) => {
+                    traps.entry(*c).or_default().push((guard, st));
+                    continue;
+                }
+            }
+            for (k, g) in ways {
+                for (to, g, st) in self.follow(side, &node.next[k], g, st.clone()) {
+                    match to {
+                        None => never.push((g, st)),
+                        Some(t) if self.cuts[i(side)].contains(&t) => cuts.entry(t).or_default().push((g, st)),
+                        Some(t) => waiting.entry(t).or_default().push((g, st)),
+                    }
+                }
+            }
+        }
+        for (n, ways) in cuts {
+            if let Some((guard, state)) = self.merge(side, ways) {
+                ends.push(End { stop: Stop::Cut(n), guard, state });
+            }
+        }
+        for (c, ways) in traps {
+            if let Some((guard, state)) = self.merge(side, ways) {
+                ends.push(End { stop: Stop::Trap(c), guard, state });
+            }
+        }
+        let mut target = None;
+        for (g, v, _) in rets.iter().rev() {
+            target = Some(match target {
+                None => *v,
+                Some(old) => self.t.ite(*g, *v, old),
+            });
+        }
+        let rets = rets.into_iter().map(|(g, _, s)| (g, s)).collect();
+        if let (Some(v), Some((guard, state))) = (target, self.merge(side, rets)) {
+            ends.push(End { stop: Stop::Ret(v), guard, state });
+        }
+        if let Some((guard, state)) = self.merge(side, never) {
+            ends.push(End { stop: Stop::Never, guard, state });
+        }
+        ends.retain(|e| !self.t.is_false(e.guard));
+        Ok(ends)
+    }
+
+    fn goal(&mut self, goals: &mut Vec<Goal>, tag: Tag, what: impl Into<String>, a: T, b: T) {
+        let term = self.t.eq(a, b);
+        if !self.t.is_true(term) {
+            goals.push(Goal { tag, what: what.into(), term, at: None });
+        }
+    }
+
+    /// All memory is the same at the end, but for `except`, a condition on the address.
+    fn same_memory(&mut self, goals: &mut Vec<Goal>, what: &str, m: [T; 2], except: impl FnOnce(&mut Terms, T) -> T) {
+        if m[0] == m[1] {
+            return;
+        }
+        let at = self.t.var(64, "address", false);
+        let (a, b) = (self.t.select(m[0], at, false), self.t.select(m[1], at, false));
+        let same = self.t.eq(a, b);
+        let except = except(&mut self.t, at);
+        let term = self.t.or(except, same);
+        if !self.t.is_true(term) {
+            goals.push(Goal { tag: Tag::Must, what: what.into(), term, at: Some(at) });
+        }
+    }
+
+    /// Whether an address is one of these bytes of the frame.
+    fn one_of(t: &mut Terms, at: T, bytes: &BTreeSet<i64>) -> T {
+        let sp = t.sp();
+        let d = t.bin(BinOp::Sub, at, sp);
+        let mut r = t.bool(false);
+        let mut left = bytes.iter().copied().peekable();
+        while let Some(from) = left.next() {
+            let mut n = 1u64;
+            while left.next_if(|x| *x == from + n as i64).is_some() {
+                n += 1;
+            }
+            let x = t.add_int(d, u128::from((from as u64).wrapping_neg()));
+            let size = t.int(64, n.into());
+            let is = t.cmp(CmpOp::Ult, x, size);
+            r = t.or(r, is);
+        }
+        r
+    }
+
+    fn below(t: &mut Terms, at: T, above: u64) -> T {
+        let sp = t.sp();
+        let d = t.bin(BinOp::Sub, at, sp);
+        let d = t.add_int(d, STACK.into());
+        let size = t.int(64, (STACK + above).into());
+        t.cmp(CmpOp::Ult, d, size)
+    }
+
+    /// What must be the same when both sides return.
+    pub fn ret_goals(&mut self, target: [T; 2], st: [&State; 2]) -> Vec<Goal> {
+        let mut goals = vec![];
+        let abi = self.f[0].abi;
+        self.goal(&mut goals, Tag::Must, "the return address", target[0], target[1]);
+        let mut locs: BTreeSet<Loc> = self.proof.outputs.iter().copied().collect();
+        locs.insert(Loc::Reg(0));
+        locs.extend(abi.preserved().iter().map(|r| Loc::Reg(*r)));
+        if abi == Abi::Windows {
+            locs.extend((6..16).map(Loc::Xmm));
+        }
+        for l in locs {
+            let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
+            self.goal(&mut goals, Tag::Must, format!("{l} at the return"), a, b);
+        }
+        // The frame is given up only if the stack pointer is above it.
+        let [rsp, _] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(Loc::Reg(RSP))));
+        let sp = self.t.sp();
+        let d = self.t.bin(BinOp::Sub, rsp, sp);
+        let d = self.t.add_int(d, u128::from(8u64.wrapping_neg()));
+        let size = self.t.int(64, STACK.into());
+        let term = self.t.cmp(CmpOp::Ult, d, size);
+        if !self.t.is_true(term) {
+            goals.push(Goal { tag: Tag::Must, what: "the frame is released at the return".into(), term, at: None });
+        }
+        self.same_memory(&mut goals, "memory at the return", st.map(|s| s.mem), |t, at| {
+            Self::below(t, at, dead_above(abi))
+        });
+        goals
+    }
+
+    pub fn trap_goals(&mut self, st: [&State; 2]) -> Vec<Goal> {
+        let mut goals = vec![];
+        self.same_memory(&mut goals, "memory at the trap", st.map(|s| s.mem), |t, at| Self::below(t, at, 0));
+        goals
+    }
+
+    /// What must be the same at a call, and what both sides know afterwards.
+    pub fn call(
+        &mut self,
+        number: usize,
+        target: [T; 2],
+        st: [&State; 2],
+    ) -> Result<(Vec<Goal>, [State; 2], After), Refusal> {
+        let mut goals = vec![];
+        let abi = self.f[0].abi;
+        let limit = self.proof.calls.get(number).and_then(|c| c.1);
+        let memory = self.proof.memory;
+        self.goal(&mut goals, Tag::Must, "the address that is called", target[0], target[1]);
+        let mut args: Vec<Loc> = abi.args().iter().map(|r| Loc::Reg(*r)).collect();
+        args.extend((0..vector_args(abi)).map(Loc::Xmm));
+        for l in args {
+            let v = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
+            for s in Side::BOTH {
+                if memory != Memory::Flat && self.t.tainted(v[i(s)]) {
+                    return Err(self.escapes(s, &format!("gives a callee (in {l})")));
+                }
+            }
+            self.goal(&mut goals, Tag::Must, format!("{l} at a call"), v[0], v[1]);
+        }
+        if abi == Abi::SysV {
+            // The number of vector registers, for a callee with a variable number of arguments.
+            let [a, b] = Side::BOTH.map(|s| {
+                let v = self.item(s, st[i(s)], Item::Loc(Loc::Reg(0)));
+                self.t.extract(7, 0, v)
+            });
+            self.goal(&mut goals, Tag::Must, "al at a call", a, b);
+        }
+        let rsp = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(Loc::Reg(RSP))));
+        let off = rsp.map(|r| self.t.sp_offset(r));
+        if memory != Memory::Split {
+            self.goal(&mut goals, Tag::Must, "rsp at a call", rsp[0], rsp[1]);
+        }
+        let both: BTreeSet<i64> = self.written[0].union(&self.written[1]).copied().filter(|o| in_frame(*o)).collect();
+        let mut after = st.map(Clone::clone);
+        let mem = self.t.mem("memory_after");
+        match (memory, off) {
+            (Memory::Flat, off) => {
+                // The callee may have the address of the frame: all of it above the stack pointer counts.
+                let gone: BTreeSet<i64> = match off {
+                    [Some(a), Some(b)] if a == b => both.iter().copied().filter(|o| *o < a).collect(),
+                    _ => BTreeSet::new(),
+                };
+                self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |t, at| Self::one_of(t, at, &gone));
+                for s in &mut after {
+                    s.mem = mem;
+                    for o in &gone {
+                        let v = self.t.var(8, "left_by_callee", true);
+                        self.put_slot(s, *o, 1, v);
+                    }
+                }
+            }
+            (_, [Some(a), Some(b)]) => {
+                let off = [a, b];
+                if memory == Memory::Split {
+                    self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |t, _| t.bool(false));
+                } else {
+                    self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |t, at| {
+                        Self::one_of(t, at, &both)
+                    });
+                }
+                self.stack_args(&mut goals, number, limit, st, off)?;
+                for s in Side::BOTH {
+                    let old = st[i(s)];
+                    let new = &mut after[i(s)];
+                    new.mem = mem;
+                    new.lost = Some(off[i(s)].max(old.lost.unwrap_or(i64::MIN)));
+                    let bytes: BTreeSet<i64> = match memory {
+                        Memory::Split => old.slots.keys().copied().chain(self.written[i(s)].iter().copied()).collect(),
+                        _ => both.clone(),
+                    };
+                    for o in bytes {
+                        // Below the stack pointer the callee has left something, and nobody knows what.
+                        let v = if o < off[i(s)] {
+                            self.t.var(8, "left_by_callee", true)
+                        } else {
+                            self.item(s, old, Item::Slot(o, 1))
+                        };
+                        self.put_slot(new, o, 1, v);
+                    }
+                }
+            }
+            _ => return Err(Refusal::Frame("the stack pointer at a call is not at a constant distance".into())),
+        }
+        let (mut locs, mut others) = (BTreeMap::new(), BTreeMap::new());
+        for l in (0..16).flat_map(|r| [Loc::Reg(r), Loc::Xmm(r)]).chain(Flag::ALL.map(Loc::Flag)) {
+            if matches!(l, Loc::Reg(r) if abi.preserved().contains(&r)) {
+                continue;
+            }
+            let v = self.t.var(l.width(), &format!("{l}_after"), false);
+            locs.insert(l, v);
+            // The results are the same as the arguments were. What else is in a register afterwards may be what was
+            // there before, so it is the same on both sides only if it was.
+            let mut w = v;
+            if !results().contains(&l) {
+                let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
+                let same = self.t.eq(a, b);
+                let other = self.t.var(l.width(), &format!("{l}_after"), false);
+                w = self.t.ite(same, v, other);
+                if !self.t.is_true(same) {
+                    others.insert(l, other);
+                }
+            }
+            after[0].locs.insert(l, v);
+            after[1].locs.insert(l, w);
+        }
+        Ok((goals, after, After { locs, others, mem }))
+    }
+
+    /// Everything that a side has put on the stack at or above the stack pointer could be an argument.
+    fn stack_args(
+        &mut self,
+        goals: &mut Vec<Goal>,
+        number: usize,
+        limit: Option<u32>,
+        st: [&State; 2],
+        off: [i64; 2],
+    ) -> Result<(), Refusal> {
+        let home = home(self.f[0].abi);
+        if off[0] != off[1] && off.iter().any(|o| *o >= 0) {
+            return Err(Refusal::Frame("the stack pointers at a call differ above the frame".into()));
+        }
+        let top = off[0].min(off[1]).saturating_neg();
+        if top > WINDOW {
+            return Err(Refusal::Frame("the frame at a call is too large".into()));
+        }
+        let end = limit.map_or(top, |n| home + i64::from(n));
+        let mut places: BTreeSet<i64> = BTreeSet::new();
+        for s in [0, 1] {
+            places.extend(self.written[s].iter().map(|o| o - off[s]).filter(|k| (home..end).contains(k)));
+        }
+        for k in places {
+            let v = Side::BOTH.map(|s| {
+                let at = off[i(s)] + k;
+                if in_frame(at) {
+                    self.item(s, st[i(s)], Item::Slot(at, 1))
+                } else {
+                    let sp = self.t.sp();
+                    let a = self.t.add_int(sp, at as u64 as u128);
+                    self.t.select(st[i(s)].mem, a, false)
+                }
+            });
+            for s in Side::BOTH {
+                if self.t.tainted(v[i(s)]) {
+                    return Err(self.escapes(s, "may give a callee (on the stack)"));
+                }
+            }
+            let what = format!("the byte at rsp + {k:#x} at a call, which may be an argument");
+            self.goal(goals, Tag::StackArg(number), what, v[0], v[1]);
+        }
+        Ok(())
+    }
+
+    /// The goals at a cut, and the values of its items.
+    pub fn cut_goals(&mut self, cut: usize, st: [&State; 2]) -> Result<(Vec<Goal>, Vec<T>), Refusal> {
+        let proof = self.proof;
+        let r = &proof.cuts[cut].relation;
+        let mut goals = vec![];
+        let mut known: HashMap<(Side, Item), T> = HashMap::new();
+        let mut values = vec![];
+        for (n, d) in r.defs.iter().enumerate() {
+            let v = self.item(d.side, st[i(d.side)], d.item);
+            known.insert((d.side, d.item), v);
+            values.push(v);
+            let allowed = match &d.is {
+                None => d.tainted,
+                // A number is no address of the frame, however it was computed.
+                Some(Value::Const(..)) => true,
+                Some(e) => self.claims_taint(r, e),
+            };
+            if proof.memory != Memory::Flat && !allowed && self.t.tainted(v) {
+                return Err(Refusal::Taint(cut, Tainted::Def(n)));
+            }
+            if let Some(e) = &d.is {
+                let e = self.value(e, &known);
+                let what = format!("{}{} = {}", d.item, if d.side == Side::Candidate { "'" } else { "" }, d_text(d));
+                self.goal(&mut goals, Tag::Def(n), what, v, e);
+            }
+        }
+        for (n, f) in r.facts.iter().enumerate() {
+            let (a, b) = (self.value(&f.1, &known), self.value(&f.2, &known));
+            let term = self.t.cmp(f.0, a, b);
+            if !self.t.is_true(term) {
+                goals.push(Goal { tag: Tag::Fact(n), what: f.to_string(), term, at: None });
+            }
+        }
+        for s in Side::BOTH {
+            if st[i(s)].frame_tainted && !r.frame_tainted[i(s)] && proof.memory == Memory::Private {
+                return Err(Refusal::Taint(cut, Tainted::Frame(s)));
+            }
+        }
+        let mut open = BTreeSet::new();
+        if proof.memory != Memory::Split {
+            for d in &r.defs {
+                if let Item::Slot(off, n) = d.item {
+                    open.extend((0..i64::from(n)).map(|k| off + k));
+                }
+            }
+        }
+        self.same_memory(&mut goals, "memory at a cut", st.map(|s| s.mem), |t, at| Self::one_of(t, at, &open));
+        Ok((goals, values))
+    }
+
+    /// Whether the relation admits that this value may depend on the stack pointer. A number does not, even if it
+    /// was computed so.
+    fn claims_taint(&self, r: &Relation, v: &Value) -> bool {
+        // Definitions only point backwards, so this ends.
+        let mut todo = vec![v];
+        while let Some(v) = todo.pop() {
+            match v {
+                Value::Const(..) => {}
+                Value::Sp(_) => return true,
+                Value::Item(s, i) => {
+                    let Some(d) = r.defs.iter().find(|d| (d.side, d.item) == (*s, *i)) else { return false };
+                    match &d.is {
+                        None if d.tainted => return true,
+                        None => {}
+                        Some(v) => todo.push(v),
+                    }
+                }
+                Value::Bin(_, a, b) => todo.extend([a.as_ref(), b.as_ref()]),
+                Value::Zext(_, a) | Value::Sext(_, a) | Value::Extract(_, _, a) => todo.push(a),
+            }
+        }
+        false
+    }
+
+    fn cut_at(&self, at: [usize; 2]) -> Option<usize> {
+        self.proof.cuts.iter().position(|c| c.at == at)
+    }
+
+    /// Everything that has to be shown for the way from one cut to the next ones.
+    pub fn obligations(&mut self, cut: usize) -> Result<Vec<Obligation>, Refusal> {
+        let proof = self.proof;
+        let from = &proof.cuts[cut];
+        let (states, facts) = if cut == 0 { (self.entry(), vec![]) } else { self.at_cut(&from.relation) };
+        let yes = self.t.bool(true);
+        let [a, b] = states;
+        let ends = [self.run(Side::Original, from.at[0], a, yes)?, self.run(Side::Candidate, from.at[1], b, yes)?];
+        let mut out = vec![];
+        for (s, ends) in Side::BOTH.iter().zip(&ends) {
+            for e in ends.iter().filter(|e| matches!(e.stop, Stop::Never)) {
+                let what = format!("{} does not leave the known targets", side_name(*s));
+                out.push(self.nowhere(what, vec![e.guard], vec![]));
+            }
+        }
+        for x in ends[0].iter().filter(|e| !matches!(e.stop, Stop::Never)) {
+            let mut others = self.t.bool(false);
+            let mut ways = vec![];
+            for y in ends[1].iter().filter(|e| !matches!(e.stop, Stop::Never)) {
+                let given = vec![x.guard, y.guard];
+                let st = [&x.state, &y.state];
+                match (&x.stop, &y.stop) {
+                    (Stop::Cut(n), Stop::Cut(m)) if self.cut_at([*n, *m]).is_some() => {
+                        let to = self.cut_at([*n, *m]).unwrap_or(0);
+                        out.push(self.cut_obligation(to, given, st)?);
+                    }
+                    (Stop::Call(n, a), Stop::Call(m, b))
+                        if let Some(c) = proof.calls.iter().position(|c| c.0 == [*n, *m]) =>
+                    {
+                        let (goals, after, _) = self.call(c, [*a, *b], st)?;
+                        let what = format!("the call at nodes {n} and {m}");
+                        out.push(Obligation {
+                            to: To::Call(c),
+                            what,
+                            given,
+                            assume: false,
+                            goals,
+                            values: vec![],
+                            ways: vec![],
+                        });
+                        self.after_call([*n, *m], [x.guard, y.guard], after, &mut out)?;
+                    }
+                    (Stop::Ret(a), Stop::Ret(b)) => {
+                        let goals = self.ret_goals([*a, *b], st);
+                        for l in extras().into_iter().filter(|l| !proof.outputs.contains(l)) {
+                            let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
+                            let mut goals = vec![];
+                            self.goal(&mut goals, Tag::Must, format!("{l} at the return"), a, b);
+                            out.push(Obligation {
+                                to: To::Extra(l),
+                                what: format!("{l} at the return"),
+                                given: given.clone(),
+                                assume: false,
+                                goals,
+                                values: vec![],
+                                ways: vec![],
+                            });
+                        }
+                        let what = "both return the same".to_string();
+                        out.push(Obligation {
+                            to: To::Ret,
+                            what,
+                            given,
+                            assume: false,
+                            goals,
+                            values: vec![],
+                            ways: vec![],
+                        });
+                    }
+                    (Stop::Trap(a), Stop::Trap(b)) if a == b => {
+                        let goals = self.trap_goals(st);
+                        let what = format!("both stop with trap {a}");
+                        out.push(Obligation {
+                            to: To::Trap(*a),
+                            what,
+                            given,
+                            assume: false,
+                            goals,
+                            values: vec![],
+                            ways: vec![],
+                        });
+                    }
+                    (x, y) => {
+                        let meet = match (x, y) {
+                            (Stop::Cut(n), Stop::Cut(m)) => Meet::Cuts([*n, *m]),
+                            (Stop::Call(n, _), Stop::Call(m, _)) => Meet::Calls([*n, *m]),
+                            _ => Meet::Other,
+                        };
+                        others = self.t.or(others, given[1]);
+                        ways.push((meet, given[1]));
+                    }
+                }
+            }
+            let what = format!("when the original {}, the candidate does so too", stop_text(&x.stop));
+            out.push(self.nowhere(what, vec![x.guard, others], ways));
+        }
+        let mut goals: Vec<Goal> = vec![];
+        for term in std::mem::take(&mut self.owed) {
+            if !self.assumed.contains(&term) && !goals.iter().any(|g| g.term == term) {
+                goals.push(Goal { tag: Tag::Must, what: "an address outside the frame".into(), term, at: None });
+            }
+        }
+        let what = "no address that the candidate computes points into the frame by chance".to_string();
+        out.push(Obligation { to: To::Frame, what, given: vec![], assume: true, goals, values: vec![], ways: vec![] });
+        for o in &mut out {
+            o.given.splice(0..0, facts.iter().copied());
+            o.given.retain(|g| !self.t.is_true(*g));
+            o.assume |= proof.memory == Memory::Private;
+        }
+        // What cannot be reached needs no proof.
+        out.retain(|o| !o.goals.is_empty() && !o.given.iter().any(|g| self.t.is_false(*g)));
+        if self.t.len() > self.max_terms {
+            return Err(Refusal::TooLarge);
+        }
+        Ok(out)
+    }
+
+    fn nowhere(&mut self, what: String, given: Vec<T>, ways: Vec<(Meet, T)>) -> Obligation {
+        let goals = vec![Goal { tag: Tag::Must, what: what.clone(), term: self.t.bool(false), at: None }];
+        Obligation { to: To::Nowhere, what, given, assume: false, goals, values: vec![], ways }
+    }
+
+    fn cut_obligation(&mut self, to: usize, given: Vec<T>, st: [&State; 2]) -> Result<Obligation, Refusal> {
+        let (goals, values) = self.cut_goals(to, st)?;
+        let at = self.proof.cuts[to].at;
+        let what = format!("the relation at nodes {} and {}", at[0], at[1]);
+        Ok(Obligation { to: To::Cut(to), what, given, assume: false, goals, values, ways: vec![] })
+    }
+
+    fn after_call(
+        &mut self,
+        at: [usize; 2],
+        guards: [T; 2],
+        after: [State; 2],
+        out: &mut Vec<Obligation>,
+    ) -> Result<(), Refusal> {
+        let proof = self.proof;
+        let [a, b] = after;
+        let edge = |s: usize| proof.covers[s].nodes[at[s]].next.first();
+        let (Some(e), Some(g)) = (edge(0), edge(1)) else {
+            return Err(Refusal::Shape("a call that goes nowhere".into()));
+        };
+        let xs = self.follow(Side::Original, e, guards[0], a);
+        let ys = self.follow(Side::Candidate, g, guards[1], b);
+        for (n, g, st) in &xs {
+            for (m, h, su) in &ys {
+                let given = vec![*g, *h];
+                match (n, m) {
+                    (Some(n), Some(m)) if self.cut_at([*n, *m]).is_some() => {
+                        let to = self.cut_at([*n, *m]).unwrap_or(0);
+                        out.push(self.cut_obligation(to, given, [st, su])?);
+                    }
+                    _ => {
+                        let meet = match (n, m) {
+                            (Some(n), Some(m)) => Meet::Cuts([*n, *m]),
+                            _ => Meet::Other,
+                        };
+                        let yes = self.t.bool(true);
+                        out.push(self.nowhere(
+                            "both go on at the same place after a call".into(),
+                            given,
+                            vec![(meet, yes)],
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The question whether an obligation can be violated. `unsat` means that it holds. The terms in `also` are
+    /// defined, so that a model can tell their values.
+    pub fn question(&self, o: &Obligation, goals: &[&Goal], assume: bool, also: &[T]) -> String {
+        use std::fmt::Write;
+        let mut roots = o.given.clone();
+        if assume || o.assume {
+            roots.extend(&self.assumed);
+        }
+        let given = roots.clone();
+        roots.extend(goals.iter().map(|g| g.term));
+        roots.extend(also);
+        let mut s = String::from("(set-logic QF_ABV)\n");
+        self.t.smt(&roots, &mut s);
+        for g in given {
+            let _ = writeln!(s, "(assert (= {} #b1))", self.t.smt_ref(g));
+        }
+        s.push_str("(assert (or false");
+        for g in goals {
+            let _ = write!(s, " (= {} #b0)", self.t.smt_ref(g.term));
+        }
+        s.push_str("))\n(check-sat)\n");
+        s
+    }
+}
+
+fn d_text(d: &crate::proof::Def) -> String {
+    d.is.as_ref().map_or("anything".into(), ToString::to_string)
+}
+
+fn stop_text(s: &Stop) -> String {
+    match s {
+        Stop::Cut(n) => format!("reaches node {n}"),
+        Stop::Call(n, _) => format!("calls at node {n}"),
+        Stop::Ret(_) => "returns".into(),
+        Stop::Trap(c) => format!("stops with trap {c}"),
+        Stop::Never => "leaves its known targets".into(),
+    }
+}
+
+pub fn targets(e: &Edge, f: &mut impl FnMut(usize)) {
+    let mut e = e;
+    loop {
+        match e {
+            Edge::To(n) => return f(*n),
+            Edge::By(_, cases, rest) => {
+                cases.iter().for_each(|c| f(c.to));
+                e = rest;
+            }
+            Edge::Never => return,
+        }
+    }
+}

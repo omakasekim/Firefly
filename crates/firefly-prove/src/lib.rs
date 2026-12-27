@@ -1,0 +1,268 @@
+//! Decides whether two functions do the same: with a proof, with an input on which they differ, or not at all.
+//!
+//! [`check`] is the gate that every rewrite has to pass. It runs both functions on many inputs first
+//! ([`concrete`]); then it looks for a proof ([`search`]) in the form of [`proof`], which a small kernel ([`kernel`])
+//! turns into questions for an SMT solver. What the search does need not be right. What the kernel does has to be,
+//! and the argument for it is in `docs/proof.md`.
+//!
+//! [`Verdict::Proven`] is said only if the solver refuted every question. A question that runs out of time, or a
+//! check of some iterations only, gives [`Verdict::Bounded`] or [`Verdict::Unknown`].
+
+pub mod certificate;
+pub mod concrete;
+pub mod cover;
+pub mod guess;
+pub mod kernel;
+pub mod proof;
+pub mod search;
+pub mod solver;
+pub mod term;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use firefly_ir::{Function, Loc};
+use serde::{Deserialize, Serialize};
+
+pub use certificate::Certificate;
+pub use concrete::{Input, Stop, Val};
+pub use solver::Solver;
+
+/// Why there is no verdict at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The solver is missing or does not answer as a solver does.
+    Solver(String),
+    /// A function that does not pass [`Function::check`], or two that cannot be compared.
+    Input(String),
+    Cancelled,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Solver(s) | Error::Input(s) => f.write_str(s),
+            Error::Cancelled => f.write_str("cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What to do about bytes that a function leaves on the stack at a call. A callee with many arguments takes them
+/// from there, and nothing in the caller tells whether it does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StackArgs {
+    /// Every byte that one of the functions wrote there has to be the same.
+    #[default]
+    Compare,
+    /// If they differ, assume that the callee takes none. The result names this assumption and the calls.
+    AssumeNone,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub solver: Solver,
+    /// For the whole check, in milliseconds.
+    pub total_ms: u64,
+    /// Runs of tier 1.
+    pub runs: u32,
+    /// Blocks that one run may take.
+    pub steps: usize,
+    /// The same seed gives the same runs.
+    pub seed: u64,
+    /// What is compared at a return, beside rax, the preserved registers, the return address and memory.
+    pub outputs: Vec<Loc>,
+    /// Whether it may be assumed that pointers from outside do not point into the function's own frame.
+    pub private_frame: bool,
+    /// Whether it may be assumed that the stack is aligned at the entry as the calling convention says.
+    pub aligned_stack: bool,
+    pub stack_args: StackArgs,
+    /// Callees that are known: how many bytes of arguments they take from the stack.
+    pub callee_args: BTreeMap<u64, u32>,
+    /// How many times a loop runs in the bounded check that comes after a failed proof.
+    pub unroll: u32,
+    /// Formulas with more nodes are given up.
+    pub max_terms: usize,
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            solver: Solver::default(),
+            total_ms: 60_000,
+            runs: 1500,
+            steps: 4096,
+            seed: 1,
+            outputs: vec![Loc::Reg(2), Loc::Xmm(0)],
+            private_frame: true,
+            aligned_stack: true,
+            stack_args: StackArgs::Compare,
+            callee_args: BTreeMap::new(),
+            unroll: 4,
+            max_terms: 400_000,
+            cancel: None,
+        }
+    }
+}
+
+impl Options {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+}
+
+/// Something that a proof takes for granted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Assumption {
+    /// The original never reaches its own stack frame by an address that it did not compute from the stack pointer.
+    PrivateFrame,
+    /// The stack pointer is aligned at the entry as the calling convention says.
+    AlignedStack,
+    /// Callees follow the calling convention, and do the same when they get the same.
+    Callees,
+    /// These callees take no arguments (or no more than given) from the stack, although the functions differ there.
+    NoStackArgs(Vec<String>),
+    /// The caller does not look at these registers after the return. The functions may differ in them.
+    NotCompared(Vec<Loc>),
+    /// No access to memory faults, and nothing else changes memory meanwhile.
+    Memory,
+}
+
+impl fmt::Display for Assumption {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let list = |l: &[Loc]| l.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        match self {
+            Assumption::PrivateFrame => f.write_str(
+                "no pointer from an argument, from memory or from a call points into the original's own stack frame",
+            ),
+            Assumption::AlignedStack => {
+                f.write_str("the stack pointer is aligned at the entry as the calling convention says")
+            }
+            Assumption::Callees => f.write_str(
+                "callees follow the calling convention and depend only on their arguments and on memory; the return \
+                 address of a call is not looked at",
+            ),
+            Assumption::NoStackArgs(c) => {
+                write!(f, "no arguments on the stack are taken by {}, although they differ there", c.join(", "))
+            }
+            Assumption::NotCompared(l) => write!(f, "the caller does not use {} after the return", list(l)),
+            Assumption::Memory => f.write_str("no access to memory faults, and nothing else writes to it meanwhile"),
+        }
+    }
+}
+
+/// An input on which the functions differ. The reference interpreter has run it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counterexample {
+    pub input: Input,
+    /// How each side ended, the original first.
+    pub ends: [Stop; 2],
+    pub difference: String,
+}
+
+impl Counterexample {
+    /// Runs both functions on the input again. Returns the first difference.
+    pub fn replay(&self, original: &Function, candidate: &Function, options: &Options) -> Option<String> {
+        match concrete::compare([original, candidate], &search::eyes(original, options), &self.input, options.steps) {
+            concrete::Differ::Yes(d) => Some(d.3),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verdict {
+    /// For all inputs, under the assumptions.
+    Proven {
+        assumptions: Vec<Assumption>,
+        certificate: Box<Certificate>,
+    },
+    Refuted(Box<Counterexample>),
+    /// Shown only for a part of the inputs. This is no proof.
+    Bounded {
+        limit: String,
+        why: String,
+    },
+    /// Not known. This is not a yes.
+    Unknown {
+        why: String,
+    },
+}
+
+impl Verdict {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Verdict::Proven { .. } => "proven",
+            Verdict::Refuted(_) => "refuted",
+            Verdict::Bounded { .. } => "bounded",
+            Verdict::Unknown { .. } => "unknown",
+        }
+    }
+
+    pub fn proven(&self) -> bool {
+        matches!(self, Verdict::Proven { .. })
+    }
+}
+
+/// What tier 1 did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tested {
+    /// Inputs on which both sides ended and nobody could tell them apart.
+    pub same: u32,
+    /// Inputs on which at least one side took too many steps.
+    pub unfinished: u32,
+    /// Inputs that do not count, because the original would touch its own frame by a foreign pointer.
+    pub skipped: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Report {
+    pub verdict: Verdict,
+    pub tested: Tested,
+    /// Questions that the solver was asked.
+    pub questions: u32,
+    pub ms: u64,
+}
+
+/// Compares a candidate with the original.
+pub fn check(original: &Function, candidate: &Function, options: &Options) -> Result<Report, Error> {
+    let start = Instant::now();
+    for (f, who) in [(original, "original"), (candidate, "candidate")] {
+        f.check().map_err(|e| Error::Input(format!("the {who} is not a well-formed function: {e}")))?;
+    }
+    if original.abi != candidate.abi {
+        return Err(Error::Input("the two functions have different calling conventions".into()));
+    }
+    let mut s = search::Search::new([original, candidate], options);
+    let verdict = s.decide()?;
+    Ok(Report {
+        verdict,
+        tested: s.tested,
+        questions: s.questions,
+        ms: start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+    })
+}
+
+/// Tier 1 alone: the counterexample, if one of the runs shows a difference.
+pub fn test(
+    original: &Function,
+    candidate: &Function,
+    options: &Options,
+) -> Result<(Tested, Option<Counterexample>), Error> {
+    for f in [original, candidate] {
+        f.check().map_err(Error::Input)?;
+    }
+    if original.abi != candidate.abi {
+        return Err(Error::Input("the two functions have different calling conventions".into()));
+    }
+    let mut s = search::Search::new([original, candidate], options);
+    let c = s.test()?;
+    Ok((s.tested, c))
+}

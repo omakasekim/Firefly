@@ -1,0 +1,934 @@
+//! Looks for a proof, and for a counterexample where there is none.
+//!
+//! Both functions are run side by side on concrete inputs. From these runs come the points at which they meet, and
+//! first guesses of what holds there. The solver then refutes guesses, each time with values that become one more
+//! sample, until all that is left follows from itself (Houdini). In the end the proof is made into questions once
+//! more, by the kernel alone, and every one has to be answered with "impossible".
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Duration;
+
+use firefly_ir::interp::State;
+use firefly_ir::{Function, Loc, Stmt};
+
+use crate::certificate::{self, Certificate, with_results};
+use crate::concrete::{self, Differ, Eyes, Run, Stop};
+use crate::cover::{self, Facts, cyclic, successors};
+use crate::guess::{Place, Sample, sort};
+use crate::kernel::{Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, targets};
+use crate::proof::{Cover, Cut, Edge, Item, Memory, Proof, Side, Site, Value};
+use crate::solver::{Clock, Sat, Solver};
+use crate::term::{Node, T};
+use crate::{Assumption, Counterexample, Error, Input, Options, StackArgs, Tested, Verdict};
+
+pub fn eyes(original: &Function, o: &Options) -> Eyes {
+    Eyes { abi: original.abi, outputs: o.outputs.clone(), callee_args: o.callee_args.clone() }
+}
+
+pub struct Search<'a> {
+    f: [&'a Function; 2],
+    o: &'a Options,
+    eyes: Eyes,
+    clock: Clock,
+    pub tested: Tested,
+    pub questions: u32,
+    /// Questions that were answered with "impossible".
+    settled: HashSet<String>,
+    /// Inputs whose runs take different ways.
+    inputs: Vec<Input>,
+    /// Differences that depend on undefined values.
+    pub witness: Option<String>,
+}
+
+/// How an attempt ended.
+enum Attempt {
+    Proven(Verdict),
+    Refuted(Box<Counterexample>),
+    /// The frame cannot be modelled like this.
+    Frame(String),
+    Stuck(String),
+}
+
+/// More rounds of weakening than this mean that something is wrong with the approach.
+const ROUNDS: usize = 600;
+const TRACES: usize = 48;
+/// So many visits to cuts are looked at in one run.
+const VISITS: usize = 64;
+
+/// Two traces up to their cuts: the nodes, and the states there.
+type Trace = Vec<(usize, State)>;
+
+impl<'a> Search<'a> {
+    pub fn new(f: [&'a Function; 2], o: &'a Options) -> Search<'a> {
+        Search {
+            f,
+            o,
+            eyes: eyes(f[0], o),
+            clock: Clock::new(o.total_ms),
+            tested: Tested::default(),
+            questions: 0,
+            settled: HashSet::new(),
+            inputs: vec![],
+            witness: None,
+        }
+    }
+
+    fn alive(&self) -> Result<bool, Error> {
+        if self.o.cancelled() { Err(Error::Cancelled) } else { Ok(!self.clock.over()) }
+    }
+
+    fn solver(&self) -> Solver {
+        let left = self.clock.left().max(Duration::from_millis(50)).as_millis();
+        let ms = u64::try_from(left).unwrap_or(u64::MAX).min(self.o.solver.timeout_ms);
+        Solver { timeout_ms: ms, ..self.o.solver.clone() }
+    }
+
+    fn ask(&mut self, text: &str) -> Result<Sat, Error> {
+        if self.settled.contains(text) {
+            return Ok(Sat::No);
+        }
+        if !self.alive()? {
+            return Ok(Sat::Unknown);
+        }
+        self.questions += 1;
+        let a = self.solver().check(text)?;
+        if a == Sat::No {
+            self.settled.insert(text.into());
+        }
+        Ok(a)
+    }
+
+    fn model(&mut self, text: &str, terms: &[String]) -> Result<Option<HashMap<String, u128>>, Error> {
+        if !self.alive()? {
+            return Ok(None);
+        }
+        self.questions += 1;
+        let (sat, values) = self.solver().model(text, terms)?;
+        Ok((sat == Sat::Yes).then_some(values))
+    }
+
+    /// Runs both sides on one input. `Some` is a difference that counts.
+    fn try_input(&mut self, input: &Input) -> Option<Box<Counterexample>> {
+        match concrete::compare(self.f, &self.eyes, input, self.o.steps) {
+            Differ::No => None,
+            Differ::Perhaps(d) => {
+                self.witness.get_or_insert(d);
+                None
+            }
+            Differ::Yes(d) => {
+                let (mut input, a, b, difference) = *d;
+                if self.o.private_frame && concrete::meets_frame(self.f[0], &mut input, self.o.steps) {
+                    self.tested.skipped += 1;
+                    return None;
+                }
+                Some(Box::new(Counterexample { input, ends: [a.stop, b.stop], difference }))
+            }
+        }
+    }
+
+    pub fn test(&mut self) -> Result<Option<Counterexample>, Error> {
+        let words = concrete::dictionary(self.f);
+        let mut ways: HashSet<[Vec<usize>; 2]> = HashSet::new();
+        for n in 0..self.o.runs {
+            if !self.alive()? {
+                break;
+            }
+            let mut input = concrete::input(self.o.seed, n.into(), &words, self.o.aligned_stack);
+            let skipped = self.tested.skipped;
+            if let Some(c) = self.try_input(&input) {
+                return Ok(Some(*c));
+            }
+            if self.tested.skipped > skipped {
+                continue;
+            }
+            let mut seen = [BTreeSet::new(), BTreeSet::new()];
+            let [x, y] = &mut seen;
+            let watch = |s: &mut BTreeSet<usize>, b| {
+                s.insert(b);
+                true
+            };
+            let a = concrete::run(self.f[0], 0, &mut input, None, self.o.steps, |b, _| watch(x, b));
+            let b = concrete::run(self.f[1], 1, &mut input, Some(&a.calls), self.o.steps, |b, _| watch(y, b));
+            if a.stop == Stop::Limit || b.stop == Stop::Limit {
+                self.tested.unfinished += 1;
+                continue;
+            }
+            self.tested.same += 1;
+            let new = ways.len() < 200 && ways.insert(seen.map(|s| s.into_iter().collect()));
+            if new || self.inputs.len() < TRACES {
+                self.inputs.push(input);
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn decide(&mut self) -> Result<Verdict, Error> {
+        if let Some(c) = self.test()? {
+            return Ok(Verdict::Refuted(Box::new(c)));
+        }
+        let (Some(a), Some(b)) = (cover::facts(self.f[0]), cover::facts(self.f[1])) else {
+            return Ok(Verdict::Unknown { why: "the functions are too large".into() });
+        };
+        let facts = [a, b];
+        let mut plans = vec![[facts[0].plain.clone(), facts[1].plain.clone()]];
+        for n in 0..facts[0].finer.len().max(facts[1].finer.len()) {
+            let of = |f: &Facts| f.finer.get(n).or(f.finer.last()).unwrap_or(&f.plain).clone();
+            let plan = [of(&facts[0]), of(&facts[1])];
+            if !plans.contains(&plan) {
+                plans.push(plan);
+            }
+        }
+        let mut models = vec![Memory::Split, Memory::Private, Memory::Flat];
+        if !self.o.private_frame {
+            models = vec![Memory::Flat];
+        }
+        let mut why = String::new();
+        for covers in &plans {
+            let mut first = true;
+            for memory in models.iter().copied() {
+                match self.attempt(&facts, covers, memory)? {
+                    Attempt::Proven(v) => return Ok(v),
+                    Attempt::Refuted(c) => return Ok(Verdict::Refuted(c)),
+                    Attempt::Frame(w) => {
+                        if first {
+                            why = w;
+                        }
+                    }
+                    Attempt::Stuck(w) => {
+                        why = w;
+                        break;
+                    }
+                }
+                first = false;
+            }
+            if self.clock.over() {
+                why = format!("out of time; last: {why}");
+                break;
+            }
+        }
+        if let Some(w) = &self.witness {
+            why = format!("the functions differ for some undefined values ({w}); {why}");
+        }
+        Ok(Verdict::Unknown { why })
+    }
+
+    /// The nodes that the runs of both sides pass, for one input.
+    fn trace(&self, covers: &[Cover; 2], input: &Input, keep: Option<&[BTreeSet<usize>; 2]>) -> [Trace; 2] {
+        let mut input = input.clone();
+        let sp = input.sp();
+        let mut out = [vec![], vec![]];
+        let mut calls: Option<Run> = None;
+        for s in Side::BOTH {
+            let i = s as usize;
+            let (cover, trace) = (&covers[i], &mut out[i]);
+            let mut at: Option<usize> = None;
+            let r = concrete::run(
+                self.f[i],
+                i,
+                &mut input,
+                calls.as_ref().map(|r| r.calls.as_slice()),
+                self.o.steps,
+                |b, state| {
+                    let next = match at {
+                        None => Some(0),
+                        Some(n) => cover.nodes[n]
+                            .next
+                            .iter()
+                            .filter_map(|e| way(e, state, sp))
+                            .find(|m| cover.nodes[*m].block == b),
+                    };
+                    let Some(n) = next else { return false };
+                    at = Some(n);
+                    match keep {
+                        None => trace.push((n, State::default())),
+                        Some(k) if k[i].contains(&n) && trace.len() < VISITS => trace.push((n, state.clone())),
+                        Some(_) => {}
+                    }
+                    true
+                },
+            );
+            calls = Some(r);
+        }
+        out
+    }
+
+    /// Chooses the points at which the sides meet.
+    fn align(&self, covers: &[Cover; 2]) -> Result<Meeting, String> {
+        let next = [successors(&covers[0]), successors(&covers[1])];
+        let traces: Vec<[Vec<usize>; 2]> = self
+            .inputs
+            .iter()
+            .take(TRACES * 2)
+            .map(|i| self.trace(covers, i, None).map(|t| t.into_iter().map(|x| x.0).collect()))
+            .collect();
+        let is_call = |s: usize, n: usize| {
+            let b = &self.f[s].blocks[covers[s].nodes[n].block];
+            matches!(b.term, Some(firefly_ir::Term::Call(..)))
+        };
+        let mut calls: BTreeSet<[usize; 2]> = BTreeSet::new();
+        let mut cuts: [BTreeSet<usize>; 2] = Default::default();
+        for s in [0, 1] {
+            for (n, node) in covers[s].nodes.iter().enumerate() {
+                if is_call(s, n) {
+                    node.next.iter().for_each(|e| {
+                        targets(e, &mut |t| {
+                            cuts[s].insert(t);
+                        })
+                    });
+                }
+            }
+        }
+        for t in &traces {
+            let of = |s: usize| t[s].iter().copied().filter(move |n| is_call(s, *n));
+            calls.extend(of(0).zip(of(1)).map(|(a, b)| [a, b]));
+        }
+        // A visit vector: how often each run comes to a node.
+        let count = |s: usize, inside: &BTreeSet<usize>| {
+            let mut m: BTreeMap<usize, Vec<u32>> = inside.iter().map(|n| (*n, vec![0; traces.len()])).collect();
+            for (k, t) in traces.iter().enumerate() {
+                for n in &t[s] {
+                    if let Some(v) = m.get_mut(n) {
+                        v[k] += 1;
+                    }
+                }
+            }
+            m
+        };
+        let mut chosen: BTreeSet<[usize; 2]> = BTreeSet::new();
+        loop {
+            let (in0, heads0) = cyclic(&next[0], &cuts[0]);
+            let (in1, heads1) = cyclic(&next[1], &cuts[1]);
+            if in0.is_empty() && in1.is_empty() {
+                break;
+            }
+            if in0.is_empty() || in1.is_empty() {
+                let who = if in0.is_empty() { "the candidate" } else { "the original" };
+                return Err(format!("{who} has a loop that the other side has not"));
+            }
+            let (c0, c1) = (count(0, &in0), count(1, &in1));
+            let mut by: HashMap<&Vec<u32>, Vec<usize>> = HashMap::new();
+            for (n, v) in &c1 {
+                by.entry(v).or_default().push(*n);
+            }
+            let mut pairs = vec![];
+            for (a, v) in &c0 {
+                let visited = v.iter().any(|x| *x > 0);
+                for b in by.get(v).into_iter().flatten() {
+                    let kind = |s: usize, n: usize| next[s][n].len();
+                    let score = 8 * i32::from(visited)
+                        + 4 * i32::from(heads0.contains(a))
+                        + 4 * i32::from(heads1.contains(b))
+                        + i32::from(kind(0, *a) == kind(1, *b));
+                    pairs.push((-score, *a, *b));
+                }
+            }
+            pairs.sort_unstable();
+            let fits = |a: usize, b: usize| {
+                let with = [(0, a), (1, b)].map(|(s, n)| {
+                    let mut c = cuts[s].clone();
+                    c.insert(n);
+                    c
+                });
+                traces.iter().all(|t| {
+                    let of = |s: usize| t[s].iter().copied().filter(|n| with[s].contains(n)).collect::<Vec<_>>();
+                    let (x, y) = (of(0), of(1));
+                    x.len() == y.len() && x.iter().zip(&y).all(|(x, y)| (*x == a) == (*y == b))
+                })
+            };
+            match pairs.iter().take(2000).find(|(_, a, b)| fits(*a, *b)) {
+                Some((_, a, b)) => {
+                    cuts[0].insert(*a);
+                    cuts[1].insert(*b);
+                    chosen.insert([*a, *b]);
+                }
+                None => return Err("the loops of the two functions do not run in step".into()),
+            }
+        }
+        let mut meet: BTreeSet<[usize; 2]> = chosen;
+        for t in &traces {
+            let of = |s: usize| t[s].iter().skip(1).copied().filter(|n| cuts[s].contains(n)).collect::<Vec<_>>();
+            let (x, y) = (of(0), of(1));
+            if x.len() != y.len() {
+                return Err("the two functions do not go the same way through their loops and calls".into());
+            }
+            meet.extend(x.into_iter().zip(y).map(|(a, b)| [a, b]));
+        }
+        meet.remove(&[0, 0]);
+        Ok(Meeting { cuts: meet.into_iter().collect(), calls: calls.into_iter().collect() })
+    }
+
+    /// Undefined values that are used afterwards, paired in the order of the nodes.
+    fn undefined(&self, covers: &[Cover; 2], facts: &[Facts; 2]) -> Vec<(Site, Site)> {
+        let sites = [0, 1].map(|s: usize| {
+            let mut by: BTreeMap<Loc, Vec<Site>> = BTreeMap::new();
+            for (n, node) in covers[s].nodes.iter().enumerate() {
+                let b = &self.f[s].blocks[node.block];
+                for (k, st) in b.stmts.iter().enumerate() {
+                    if let Stmt::Havoc(l) = st
+                        && used(self.f[s], node.block, k, *l, &facts[s])
+                    {
+                        by.entry(*l).or_default().push((n, k));
+                    }
+                }
+            }
+            by
+        });
+        sites[0].iter().flat_map(|(l, a)| a.iter().copied().zip(sites[1].get(l).cloned().unwrap_or_default())).collect()
+    }
+
+    fn attempt(&mut self, facts: &[Facts; 2], covers: &[Cover; 2], memory: Memory) -> Result<Attempt, Error> {
+        let meeting = match self.align(covers) {
+            Ok(m) => m,
+            Err(e) => return Ok(Attempt::Stuck(e)),
+        };
+        let mut w = Work {
+            facts,
+            compared: Side::BOTH.iter().flat_map(|s| facts[*s as usize].compared.iter().map(|i| (*s, *i))).collect(),
+            numbers: facts.iter().flat_map(|f| f.numbers.iter().copied()).collect(),
+            covers,
+            memory,
+            places: vec![Place { at: [0, 0], ..Place::default() }],
+            calls: meeting.calls.iter().map(|c| (*c, self.known_args(covers, *c))).collect(),
+            havoc: self.undefined(covers, facts),
+            written: [0, 1].map(|s: usize| facts[s].written.clone()),
+            states: vec![vec![]],
+        };
+        for at in meeting.cuts {
+            w.add_place(at);
+        }
+        let keep = [0, 1].map(|s: usize| w.places[1..].iter().map(|p| p.at[s]).collect::<BTreeSet<_>>());
+        if w.places.len() > 1 {
+            for input in self.inputs.iter().take(TRACES * 2) {
+                let sp = input.sp();
+                let [a, b] = self.trace(covers, input, Some(&keep));
+                for ((n, s), (m, t)) in a.into_iter().zip(b) {
+                    if let Some(p) = w.places.iter().position(|p| p.at == [n, m])
+                        && w.states[p].len() < 300
+                    {
+                        w.states[p].push((sp, s, t));
+                    }
+                }
+            }
+        }
+        for p in 1..w.places.len() {
+            w.open_differing(p);
+            w.sample(p);
+        }
+        self.weaken(w)
+    }
+
+    fn known_args(&self, covers: &[Cover; 2], call: [usize; 2]) -> Option<u32> {
+        let b = covers[0].nodes[call[0]].block;
+        match &self.f[0].blocks[b].term {
+            Some(firefly_ir::Term::Call(firefly_ir::Expr::Const(_, a), _)) => {
+                self.o.callee_args.get(&(*a as u64)).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes away what does not hold until the rest follows from itself.
+    fn weaken(&mut self, mut w: Work) -> Result<Attempt, Error> {
+        let mut done: HashSet<String> = HashSet::new();
+        for _ in 0..ROUNDS {
+            if !self.alive()? {
+                return Ok(Attempt::Stuck("out of time".into()));
+            }
+            let proof = w.proof(self.o);
+            if let Err(e) = crate::kernel::check_shape(self.f, &proof) {
+                return Ok(Attempt::Stuck(e.to_string()));
+            }
+            let mut changed = false;
+            for cut in 0..proof.cuts.len() {
+                let key = format!("{cut} {:?}", proof.cuts);
+                if done.contains(&key) {
+                    continue;
+                }
+                let mut k = Kernel::new(self.f, &proof, self.o.max_terms);
+                let obligations = match k.obligations(cut) {
+                    Ok(o) => o,
+                    Err(Refusal::Frame(s)) => return Ok(Attempt::Frame(s)),
+                    Err(Refusal::Taint(c, t)) => {
+                        if !w.taint(c, t, &proof) {
+                            return Ok(Attempt::Stuck("the taint of a value cannot be followed".into()));
+                        }
+                        changed = true;
+                        break;
+                    }
+                    Err(Refusal::Unwritten(s, off, n)) => {
+                        w.written[s as usize].push((off, n));
+                        changed = true;
+                        break;
+                    }
+                    Err(e) => return Ok(Attempt::Stuck(e.to_string())),
+                };
+                for o in obligations.iter().filter(|o| !matches!(o.to, To::Extra(_))) {
+                    match self.settle(&mut k, cut, o, &mut w)? {
+                        Step::Holds => {}
+                        Step::Weaker => changed = true,
+                        Step::Refuted(c) => return Ok(Attempt::Refuted(c)),
+                        Step::Stuck(s) => return Ok(Attempt::Stuck(s)),
+                    }
+                }
+                if changed {
+                    // What was found may have made other relations weaker, this one included.
+                    break;
+                }
+                done.insert(key);
+            }
+            if !changed {
+                return self.finish(proof);
+            }
+        }
+        Ok(Attempt::Stuck("no invariant was found".into()))
+    }
+
+    fn settle(&mut self, k: &mut Kernel, cut: usize, o: &Obligation, w: &mut Work) -> Result<Step, Error> {
+        let all: Vec<&Goal> = o.goals.iter().collect();
+        match self.ask(&k.question(o, &all, false, &[]))? {
+            Sat::No => Ok(Step::Holds),
+            Sat::Yes => self.violated(k, cut, o, &all, w),
+            Sat::Unknown => {
+                // One hard goal hides the others.
+                let mut weaker = false;
+                for g in &all {
+                    let one = [*g];
+                    match self.ask(&k.question(o, &one, false, &[]))? {
+                        Sat::No => {}
+                        Sat::Yes => match self.violated(k, cut, o, &one, w)? {
+                            Step::Holds => {}
+                            Step::Weaker => weaker = true,
+                            s => return Ok(s),
+                        },
+                        Sat::Unknown => match (o.to, g.tag) {
+                            (To::Cut(c), Tag::Def(_) | Tag::Fact(_)) => {
+                                w.ban(c, g.tag, self.o);
+                                weaker = true;
+                            }
+                            _ => {
+                                return Ok(Step::Stuck(format!("the solver finds no answer in time for {}", g.what)));
+                            }
+                        },
+                    }
+                }
+                if weaker || all.len() == 1 {
+                    return Ok(if weaker { Step::Weaker } else { Step::Holds });
+                }
+                // Each goal alone holds, so all do; but the question of the certificate asks for all at once.
+                Ok(Step::Stuck(format!("the solver finds no answer in time for {}", o.what)))
+            }
+        }
+    }
+
+    /// The goals fail for some state in which the relation holds.
+    fn violated(
+        &mut self,
+        k: &mut Kernel,
+        cut: usize,
+        o: &Obligation,
+        goals: &[&Goal],
+        w: &mut Work,
+    ) -> Result<Step, Error> {
+        let mut want: Vec<T> = o.values.clone();
+        want.push(k.t.sp());
+        want.extend(o.goals.iter().map(|g| g.term));
+        want.extend(o.goals.iter().filter_map(|g| g.at));
+        want.extend(o.ways.iter().map(|x| x.1));
+        let names: Vec<String> = want.iter().map(|t| k.t.smt_ref(*t)).collect();
+        // From the entry a violation may be a real one. Then the assumption about the frame has to hold too.
+        if cut == 0
+            && !matches!(o.to, To::Cut(_))
+            && let Some(c) = self.refute(k, o, goals)?
+        {
+            return Ok(Step::Refuted(c));
+        }
+        let text = k.question(o, goals, false, &want);
+        let Some(values) = self.model(&text, &names)? else {
+            return Ok(Step::Stuck(format!("the solver finds no answer in time for {}", o.what)));
+        };
+        let value = |t: T| match k.t.node(t) {
+            Node::Const(_, v) => v,
+            _ => values.get(&k.t.smt_ref(t)).copied().unwrap_or(0),
+        };
+        let failed: Vec<&&Goal> = goals.iter().filter(|g| value(g.term) == 0).collect();
+        let first = failed.first().copied().or(goals.first()).map_or(String::new(), |g| g.what.clone());
+        let sp = value(k.t.sp()) as u64;
+        match o.to {
+            To::Cut(c) => {
+                let mut weaker = false;
+                for g in failed.iter().filter(|g| g.tag == Tag::Must) {
+                    let off = g.at.map(|a| (value(a) as u64).wrapping_sub(sp) as i64);
+                    if !off.is_some_and(|off| w.open(c, off)) {
+                        return Ok(Step::Stuck(format!("{first} is not the same on both sides")));
+                    }
+                    weaker = true;
+                }
+                if weaker {
+                    w.sample(c);
+                    return Ok(Step::Weaker);
+                }
+                let sample = Sample { sp, values: o.values.iter().map(|t| value(*t)).collect() };
+                let fits = w.places[c].items.len() == sample.values.len();
+                if fits && w.places[c].add(sample) {
+                    return Ok(Step::Weaker);
+                }
+                // The sample is known, and yet something fails: take it away by name.
+                for g in &failed {
+                    w.ban(c, g.tag, self.o);
+                }
+                Ok(if failed.is_empty() { Step::Stuck(first) } else { Step::Weaker })
+            }
+            To::Nowhere => {
+                for (m, g) in &o.ways {
+                    if value(*g) == 1 {
+                        match m {
+                            Meet::Cuts(at) if w.places.len() < 400 && !w.places.iter().any(|p| p.at == *at) => {
+                                w.add_place(*at);
+                                return Ok(Step::Weaker);
+                            }
+                            Meet::Calls(at) if w.calls.len() < 400 => {
+                                let args = self.known_args(w.covers, *at);
+                                w.calls.push((*at, args));
+                                return Ok(Step::Weaker);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Step::Stuck(format!("it is not shown that {first}")))
+            }
+            To::Call(c) => {
+                let only_stack = failed.iter().all(|g| matches!(g.tag, Tag::StackArg(_)));
+                if only_stack && !failed.is_empty() && w.calls[c].1.is_none() {
+                    if self.o.stack_args == StackArgs::AssumeNone {
+                        w.calls[c].1 = Some(0);
+                        return Ok(Step::Weaker);
+                    }
+                    return Ok(Step::Stuck(format!("{first}: it is not the same, and the callee is not known")));
+                }
+                Ok(Step::Stuck(format!("{first} is not shown to be the same")))
+            }
+            _ => Ok(Step::Stuck(format!("{first} is not shown to be the same"))),
+        }
+    }
+
+    /// Makes an input from a model of a violation on the way from the entry, and runs it.
+    fn refute(
+        &mut self,
+        k: &mut Kernel,
+        o: &Obligation,
+        goals: &[&Goal],
+    ) -> Result<Option<Box<Counterexample>>, Error> {
+        let Some(mem) = k.entry_mem else { return Ok(None) };
+        let mut roots = o.given.clone();
+        roots.extend(goals.iter().map(|g| g.term));
+        roots.extend(&k.assumed);
+        let mut places: BTreeSet<T> = BTreeSet::new();
+        for t in k.t.reachable(&roots) {
+            match k.t.node(t) {
+                Node::Select(_, a) | Node::Store(_, a, _) => {
+                    places.insert(a);
+                }
+                _ => {}
+            }
+        }
+        let bytes: Vec<(T, T)> = places.into_iter().take(1500).map(|a| (a, k.t.select(mem, a, false))).collect();
+        let inputs = k.inputs.clone();
+        let mut want: Vec<T> = inputs.iter().map(|x| x.1).collect();
+        want.extend(bytes.iter().flat_map(|(a, b)| [*a, *b]));
+        let names: Vec<String> = want.iter().map(|t| k.t.smt_ref(*t)).collect();
+        let text = k.question(o, goals, true, &want);
+        let Some(values) = self.model(&text, &names)? else { return Ok(None) };
+        let value = |t: T| match k.t.node(t) {
+            Node::Const(_, v) => v,
+            _ => values.get(&k.t.smt_ref(t)).copied().unwrap_or(0),
+        };
+        let mut memory: BTreeMap<u64, u8> = BTreeMap::new();
+        for (a, b) in &bytes {
+            memory.insert(value(*a) as u64, value(*b) as u8);
+        }
+        for seed in 1..4 {
+            let input = Input {
+                regs: inputs.iter().map(|(l, t)| concrete::Val { loc: *l, value: value(*t) }).collect(),
+                memory: memory.iter().map(|(a, b)| (*a, *b)).collect(),
+                fill: seed,
+                seed,
+                ..Input::default()
+            };
+            if let Some(c) = self.try_input(&input) {
+                return Ok(Some(c));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Everything was shown. Now the kernel makes the questions again, and only what it asks counts.
+    fn finish(&mut self, proof: Proof) -> Result<Attempt, Error> {
+        let made = match certificate::make(self.f, &proof, self.o.max_terms) {
+            Ok(m) => m,
+            Err(e) => return Ok(Attempt::Stuck(e.to_string())),
+        };
+        for q in &made.questions {
+            if self.ask(&q.text)? != Sat::No {
+                return Ok(Attempt::Stuck(format!("not confirmed: {}", q.what)));
+            }
+        }
+        let mut different = BTreeSet::new();
+        for (l, q) in &made.extras {
+            if !different.contains(l) && self.ask(&q.text)? != Sat::No {
+                different.insert(*l);
+            }
+        }
+        let also_same: Vec<Loc> = crate::kernel::extras()
+            .into_iter()
+            .filter(|l| !proof.outputs.contains(l) && !different.contains(l))
+            .collect();
+        let mut questions = made.questions;
+        questions.extend(made.extras.into_iter().filter(|(l, _)| also_same.contains(l)).map(|e| e.1));
+        let assumptions: Vec<Assumption> = with_results(made.assumptions, &proof, &also_same);
+        let certificate = Certificate {
+            version: 1,
+            original: self.f[0].to_string(),
+            candidate: self.f[1].to_string(),
+            proof,
+            also_same,
+            questions,
+            solver: self.o.solver.version()?,
+            max_terms: self.o.max_terms,
+        };
+        Ok(Attempt::Proven(Verdict::Proven { assumptions, certificate: Box::new(certificate) }))
+    }
+}
+
+enum Step {
+    Holds,
+    Weaker,
+    Refuted(Box<Counterexample>),
+    Stuck(String),
+}
+
+struct Meeting {
+    cuts: Vec<[usize; 2]>,
+    calls: Vec<[usize; 2]>,
+}
+
+/// Where an edge leads in a state.
+fn way(e: &Edge, s: &State, sp: u64) -> Option<usize> {
+    let mut e = e;
+    loop {
+        match e {
+            Edge::Never => return None,
+            Edge::To(n) => return Some(*n),
+            Edge::By(i, cases, rest) => {
+                let v = item(s, sp, *i);
+                match cases.iter().find(|c| c.value == v) {
+                    Some(c) => return Some(c.to),
+                    None => e = rest,
+                }
+            }
+        }
+    }
+}
+
+fn item(s: &State, sp: u64, i: Item) -> u128 {
+    match i {
+        Item::Loc(l) => s.get(l),
+        Item::Slot(off, n) => s.load(sp.wrapping_add(off as u64), n),
+    }
+}
+
+/// Whether the value that a statement gives to a location is read.
+fn used(f: &Function, b: usize, at: usize, l: Loc, facts: &Facts) -> bool {
+    let block = &f.blocks[b];
+    let reads = |e: &firefly_ir::Expr| {
+        let mut yes = false;
+        e.visit(&mut |e| yes |= *e == firefly_ir::Expr::Loc(l));
+        yes
+    };
+    for s in &block.stmts[at + 1..] {
+        match s {
+            Stmt::Set(m, e) => {
+                if reads(e) {
+                    return true;
+                }
+                if *m == l {
+                    return false;
+                }
+            }
+            Stmt::Store { addr, value, .. } => {
+                if reads(addr) || reads(value) {
+                    return true;
+                }
+            }
+            Stmt::Havoc(m) => {
+                if *m == l {
+                    return false;
+                }
+            }
+        }
+    }
+    use firefly_ir::Term::{Call, Goto, If, Ret, Switch, Trap};
+    match &block.term {
+        Some(If(e, ..) | Switch(e, ..) | Call(e, _) | Ret(e)) if reads(e) => true,
+        Some(Ret(_)) => !matches!(l, Loc::Tmp(..)),
+        Some(t @ (Goto(_) | If(..) | Switch(..) | Call(..))) => {
+            t.targets().iter().any(|t| facts.live[*t].contains(&Item::Loc(l)))
+        }
+        Some(Trap(_)) | None => false,
+    }
+}
+
+/// The state of one attempt.
+struct Work<'a> {
+    facts: &'a [Facts; 2],
+    compared: BTreeSet<(Side, Item)>,
+    numbers: BTreeSet<u128>,
+    covers: &'a [Cover; 2],
+    memory: Memory,
+    places: Vec<Place>,
+    calls: Vec<([usize; 2], Option<u32>)>,
+    havoc: Vec<(Site, Site)>,
+    written: [Vec<(i64, u8)>; 2],
+    /// The states that the runs had at each place: the entry stack pointer and both sides.
+    states: Vec<Vec<(u64, State, State)>>,
+}
+
+impl Work<'_> {
+    fn add_place(&mut self, at: [usize; 2]) {
+        let mut items = vec![];
+        for s in Side::BOTH {
+            let b = self.covers[s as usize].nodes[at[s as usize]].block;
+            for i in &self.facts[s as usize].live[b] {
+                // In one memory, what is not listed is the same on both sides.
+                if self.memory == Memory::Split || matches!(i, Item::Loc(_)) {
+                    items.push((s, *i));
+                }
+            }
+        }
+        sort(&mut items);
+        self.places.push(Place { at, items, ..Place::default() });
+        self.states.push(vec![]);
+    }
+
+    /// Lists the pieces of the frame in which the runs differ.
+    fn open_differing(&mut self, p: usize) {
+        if self.memory == Memory::Split {
+            return;
+        }
+        let mut offs = BTreeSet::new();
+        for f in self.facts {
+            for (off, n) in &f.pieces {
+                for k in 0..i64::from(*n) {
+                    let differs = |(sp, a, b): &(u64, State, State)| {
+                        let at = sp.wrapping_add((off + k) as u64);
+                        a.byte(at) != b.byte(at)
+                    };
+                    if self.states[p].iter().any(differs) {
+                        offs.insert(off + k);
+                    }
+                }
+            }
+        }
+        for off in offs {
+            self.open(p, off);
+        }
+    }
+
+    /// Lets the sides differ in the pieces of the frame around an offset.
+    fn open(&mut self, p: usize, off: i64) -> bool {
+        if self.memory == Memory::Split || p == 0 {
+            return false;
+        }
+        let mut new = false;
+        for s in Side::BOTH {
+            let f = &self.facts[s as usize];
+            let Some((o, n)) = f.pieces.iter().find(|(o, n)| (*o..*o + i64::from(*n)).contains(&off)) else {
+                continue;
+            };
+            let item = (s, Item::Slot(*o, *n));
+            let place = &mut self.places[p];
+            if !place.items.contains(&item) {
+                place.items.push(item);
+                let b = self.covers[s as usize].nodes[place.at[s as usize]].block;
+                if !f.live[b].contains(&item.1) {
+                    place.idle.insert(item);
+                }
+                new = true;
+            }
+        }
+        sort(&mut self.places[p].items);
+        new
+    }
+
+    /// Takes the samples of a place from the runs again.
+    fn sample(&mut self, p: usize) {
+        let place = &mut self.places[p];
+        place.samples.clear();
+        for (sp, a, b) in &self.states[p] {
+            let of = |(s, i): &(Side, Item)| item(if *s == Side::Original { a } else { b }, *sp, *i);
+            let values = place.items.iter().map(of).collect();
+            place.add(Sample { sp: *sp, values });
+        }
+    }
+
+    fn proof(&self, o: &Options) -> Proof {
+        let mut outputs = o.outputs.clone();
+        outputs.sort_unstable();
+        outputs.dedup();
+        Proof {
+            memory: self.memory,
+            aligned: o.aligned_stack,
+            covers: self.covers.clone(),
+            cuts: self
+                .places
+                .iter()
+                .map(|p| Cut { at: p.at, relation: p.relation(&self.compared, &self.numbers) })
+                .collect(),
+            calls: self.calls.clone(),
+            havoc: self.havoc.clone(),
+            outputs,
+            written: self.written.clone(),
+        }
+    }
+
+    /// Admits that a value depends on the stack pointer.
+    fn taint(&mut self, cut: usize, t: Tainted, proof: &Proof) -> bool {
+        let place = &mut self.places[cut];
+        match t {
+            Tainted::Frame(s) => !std::mem::replace(&mut place.frame_tainted[s as usize], true),
+            Tainted::Def(n) => {
+                let r = &proof.cuts[cut].relation;
+                let mut todo = vec![(r.defs[n].side, r.defs[n].item)];
+                let mut new = false;
+                // The items that this one is defined by carry it.
+                while let Some(i) = todo.pop() {
+                    match r.defs.iter().find(|d| (d.side, d.item) == i).and_then(|d| d.is.as_ref()) {
+                        None => new |= place.tainted.insert(i),
+                        Some(v) => v.items(&mut |s, i| todo.push((s, i))),
+                    }
+                }
+                new
+            }
+        }
+    }
+
+    fn ban(&mut self, cut: usize, tag: Tag, o: &Options) {
+        let r = self.proof(o).cuts.swap_remove(cut).relation;
+        match tag {
+            Tag::Def(n) => {
+                if let Some(d) = r.defs.get(n)
+                    && let Some(v) = d.is.clone()
+                {
+                    let v: Value = v;
+                    self.places[cut].banned.insert((d.side, d.item, v));
+                }
+            }
+            Tag::Fact(n) => {
+                if let Some(f) = r.facts.get(n) {
+                    self.places[cut].banned_facts.insert(f.to_string());
+                }
+            }
+            Tag::Must | Tag::StackArg(_) => {}
+        }
+    }
+}

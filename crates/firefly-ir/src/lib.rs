@@ -16,6 +16,8 @@ pub mod text;
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 /// The number of bits of a value: 1 to 128.
 pub type Width = u8;
 
@@ -24,7 +26,7 @@ pub const REGS: [&str; 16] =
     ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
 pub const RSP: u8 = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Flag {
     Cf,
     Zf,
@@ -48,7 +50,7 @@ impl Flag {
 }
 
 /// The two segments of x86-64 that have a base: thread-local data, the stack cookie, the TEB.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Seg {
     Fs,
     Gs,
@@ -66,7 +68,7 @@ impl Seg {
 }
 
 /// A place that holds a value between statements.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Loc {
     /// A general register, 64 bits, an index into [`REGS`].
     Reg(u8),
@@ -92,14 +94,14 @@ impl Loc {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnOp {
     Not,
     Neg,
 }
 
 /// Both operands and the result have the same width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinOp {
     Add,
     Sub,
@@ -117,7 +119,7 @@ pub enum BinOp {
 }
 
 /// Both operands have the same width, the result has 1 bit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CmpOp {
     Eq,
     Ne,
@@ -178,7 +180,7 @@ pub enum Term {
     Trap(u8),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Abi {
     /// Linux, macOS, BSD.
     #[default]

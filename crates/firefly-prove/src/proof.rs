@@ -1,0 +1,261 @@
+//! What a proof consists of. The search finds it, the kernel checks it, and a certificate stores it. Nothing in here
+//! is believed: a wrong proof is a proof that the kernel or the solver refuses.
+
+use std::fmt;
+
+use firefly_ir::{BinOp, CmpOp, Loc, Width};
+use serde::{Deserialize, Serialize};
+
+/// The size of the stack area below the stack pointer at the entry that counts as the function's own frame.
+pub const STACK: u64 = 1 << 20;
+
+/// Something of one side that has a value between two blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Item {
+    Loc(Loc),
+    /// So many bytes of the frame, at this distance from the stack pointer at the entry.
+    Slot(i64, u8),
+}
+
+impl Item {
+    pub fn width(self) -> Width {
+        match self {
+            Item::Loc(l) => l.width(),
+            Item::Slot(_, n) => n * 8,
+        }
+    }
+}
+
+impl fmt::Display for Item {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Item::Loc(l) => write!(f, "{l}"),
+            Item::Slot(off, n) if *off < 0 => write!(f, "mem{}[sp - {:#x}]", u16::from(*n) * 8, off.unsigned_abs()),
+            Item::Slot(off, n) => write!(f, "mem{}[sp + {off:#x}]", u16::from(*n) * 8),
+        }
+    }
+}
+
+/// The original, or the candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Side {
+    Original,
+    Candidate,
+}
+
+impl Side {
+    pub const BOTH: [Side; 2] = [Side::Original, Side::Candidate];
+}
+
+/// A value in terms of the items of both sides.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Value {
+    Const(Width, #[serde(with = "hex")] u128),
+    /// The stack pointer at the entry plus an offset.
+    Sp(i64),
+    Item(Side, Item),
+    Bin(Op, Box<Value>, Box<Value>),
+    Zext(Width, Box<Value>),
+    Sext(Width, Box<Value>),
+    Extract(u8, u8, Box<Value>),
+}
+
+/// [`BinOp`] with an order, so that values can be sorted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Op {
+    Add,
+    Mul,
+    Xor,
+}
+
+impl Op {
+    pub fn bin(self) -> BinOp {
+        match self {
+            Op::Add => BinOp::Add,
+            Op::Mul => BinOp::Mul,
+            Op::Xor => BinOp::Xor,
+        }
+    }
+}
+
+impl Value {
+    pub fn bin(op: Op, a: Value, b: Value) -> Value {
+        Value::Bin(op, Box::new(a), Box::new(b))
+    }
+
+    /// The width, if the parts fit together.
+    pub fn width(&self) -> Option<Width> {
+        match self {
+            Value::Const(w, v) => (1..=128).contains(w).then_some(*w).filter(|w| *v & !firefly_ir::mask(*w) == 0),
+            Value::Sp(_) => Some(64),
+            Value::Item(_, i) => Some(i.width()),
+            Value::Bin(_, a, b) => a.width().filter(|w| b.width() == Some(*w)),
+            Value::Zext(w, a) | Value::Sext(w, a) => a.width().filter(|x| x <= w && *w <= 128).map(|_| *w),
+            Value::Extract(h, l, a) => a.width().filter(|w| l <= h && h < w).map(|_| h - l + 1),
+        }
+    }
+
+    pub fn items(&self, f: &mut impl FnMut(Side, Item)) {
+        match self {
+            Value::Const(..) | Value::Sp(_) => {}
+            Value::Item(s, i) => f(*s, *i),
+            Value::Bin(_, a, b) => {
+                a.items(f);
+                b.items(f);
+            }
+            Value::Zext(_, a) | Value::Sext(_, a) | Value::Extract(_, _, a) => a.items(f),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Value::Const(_, v) => write!(f, "{v:#x}"),
+            Value::Sp(o) if *o < 0 => write!(f, "sp - {:#x}", o.unsigned_abs()),
+            Value::Sp(o) => write!(f, "sp + {o:#x}"),
+            Value::Item(Side::Original, i) => write!(f, "{i}"),
+            Value::Item(Side::Candidate, i) => write!(f, "{i}'"),
+            Value::Bin(op, a, b) => {
+                let op = match op {
+                    Op::Add => "+",
+                    Op::Mul => "*",
+                    Op::Xor => "^",
+                };
+                write!(f, "({a} {op} {b})")
+            }
+            Value::Zext(w, a) => write!(f, "zx{w}({a})"),
+            Value::Sext(w, a) => write!(f, "sx{w}({a})"),
+            Value::Extract(h, l, a) => write!(f, "{a}[{h}:{l}]"),
+        }
+    }
+}
+
+/// What is known about one item at a cut. A value may use only items that stand before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Def {
+    pub side: Side,
+    pub item: Item,
+    /// Nothing means that any value is possible.
+    pub is: Option<Value>,
+    /// It may have been computed from the stack pointer.
+    pub tainted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fact(pub CmpOp, pub Value, pub Value);
+
+impl fmt::Display for Fact {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let op = match self.0 {
+            CmpOp::Eq => "==",
+            CmpOp::Ne => "!=",
+            CmpOp::Ult => "<u",
+            CmpOp::Ule => "<=u",
+            CmpOp::Slt => "<s",
+            CmpOp::Sle => "<=s",
+        };
+        write!(f, "{} {op} {}", self.1, self.2)
+    }
+}
+
+/// What holds whenever both sides are at a cut. Beside what is listed, all memory is the same on both sides, but for
+/// the frame: with [`Memory::Split`] nothing is known of a byte of the frame that is not in a listed slot; else only
+/// listed slots may differ.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Relation {
+    pub defs: Vec<Def>,
+    pub facts: Vec<Fact>,
+    /// Whether the frame of a side may hold a value that was computed from the stack pointer.
+    pub frame_tainted: [bool; 2],
+}
+
+/// How the frame is told apart from other memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Memory {
+    /// The frame is only used at constant distances from the entry stack pointer, and its address never leaves the
+    /// function: each byte is a variable of its own. Assumes that other addresses do not point into the frame.
+    Split,
+    /// One memory; addresses that were computed from the stack pointer may be anything. The frame's address never
+    /// leaves the function. The same assumption.
+    Private,
+    /// One memory and no assumption.
+    Flat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Case {
+    #[serde(with = "hex")]
+    pub value: u128,
+    pub to: usize,
+}
+
+/// A node of a [`Cover`]: one copy of a block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    pub block: usize,
+    /// One for each target of the block's end, in the order of [`firefly_ir::Term::targets`].
+    pub next: Vec<Edge>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Edge {
+    To(usize),
+    /// Chooses the copy by the value of an item.
+    By(Item, Vec<Case>, Box<Edge>),
+    /// Claimed to be impossible. This has to be proven.
+    Never,
+}
+
+/// The blocks of a function, some of them copied: this unrolls loops and tells the states of a dispatcher apart.
+/// Entered at node 0. As every edge goes to a copy of the block it went to before, a cover does what the function
+/// does, whatever the search thought when it made it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cover {
+    pub nodes: Vec<Node>,
+}
+
+/// A pair of points at which both sides are at the same time, and what holds there. Both are before the first
+/// statement of the node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cut {
+    pub at: [usize; 2],
+    pub relation: Relation,
+}
+
+/// The place of a havoc statement: node of the cover, index of the statement.
+pub type Site = (usize, usize);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proof {
+    pub memory: Memory,
+    /// Whether the entry stack pointer may be taken to be aligned as the calling convention says.
+    pub aligned: bool,
+    pub covers: [Cover; 2],
+    /// The first is the entry.
+    pub cuts: Vec<Cut>,
+    /// Calls that happen at the same time on both sides, as nodes of the covers, and how many bytes of the stack at
+    /// the call are compared as arguments. `None` compares everything the function put there.
+    pub calls: Vec<([usize; 2], Option<u32>)>,
+    /// Undefined values that are the same on both sides.
+    pub havoc: Vec<(Site, Site)>,
+    /// What is compared at a return beside the return address, rax, the preserved registers and memory.
+    pub outputs: Vec<Loc>,
+    /// Bytes of the frame that a side writes at constant distances.
+    pub written: [Vec<(i64, u8)>; 2],
+}
+
+/// 128-bit numbers do not survive every JSON reader, so they are written as text.
+pub mod hex {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(v: &u128, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{v:#x}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        let s = String::deserialize(d)?;
+        let h = s.strip_prefix("0x").ok_or_else(|| D::Error::custom("0x expected"))?;
+        u128::from_str_radix(h, 16).map_err(D::Error::custom)
+    }
+}

@@ -1,0 +1,731 @@
+//! Finds copies of blocks that make a proof easier: the states of a dispatcher and the rounds of a short loop are
+//! told apart by the numbers that some items hold. Also finds out which items matter where.
+//!
+//! All of this only guesses. A cover that is wrong gives a proof that fails.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use firefly_ir::{BinOp, Expr, Flag, Function, Loc, RSP, Stmt, Term, eval, mask};
+
+use crate::kernel::{locs, targets, vector_args};
+use crate::proof::{Case, Cover, Edge, Item, Node, STACK};
+
+/// A value may be one of so many numbers.
+const NUMBERS: usize = 64;
+
+/// What is known of a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Known {
+    /// One of these numbers.
+    Num(BTreeSet<u128>),
+    /// The stack pointer at the entry plus this.
+    Sp(i64),
+    Any,
+}
+
+fn one(v: u128) -> Known {
+    Known::Num(BTreeSet::from([v]))
+}
+
+fn numbers(it: impl Iterator<Item = u128>) -> Known {
+    let mut s = BTreeSet::new();
+    for v in it {
+        s.insert(v);
+        if s.len() > NUMBERS {
+            return Known::Any;
+        }
+    }
+    Known::Num(s)
+}
+
+/// What is known at a point. What is missing is not known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Env {
+    locs: BTreeMap<Loc, Known>,
+    /// For each byte of the frame the value that it is a part of, and which byte of how many.
+    slots: BTreeMap<i64, (Known, u8, u8)>,
+}
+
+impl Env {
+    fn entry(f: &Function) -> Env {
+        let mut e = Env::default();
+        e.locs.insert(Loc::Reg(RSP), Known::Sp(0));
+        for l in locs(f) {
+            if matches!(l, Loc::Tmp(..)) {
+                e.locs.insert(l, one(0));
+            }
+        }
+        e
+    }
+
+    fn set(&mut self, l: Loc, v: Known) {
+        if v == Known::Any {
+            self.locs.remove(&l);
+        } else {
+            self.locs.insert(l, v);
+        }
+    }
+
+    fn load(&self, off: i64, n: u8) -> Known {
+        let Some((v, 0, len)) = self.slots.get(&off).cloned() else { return Known::Any };
+        let all = (0..n).all(|k| self.slots.get(&(off + i64::from(k))).is_some_and(|s| s.0 == v && s.1 == k));
+        match v {
+            _ if !all || n > len => Known::Any,
+            v if n == len => v,
+            Known::Num(s) => numbers(s.into_iter().map(|v| v & mask(n * 8))),
+            _ => Known::Any,
+        }
+    }
+
+    fn store(&mut self, off: i64, n: u8, v: Known) {
+        for k in 0..n {
+            let at = off + i64::from(k);
+            if v == Known::Any {
+                self.slots.remove(&at);
+            } else {
+                self.slots.insert(at, (v.clone(), k, n));
+            }
+        }
+    }
+
+    fn item(&self, i: Item) -> Known {
+        match i {
+            Item::Loc(l) => self.locs.get(&l).cloned().unwrap_or(Known::Any),
+            Item::Slot(off, n) => self.load(off, n),
+        }
+    }
+
+    fn put(&mut self, i: Item, v: Known) {
+        match i {
+            Item::Loc(l) => self.set(l, v),
+            Item::Slot(off, n) => self.store(off, n, v),
+        }
+    }
+
+    /// Takes in what is known on another way here. Returns whether something was lost.
+    fn join(&mut self, o: &Env) -> bool {
+        let mut changed = false;
+        let mut both = |a: &Known, b: Option<&Known>| -> Option<Known> {
+            let new = match (a, b) {
+                (a, Some(b)) if a == b => return Some(a.clone()),
+                (Known::Num(a), Some(Known::Num(b))) => numbers(a.union(b).copied()),
+                _ => Known::Any,
+            };
+            changed |= new != *a;
+            (new != Known::Any).then_some(new)
+        };
+        let locs = self.locs.iter().filter_map(|(l, v)| Some((*l, both(v, o.locs.get(l))?))).collect();
+        let slots = self
+            .slots
+            .iter()
+            .filter_map(|(k, (v, i, n))| {
+                let other = o.slots.get(k).filter(|s| (s.1, s.2) == (*i, *n)).map(|s| &s.0);
+                Some((*k, (both(v, other)?, *i, *n)))
+            })
+            .collect();
+        self.locs = locs;
+        self.slots = slots;
+        changed
+    }
+
+    fn eval(&self, e: &Expr) -> Known {
+        let wide = |e: &Expr| e.width().unwrap_or(64);
+        match e {
+            Expr::Const(_, v) => one(*v),
+            Expr::Loc(l) => self.item(Item::Loc(*l)),
+            Expr::Load(n, a) => match self.eval(a) {
+                Known::Sp(off) => self.load(off, *n),
+                _ => Known::Any,
+            },
+            Expr::Un(op, a) => match self.eval(a) {
+                Known::Num(s) => numbers(s.into_iter().map(|v| eval::un(*op, wide(a), v))),
+                _ => Known::Any,
+            },
+            Expr::Bin(op, a, b) => {
+                let w = wide(a);
+                match (op, self.eval(a), self.eval(b)) {
+                    (_, Known::Num(x), Known::Num(y)) if x.len() * y.len() <= NUMBERS * 4 => {
+                        numbers(x.iter().flat_map(|x| y.iter().map(|y| eval::bin(*op, w, *x, *y))))
+                    }
+                    (BinOp::Add, Known::Sp(o), Known::Num(s)) | (BinOp::Add, Known::Num(s), Known::Sp(o))
+                        if s.len() == 1 =>
+                    {
+                        Known::Sp(s.iter().fold(o, |o, v| o.wrapping_add(*v as u64 as i64)))
+                    }
+                    (BinOp::Sub, Known::Sp(o), Known::Num(s)) if s.len() == 1 => {
+                        Known::Sp(s.iter().fold(o, |o, v| o.wrapping_sub(*v as u64 as i64)))
+                    }
+                    (BinOp::And, Known::Sp(o), Known::Num(s)) | (BinOp::And, Known::Num(s), Known::Sp(o))
+                        if s.len() == 1 && s.iter().all(|m| *m as u64 | 15 == u64::MAX) =>
+                    {
+                        // The entry stack pointer leaves 8 when divided by 16.
+                        let m = s.iter().fold(0, |_, m| *m as u64);
+                        Known::Sp((o.wrapping_add(8) as u64 & m) as i64 - 8)
+                    }
+                    (BinOp::And, Known::Num(s), _) | (BinOp::And, _, Known::Num(s)) if s.iter().eq([&0]) => one(0),
+                    (BinOp::Sub | BinOp::Xor, ..) if a == b => one(0),
+                    _ => Known::Any,
+                }
+            }
+            Expr::Cmp(op, a, b) => match (self.eval(a), self.eval(b)) {
+                (Known::Num(x), Known::Num(y)) if x.len() * y.len() <= NUMBERS * 4 => {
+                    let w = wide(a);
+                    numbers(x.iter().flat_map(|x| y.iter().map(|y| eval::cmp(*op, w, *x, *y).into())))
+                }
+                _ => numbers([0, 1].into_iter()),
+            },
+            Expr::Ite(c, a, b) => match self.eval(c) {
+                Known::Num(s) if s.len() == 1 => self.eval(if s.contains(&1) { a } else { b }),
+                _ => match (self.eval(a), self.eval(b)) {
+                    (Known::Num(x), Known::Num(y)) => numbers(x.union(&y).copied()),
+                    (x, y) if x == y => x,
+                    _ => Known::Any,
+                },
+            },
+            Expr::Zext(_, a) => match self.eval(a) {
+                Known::Num(s) => Known::Num(s),
+                _ => Known::Any,
+            },
+            Expr::Sext(w, a) => match self.eval(a) {
+                Known::Num(s) => numbers(s.into_iter().map(|v| eval::signed(wide(a), v) as u128 & mask(*w))),
+                _ => Known::Any,
+            },
+            Expr::Extract(hi, lo, a) => match self.eval(a) {
+                Known::Num(s) => numbers(s.into_iter().map(|v| v >> lo & mask(hi - lo + 1))),
+                _ => Known::Any,
+            },
+            Expr::Concat(a, b) => match (self.eval(a), self.eval(b)) {
+                (Known::Num(x), Known::Num(y)) if x.len() * y.len() <= NUMBERS * 4 => {
+                    let w = wide(b);
+                    numbers(x.iter().flat_map(|x| y.iter().map(move |y| x << w | y)))
+                }
+                _ => Known::Any,
+            },
+        }
+    }
+
+    fn step(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Set(l, e) => {
+                let v = self.eval(e);
+                self.set(*l, v);
+            }
+            Stmt::Havoc(l) => self.set(*l, if l.width() == 1 { numbers([0, 1].into_iter()) } else { Known::Any }),
+            Stmt::Store { bytes, addr, value } => {
+                if let Known::Sp(off) = self.eval(addr) {
+                    let v = self.eval(value);
+                    self.store(off, *bytes, v);
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, f: &Function) {
+        let rsp = self.item(Item::Loc(Loc::Reg(RSP)));
+        self.locs.retain(|l, _| match l {
+            Loc::Reg(r) => f.abi.preserved().contains(r),
+            Loc::Tmp(..) => true,
+            _ => false,
+        });
+        if let Known::Sp(rsp) = rsp {
+            self.slots.retain(|k, _| *k >= rsp);
+        }
+    }
+
+    /// The targets of a block's end that are possible, by their number.
+    fn ways(&self, t: &Term) -> Vec<usize> {
+        match t {
+            Term::Goto(_) | Term::Call(..) => vec![0],
+            Term::If(c, ..) => match self.eval(c) {
+                Known::Num(s) => [(1, 0), (0, 1)].iter().filter(|(v, _)| s.contains(v)).map(|x| x.1).collect(),
+                _ => vec![0, 1],
+            },
+            Term::Switch(e, cases, _) => match self.eval(e) {
+                Known::Num(s) => {
+                    let of = |v: u128| cases.iter().position(|c| u128::from(c.0) == v).unwrap_or(cases.len());
+                    s.into_iter().map(of).collect::<BTreeSet<_>>().into_iter().collect()
+                }
+                _ => (0..=cases.len()).collect(),
+            },
+            Term::Ret(_) | Term::Trap(_) => vec![],
+        }
+    }
+}
+
+/// The values of the keys, where they are known.
+type Values = Vec<Option<u128>>;
+/// The item by which the ways part, and for each of its values the key.
+type Split = (Option<Item>, Vec<(Option<u128>, Values)>);
+
+/// A cover whose nodes are told apart by the values of `keys`, with what is known at each node. `None` if it would
+/// have more than `limit` nodes.
+fn explore(f: &Function, keys: &[Item], limit: usize) -> Option<(Cover, Vec<Env>)> {
+    type Key = (bool, usize, Values);
+    let mut ids: HashMap<Key, usize> = HashMap::new();
+    let mut nodes: Vec<(Key, Env)> = vec![];
+    let start: Key = (true, 0, vec![None; keys.len()]);
+    ids.insert(start.clone(), 0);
+    nodes.push((start, Env::entry(f)));
+    let mut todo = VecDeque::from([0]);
+    let mut steps = 0;
+    // Where a way out of a node goes: the choices of one item, or a single one.
+    let split = |env: &Env| -> Split {
+        let vals: Vec<Known> = keys.iter().map(|k| env.item(*k)).collect();
+        let single = |v: &Known| match v {
+            Known::Num(s) if s.len() == 1 => s.first().copied(),
+            _ => None,
+        };
+        let base: Vec<Option<u128>> = vals.iter().map(single).collect();
+        for (n, v) in vals.iter().enumerate() {
+            if let Known::Num(s) = v
+                && s.len() > 1
+            {
+                let with = |v: &u128| {
+                    let mut k = base.clone();
+                    k[n] = Some(*v);
+                    (Some(*v), k)
+                };
+                return (Some(keys[n]), s.iter().map(with).collect());
+            }
+        }
+        (None, vec![(None, base)])
+    };
+    let after = |b: usize, env: &Env| {
+        let mut env = env.clone();
+        f.blocks[b].stmts.iter().for_each(|s| env.step(s));
+        env
+    };
+    while let Some(n) = todo.pop_front() {
+        steps += 1;
+        if steps > limit * 64 {
+            return None;
+        }
+        let ((_, b, _), env) = &nodes[n];
+        let b = *b;
+        let mut env = after(b, env);
+        let term = f.blocks[b].term.as_ref()?;
+        let ways = env.ways(term);
+        if matches!(term, Term::Call(..)) {
+            env.call(f);
+        }
+        let targets = term.targets();
+        for w in ways {
+            let (item, choices) = split(&env);
+            for (v, key) in choices {
+                let mut env = env.clone();
+                if let (Some(i), Some(v)) = (item, v) {
+                    env.put(i, one(v));
+                }
+                let key = (false, targets[w], key);
+                let changed = match ids.get(&key) {
+                    Some(m) => nodes[*m].1.join(&env).then_some(*m),
+                    None => {
+                        ids.insert(key.clone(), nodes.len());
+                        nodes.push((key, env));
+                        Some(nodes.len() - 1)
+                    }
+                };
+                if nodes.len() > limit {
+                    return None;
+                }
+                if let Some(m) = changed
+                    && !todo.contains(&m)
+                {
+                    todo.push_back(m);
+                }
+            }
+        }
+    }
+    let mut cover = Cover::default();
+    for ((_, b, _), env) in &nodes {
+        let term = f.blocks[*b].term.as_ref()?;
+        let targets = term.targets();
+        let mut env = after(*b, env);
+        let ways = env.ways(term);
+        if matches!(term, Term::Call(..)) {
+            env.call(f);
+        }
+        let next = (0..targets.len())
+            .map(|w| {
+                if !ways.contains(&w) {
+                    return Edge::Never;
+                }
+                let (item, choices) = split(&env);
+                let id = |k: Vec<Option<u128>>| ids.get(&(false, targets[w], k)).copied();
+                match item {
+                    None => choices.into_iter().next().and_then(|c| id(c.1)).map_or(Edge::Never, Edge::To),
+                    Some(i) => {
+                        let cases =
+                            choices.into_iter().filter_map(|(v, k)| Some(Case { value: v?, to: id(k)? })).collect();
+                        Edge::By(i, cases, Box::new(Edge::Never))
+                    }
+                }
+            })
+            .collect();
+        cover.nodes.push(Node { block: *b, next });
+    }
+    Some((cover, nodes.into_iter().map(|n| n.1).collect()))
+}
+
+/// The successors of each node.
+pub fn successors(c: &Cover) -> Vec<Vec<usize>> {
+    c.nodes
+        .iter()
+        .map(|n| {
+            let mut out = vec![];
+            n.next.iter().for_each(|e| targets(e, &mut |t| out.push(t)));
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+        .collect()
+}
+
+/// The nodes that lie on a cycle which does not pass `without`, and those among them where a cycle is entered.
+pub fn cyclic(next: &[Vec<usize>], without: &BTreeSet<usize>) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    // Tarjan's components, without recursion.
+    let n = next.len();
+    let (mut index, mut low) = (vec![usize::MAX; n], vec![0; n]);
+    let mut on = vec![false; n];
+    let (mut stack, mut count) = (vec![], 0);
+    let (mut inside, mut heads) = (BTreeSet::new(), BTreeSet::new());
+    for root in 0..n {
+        if index[root] != usize::MAX || without.contains(&root) {
+            continue;
+        }
+        let mut work = vec![(root, 0)];
+        while let Some((v, k)) = work.pop() {
+            if k == 0 {
+                index[v] = count;
+                low[v] = count;
+                count += 1;
+                stack.push(v);
+                on[v] = true;
+            }
+            let mut k = k;
+            let mut down = None;
+            while let Some(w) = next[v].get(k) {
+                k += 1;
+                if without.contains(w) {
+                    continue;
+                }
+                if index[*w] == usize::MAX {
+                    down = Some(*w);
+                    break;
+                }
+                if on[*w] {
+                    low[v] = low[v].min(index[*w]);
+                }
+            }
+            if let Some(w) = down {
+                work.push((v, k));
+                work.push((w, 0));
+                continue;
+            }
+            if let Some((p, _)) = work.last() {
+                low[*p] = low[*p].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut part = BTreeSet::new();
+                while let Some(w) = stack.pop() {
+                    on[w] = false;
+                    part.insert(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if part.len() > 1 || next[v].contains(&v) {
+                    // The first of a component that the search met is where the loop is entered.
+                    heads.insert(v);
+                    inside.extend(part);
+                }
+            }
+        }
+    }
+    (inside, heads)
+}
+
+/// The items at the start of a block that an expression at its end depends on.
+fn sources(f: &Function, b: usize, env: &Env, e: &Expr) -> BTreeSet<Item> {
+    // Forward: for each location what it depends on.
+    let mut deps: BTreeMap<Item, BTreeSet<Item>> = BTreeMap::new();
+    let mut env = env.clone();
+    fn of(e: &Expr, env: &Env, deps: &BTreeMap<Item, BTreeSet<Item>>) -> BTreeSet<Item> {
+        let mut out = BTreeSet::new();
+        let mut see = |i: Item| match deps.get(&i) {
+            Some(d) => out.extend(d.iter().copied()),
+            None => {
+                out.insert(i);
+            }
+        };
+        e.visit(&mut |e| match e {
+            Expr::Loc(l) => see(Item::Loc(*l)),
+            Expr::Load(n, a) => {
+                if let Known::Sp(off) = env.eval(a) {
+                    see(Item::Slot(off, *n));
+                }
+            }
+            _ => {}
+        });
+        out
+    }
+    for s in &f.blocks[b].stmts {
+        match s {
+            Stmt::Set(l, e) => {
+                let d = of(e, &env, &deps);
+                deps.insert(Item::Loc(*l), d);
+            }
+            Stmt::Havoc(l) => {
+                deps.insert(Item::Loc(*l), BTreeSet::new());
+            }
+            Stmt::Store { bytes, addr, value } => {
+                if let Known::Sp(off) = env.eval(addr) {
+                    let d = of(value, &env, &deps);
+                    deps.insert(Item::Slot(off, *bytes), d);
+                }
+            }
+        }
+        env.step(s);
+    }
+    of(e, &env, &deps)
+}
+
+/// What the search knows of one function before it starts.
+pub struct Facts {
+    /// The cover without copies (but for the entry).
+    pub plain: Cover,
+    /// Covers that tell more apart, from the simplest on.
+    pub finer: Vec<Cover>,
+    /// For each block the items that are used later.
+    pub live: Vec<BTreeSet<Item>>,
+    /// The frame, cut into the pieces in which it is used, and the bytes that are written.
+    pub written: Vec<(i64, u8)>,
+    pub pieces: BTreeSet<(i64, u8)>,
+    /// Items that are compared somewhere, and the numbers they are compared with.
+    pub compared: BTreeSet<Item>,
+    pub numbers: BTreeSet<u128>,
+}
+
+const NODES: usize = 3000;
+
+pub fn facts(f: &Function) -> Option<Facts> {
+    let (plain, envs) = explore(f, &[], NODES.max(f.blocks.len() * 2 + 2))?;
+    let next = successors(&plain);
+    let (inside, _) = cyclic(&next, &BTreeSet::new());
+    // What decides a branch inside of a loop, directly or through copies in earlier blocks of the loop.
+    let mut deciding: BTreeSet<Item> = BTreeSet::new();
+    let mut state: BTreeSet<Item> = BTreeSet::new();
+    let mut compared = BTreeSet::new();
+    let mut numbers = BTreeSet::new();
+    for (n, node) in plain.nodes.iter().enumerate() {
+        let (b, env) = (node.block, &envs[n]);
+        let cond = match f.blocks[b].term.as_ref()? {
+            Term::If(c, ..) => c,
+            Term::Switch(c, ..) => c,
+            _ => continue,
+        };
+        let items = sources(f, b, env, cond);
+        compared.extend(items.iter().copied());
+        if inside.contains(&n) {
+            for i in items {
+                deciding.insert(i);
+                if matches!(env.item(i), Known::Num(s) if s.len() > 1) && i.width() > 1 {
+                    state.insert(i);
+                }
+            }
+        }
+        let mut see = |e: &Expr| {
+            e.visit(&mut |e| {
+                if let Expr::Cmp(_, a, b) = e {
+                    for x in [a, b] {
+                        if let Expr::Const(_, v) = &**x {
+                            numbers.insert(*v);
+                        }
+                    }
+                }
+            });
+        };
+        see(cond);
+        for s in &f.blocks[b].stmts {
+            if let Stmt::Set(_, e) = s {
+                see(e);
+            }
+        }
+    }
+    deciding.retain(|i| i.width() > 1);
+    let mut finer: Vec<Cover> = vec![];
+    for keys in [state, deciding] {
+        let keys: Vec<Item> = keys.into_iter().collect();
+        if keys.is_empty() || keys.len() > 24 {
+            continue;
+        }
+        if let Some((c, _)) = explore(f, &keys, NODES)
+            && c != plain
+            && !finer.contains(&c)
+        {
+            finer.push(c);
+        }
+    }
+    let (live, written, pieces) = liveness(f, &plain, &envs);
+    Some(Facts { plain, finer, live, written, pieces, compared, numbers })
+}
+
+/// The accesses of an expression to constant places of the frame, and the locations in it.
+fn uses(e: &Expr, env: &Env, f: &mut impl FnMut(Item)) {
+    e.visit(&mut |e| match e {
+        Expr::Loc(l) => f(Item::Loc(*l)),
+        Expr::Load(n, a) => {
+            if let Known::Sp(off) = env.eval(a) {
+                f(Item::Slot(off, *n));
+            }
+        }
+        _ => {}
+    });
+}
+
+/// What is live at the start of each block, what is written, and all pieces.
+type Frame = (Vec<BTreeSet<Item>>, Vec<(i64, u8)>, BTreeSet<(i64, u8)>);
+
+fn liveness(f: &Function, plain: &Cover, envs: &[Env]) -> Frame {
+    let frame = |off: i64| (-(STACK as i64)..0).contains(&off);
+    // The pieces of the frame: cut wherever an access begins or ends.
+    let mut edges: BTreeSet<i64> = BTreeSet::new();
+    let mut ranges: BTreeSet<(i64, u8)> = BTreeSet::new();
+    let mut written: BTreeSet<(i64, u8)> = BTreeSet::new();
+    for (n, node) in plain.nodes.iter().enumerate() {
+        let mut env = envs[n].clone();
+        let b = &f.blocks[node.block];
+        for s in &b.stmts {
+            let mut see = |i: Item| {
+                if let Item::Slot(off, n) = i {
+                    ranges.insert((off, n));
+                }
+            };
+            match s {
+                Stmt::Set(_, e) => uses(e, &env, &mut see),
+                Stmt::Store { bytes, addr, value } => {
+                    uses(addr, &env, &mut see);
+                    uses(value, &env, &mut see);
+                    if let Known::Sp(off) = env.eval(addr) {
+                        see(Item::Slot(off, *bytes));
+                        written.insert((off, *bytes));
+                    }
+                }
+                Stmt::Havoc(_) => {}
+            }
+            env.step(s);
+        }
+        if let Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e)) = &b.term {
+            uses(e, &env, &mut |i| {
+                if let Item::Slot(off, n) = i {
+                    ranges.insert((off, n));
+                }
+            });
+        }
+    }
+    for (off, n) in &ranges {
+        edges.extend([*off, off + i64::from(*n)]);
+    }
+    edges.insert(0);
+    let pieces = |off: i64, n: u8| -> Vec<Item> {
+        let end = off + i64::from(n);
+        let mut at: Vec<i64> = edges.range(off..=end).copied().collect();
+        at.retain(|a| *a <= 0);
+        at.windows(2).filter(|w| frame(w[0])).map(|w| Item::Slot(w[0], (w[1] - w[0]) as u8)).collect()
+    };
+    let mut live: Vec<BTreeSet<Item>> = vec![BTreeSet::new(); f.blocks.len()];
+    // If a loop leads back to the first block, its second node knows less and is the one that counts.
+    let env_of: HashMap<usize, &Env> = plain.nodes.iter().zip(envs).map(|(n, e)| (n.block, e)).collect();
+    let mut changed = true;
+    let mut rounds = 0;
+    while changed && rounds < 200 {
+        changed = false;
+        rounds += 1;
+        for b in (0..f.blocks.len()).rev() {
+            let Some(env) = env_of.get(&b) else { continue };
+            let block = &f.blocks[b];
+            let mut env = (*env).clone();
+            let mut before = vec![];
+            for s in &block.stmts {
+                before.push(env.clone());
+                env.step(s);
+            }
+            let Some(term) = &block.term else { continue };
+            let mut out: BTreeSet<Item> = term.targets().iter().flat_map(|t| live[*t].iter().copied()).collect();
+            let add = |out: &mut BTreeSet<Item>, i: Item| match i {
+                Item::Slot(off, n) => out.extend(pieces(off, n)),
+                i => {
+                    out.insert(i);
+                }
+            };
+            let regs = |rs: &[u8]| rs.iter().map(|r| Item::Loc(Loc::Reg(*r))).collect::<Vec<_>>();
+            match term {
+                Term::Ret(_) => {
+                    out.extend(regs(f.abi.preserved()));
+                    out.extend(regs(&[0, 2]));
+                    out.extend([0, 1].map(|x| Item::Loc(Loc::Xmm(x))));
+                    out.extend(Flag::ALL.map(|x| Item::Loc(Loc::Flag(x))));
+                    if f.abi == firefly_ir::Abi::Windows {
+                        out.extend((6..16).map(|x| Item::Loc(Loc::Xmm(x))));
+                    }
+                }
+                Term::Call(..) => {
+                    // A register that is not the same before the call is not the same after it. So those that are
+                    // used after it matter before it, except for the results.
+                    for r in crate::kernel::results() {
+                        out.remove(&Item::Loc(r));
+                    }
+                    out.extend(regs(f.abi.args()));
+                    out.extend(regs(&[0, RSP]));
+                    out.extend((0..vector_args(f.abi)).map(|x| Item::Loc(Loc::Xmm(x))));
+                    if let Known::Sp(rsp) = env.item(Item::Loc(Loc::Reg(RSP))) {
+                        for (off, n) in &written {
+                            if *off >= rsp {
+                                add(&mut out, Item::Slot(*off, *n));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e) = term {
+                uses(e, &env, &mut |i| add(&mut out, i));
+            }
+            for (s, env) in block.stmts.iter().zip(&before).rev() {
+                match s {
+                    Stmt::Set(l, e) => {
+                        out.remove(&Item::Loc(*l));
+                        uses(e, env, &mut |i| add(&mut out, i));
+                    }
+                    Stmt::Havoc(l) => {
+                        out.remove(&Item::Loc(*l));
+                    }
+                    Stmt::Store { bytes, addr, value } => {
+                        if let Known::Sp(off) = env.eval(addr) {
+                            for p in pieces(off, *bytes) {
+                                out.remove(&p);
+                            }
+                        }
+                        uses(addr, env, &mut |i| add(&mut out, i));
+                        uses(value, env, &mut |i| add(&mut out, i));
+                    }
+                }
+            }
+            out.insert(Item::Loc(Loc::Reg(RSP)));
+            out.retain(|i| !matches!(i, Item::Loc(Loc::Base(_))));
+            if out != live[b] {
+                live[b] = out;
+                changed = true;
+            }
+        }
+    }
+    let all = ranges
+        .iter()
+        .flat_map(|(o, n)| pieces(*o, *n))
+        .filter_map(|i| match i {
+            Item::Slot(o, n) => Some((o, n)),
+            Item::Loc(_) => None,
+        })
+        .collect();
+    (live, written.into_iter().filter(|(o, _)| frame(*o)).collect(), all)
+}

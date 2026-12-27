@@ -1,0 +1,165 @@
+//! What remains of a proof: the functions, the proof, and every question with its answer.
+//!
+//! A certificate can be checked in two ways. [`Certificate::recheck`] asks a solver every question again and needs
+//! nothing else, not even this program: `z3 file.smt2` has to print `unsat` for each file. That the questions are
+//! the right ones is checked by [`Certificate::verify`], which makes them anew from the functions and the proof.
+
+use firefly_ir::{Function, text};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::kernel::{Kernel, Refusal, To, check_shape};
+use crate::proof::Proof;
+use crate::solver::{Sat, Solver};
+use crate::{Assumption, Error};
+use firefly_ir::{Expr, Loc, Stmt};
+
+/// One question. The answer has to be `unsat`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub name: String,
+    /// What follows from the answer.
+    pub what: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Certificate {
+    pub version: u32,
+    /// Both functions in the text form.
+    pub original: String,
+    pub candidate: String,
+    pub proof: Proof,
+    /// The registers that turned out to be the same at the return, beside those that had to be.
+    pub also_same: Vec<Loc>,
+    pub questions: Vec<Question>,
+    pub solver: String,
+    pub max_terms: usize,
+}
+
+/// The questions of a proof, and what it assumes.
+#[derive(Debug)]
+pub struct Made {
+    pub questions: Vec<Question>,
+    /// Questions about registers that nobody promised.
+    pub extras: Vec<(Loc, Question)>,
+    pub assumptions: Vec<Assumption>,
+}
+
+pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, Refusal> {
+    check_shape(f, proof)?;
+    let mut made = Made { questions: vec![], extras: vec![], assumptions: vec![] };
+    let (mut frame, mut aligned) = (false, false);
+    for cut in 0..proof.cuts.len() {
+        let mut k = Kernel::new(f, proof, max_terms);
+        let obligations = k.obligations(cut)?;
+        for (n, o) in obligations.iter().enumerate() {
+            let goals: Vec<_> = o.goals.iter().collect();
+            let at = proof.cuts[cut].at;
+            let mut text = format!("; from nodes {} and {}: {}\n", at[0], at[1], o.what);
+            for g in &goals {
+                text.push_str(&format!("; {}\n", g.what.replace(['\n', '\r'], " ")));
+            }
+            text.push_str(&k.question(o, &goals, false, &[]));
+            let q = Question { name: format!("cut{cut}-{n}.smt2"), what: o.what.clone(), text };
+            match o.to {
+                To::Extra(l) => made.extras.push((l, q)),
+                _ => made.questions.push(q),
+            }
+        }
+        frame |= !k.assumed.is_empty();
+        aligned |= k.t.used_alignment;
+    }
+    if frame {
+        made.assumptions.push(Assumption::PrivateFrame);
+    }
+    if aligned {
+        made.assumptions.push(Assumption::AlignedStack);
+    }
+    if !proof.calls.is_empty() {
+        made.assumptions.push(Assumption::Callees);
+    }
+    let named: Vec<String> = proof
+        .calls
+        .iter()
+        .filter_map(|(at, limit)| {
+            let block = proof.covers[0].nodes[at[0]].block;
+            let more = match (*limit)? {
+                0 => String::new(),
+                n => format!(" beyond {n} bytes"),
+            };
+            Some(match f[0].blocks[block].term.as_ref() {
+                Some(firefly_ir::Term::Call(e, _)) => format!("the callee of bb{block} ({e}){more}"),
+                _ => format!("the callee of bb{block}{more}"),
+            })
+        })
+        .collect();
+    if !named.is_empty() {
+        made.assumptions.push(Assumption::NoStackArgs(named));
+    }
+    if f.iter().any(|f| touches_memory(f)) {
+        made.assumptions.push(Assumption::Memory);
+    }
+    Ok(made)
+}
+
+fn touches_memory(f: &Function) -> bool {
+    let loads = |e: &Expr| {
+        let mut yes = false;
+        e.visit(&mut |e| yes |= matches!(e, Expr::Load(..)));
+        yes
+    };
+    f.blocks.iter().flat_map(|b| &b.stmts).any(|s| match s {
+        Stmt::Store { .. } => true,
+        Stmt::Set(_, e) => loads(e),
+        Stmt::Havoc(_) => false,
+    })
+}
+
+impl Certificate {
+    /// Asks a solver every question again. `Err` names the first that is not answered with `unsat`.
+    pub fn recheck(&self, solver: &Solver) -> Result<(), Error> {
+        for q in &self.questions {
+            match solver.check(&q.text)? {
+                Sat::No => {}
+                Sat::Yes => return Err(Error::Input(format!("{} is refuted: {}", q.name, q.what))),
+                Sat::Unknown => return Err(Error::Solver(format!("{} has no answer in time", q.name))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the questions anew from the functions and the proof, compares them with those that are stored, and
+    /// asks them. Returns the assumptions, which are made anew as well.
+    pub fn verify(&self, solver: &Solver) -> Result<Vec<Assumption>, Error> {
+        if self.version != 1 {
+            return Err(Error::Input(format!("a certificate of version {}", self.version)));
+        }
+        let parse = |t: &str| text::parse(t).map_err(|e| Error::Input(format!("in the certificate: {e}")));
+        let (a, b) = (parse(&self.original)?, parse(&self.candidate)?);
+        let made = make([&a, &b], &self.proof, self.max_terms).map_err(|e| Error::Input(e.to_string()))?;
+        let extras = made.extras.iter().filter(|(l, _)| self.also_same.contains(l)).map(|e| &e.1);
+        if !made.questions.iter().chain(extras).eq(&self.questions) {
+            return Err(Error::Input("the questions of the certificate are not those of the proof".into()));
+        }
+        self.recheck(solver)?;
+        Ok(with_results(made.assumptions, &self.proof, &self.also_same))
+    }
+
+    /// SHA-256 of the certificate as JSON.
+    pub fn hash(&self) -> Result<String, Error> {
+        let json = serde_json::to_vec(self).map_err(|e| Error::Input(e.to_string()))?;
+        Ok(Sha256::digest(json).iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+/// Adds the registers that are neither promised nor shown to be the same.
+pub fn with_results(mut a: Vec<Assumption>, proof: &Proof, same: &[Loc]) -> Vec<Assumption> {
+    let left: Vec<Loc> =
+        crate::kernel::extras().into_iter().filter(|l| !proof.outputs.contains(l) && !same.contains(l)).collect();
+    let returns = proof.covers.iter().any(|c| c.nodes.iter().any(|n| n.next.is_empty()));
+    if returns && !left.is_empty() {
+        a.push(Assumption::NotCompared(left));
+    }
+    a
+}
