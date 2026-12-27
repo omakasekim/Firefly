@@ -25,7 +25,8 @@ code, pre, .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-s
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-weight: 600; color: var(--dim); font-size: 13px; }
-td { overflow-wrap: anywhere; }
+td.mono { overflow-wrap: anywhere; }
+td a, td:not(.mono) { overflow-wrap: break-word; }
 .tag { display: inline-block; border: 1px solid var(--line); border-radius: 4px; padding: 0 7px; font-size: 12.5px; white-space: nowrap; }
 .tag.proven { background: var(--okbg); color: var(--ok); border-color: transparent; }
 .tag.bounded, .tag.tested, .tag.guess { background: var(--midbg); color: var(--mid); border-color: transparent; }

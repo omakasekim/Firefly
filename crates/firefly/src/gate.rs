@@ -145,7 +145,19 @@ pub(crate) fn once(a: &Function, b: &Function, strict: Strict, ms: u64, s: &Sett
     if strict == Strict::NoStackArguments {
         o.stack_args = StackArgs::AssumeNone;
     }
-    let r = firefly_prove::check(a, b, &o)?;
+    let mut proven = None;
+    if !o.constants.is_empty() {
+        // Every table makes the questions larger, and hardly any proof needs one.
+        let time = Instant::now();
+        let without = firefly_prove::Options { constants: vec![], total_ms: ms / 2, unroll: 0, ..o.clone() };
+        let r = firefly_prove::check(a, b, &without)?;
+        proven = Some(r).filter(|r| matches!(r.verdict, Verdict::Proven { .. }));
+        o.total_ms = ms.saturating_sub(time.elapsed().as_millis() as u64).max(500);
+    }
+    let r = match proven {
+        Some(r) => r,
+        None => firefly_prove::check(a, b, &o)?,
+    };
     let mut j = Judged {
         function: b.clone(),
         level: None,

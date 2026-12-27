@@ -295,7 +295,7 @@ struct Run {
     /// No more functions than this
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
-    /// Functions that are worked on at the same time
+    /// Functions that are worked on at the same time [default: half of the processors, 4 at most]
     #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..=64))]
     jobs: Option<u16>,
     /// Seconds for the whole run; what is left is done by the next one
@@ -760,12 +760,13 @@ fn simplify(input: &Input, function: Option<&str>, form: Form, check: &Check) ->
         return Ok(ExitCode::SUCCESS);
     };
     let j = &b.judged;
-    eprintln!("{}: {}", j.word(), b.patterns.join(", "));
+    let patterns: String = b.patterns.iter().map(|p| format!(", {p}")).collect();
+    eprintln!("{}{patterns}", j.word());
+    let good = j.level == Some(Level::Proven);
     if !j.why().is_empty() {
-        eprintln!("why: {}", short(&j.why(), 600));
+        eprintln!("{}: {}", if good { "note" } else { "why" }, short(&j.why(), 600));
     }
     assumptions.iter().chain(&j.assumptions).for_each(|a| eprintln!("assumption: {}", short(a, 600)));
-    let good = j.level == Some(Level::Proven);
     if !good {
         eprintln!("this is not proven to be the same:");
     }

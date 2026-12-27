@@ -57,12 +57,15 @@ A proof says something about the lifted function, not about the machine. The fol
 
 The assumptions of each result are printed with it. The usual ones are
 
-- that no access of the original to memory faults, and that no other thread changes memory. Where the simplified form uses memory
-  that the original does not use at that time, the result names the blocks;
+- that no access of the original to memory faults, and that nothing else writes to memory meanwhile. Where the simplified form
+  uses memory that the original does not use at that time, the result names the blocks;
 - that the program does not change its own code, and is loaded where it was linked for;
-- that no pointer from outside points into the function's own frame;
-- that callees follow the calling convention, and do the same when they are given the same;
-- that the function does not look at what a callee has left on its own part of the stack.
+- that no pointer from outside points into the function's own frame, to its return address, or to the arguments that it got on
+  the stack;
+- that callees follow the calling convention, do the same when they are given the same, and do not look at return addresses;
+- that the function does not look at what a callee has left on its own part of the stack, and that a callee leaves the arguments
+  that it got there as they were;
+- that the caller does not look at the flags after the return, nor at the arguments that it had put on the stack.
 
 [proof.md](proof.md) lists all of them and says why each is needed.
 
