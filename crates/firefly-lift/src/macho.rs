@@ -12,39 +12,81 @@ use crate::read::Reader;
 const X86_64: u32 = 0x0100_0007;
 const ARM64: u32 = 0x0100_000c;
 
-/// Takes the x86-64 part of a universal file, or else the first one.
-pub fn parse_fat(data: &[u8]) -> Result<Image, LoadError> {
+/// A file with programs for several processors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Universal {
+    /// How long the table at the beginning is.
+    pub header: u64,
+    pub parts: Vec<Part>,
+}
+
+/// One program in it, as the table names it: it may go past the end of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub arch: Arch,
+    pub offset: u64,
+    pub size: u64,
+}
+
+fn arch(cpu: u32) -> Arch {
+    match cpu {
+        X86_64 => Arch::X86_64,
+        7 => Arch::X86,
+        ARM64 => Arch::Arm64,
+        c => Arch::Other(c),
+    }
+}
+
+/// The table of a universal file.
+pub fn universal(data: &[u8]) -> Result<Universal, LoadError> {
     let r = Reader::new(data);
-    let wide = r.u32_be(0) == Some(0xcafe_babf);
+    let wide = match r.u32_be(0) {
+        Some(0xcafe_babe) => false,
+        Some(0xcafe_babf) => true,
+        _ => return bad("not a universal file"),
+    };
     let n = u64::from(r.u32_be(4).unwrap_or(0));
     // A Java class file has the same magic and its version here, which is 45 or more.
     if n == 0 || n > 40 {
         return bad("neither ELF, Mach-O nor PE (perhaps a Java class file)");
     }
+    let step = if wide { 32 } else { 20 };
     let mut parts = Vec::new();
-    for i in 0..n {
-        let at = 8 + i * if wide { 32 } else { 20 };
-        let part = if wide {
+    for at in (0..n).map(|i| 8 + i * step) {
+        let place = if wide {
             r.u64_be(at + 8).zip(r.u64_be(at + 16))
         } else {
             r.u32_be(at + 8).map(u64::from).zip(r.u32_be(at + 12).map(u64::from))
         };
-        let (Some(cpu), Some((off, size))) = (r.u32_be(at), part) else {
+        let (Some(cpu), Some((offset, size))) = (r.u32_be(at), place) else {
             return bad("the header of the universal file is cut short");
         };
-        parts.push((cpu, off, size));
+        parts.push(Part { arch: arch(cpu), offset, size });
     }
-    let k = parts.iter().position(|p| p.0 == X86_64).unwrap_or(0);
-    let (_, off, size) = parts[k];
-    let Some(slice) = r.slice(off, size) else {
+    Ok(Universal { header: 8 + n * step, parts })
+}
+
+/// Takes the x86-64 part of a universal file, or else the first one, and says which others there are.
+pub fn parse_fat(data: &[u8]) -> Result<Image, LoadError> {
+    let parts = universal(data)?.parts;
+    let k = parts.iter().position(|p| p.arch == Arch::X86_64).unwrap_or(0);
+    let Part { offset, size, .. } = parts[k];
+    let Some(slice) = Reader::new(data).slice(offset, size) else {
         return bad("a part of the universal file goes past its end");
     };
     if !matches!(Reader::new(slice).u32(0), Some(0xfeed_facf | 0xfeed_face)) {
         return bad("a part of the universal file is not Mach-O");
     }
     let mut img = parse(slice)?;
-    img.offset = off;
-    img.note(format!("part {} of {n} of a universal file, at offset {off:#x}", k + 1));
+    img.offset = offset;
+    let name = |(i, p): (usize, &Part)| format!("part {} ({}) at {:#x} with {} bytes", i + 1, p.arch, p.offset, p.size);
+    let others: Vec<String> = parts.iter().enumerate().filter(|(i, _)| *i != k).map(name).collect();
+    let mut note = format!("part {} of {} of a universal file, at offset {offset:#x}", k + 1, parts.len());
+    if !others.is_empty() {
+        note += &format!("; not looked at: {}", others.join(", "));
+    }
+    // The first one, so that no number of other notes keeps it out.
+    img.notes.insert(0, note);
     Ok(img)
 }
 
@@ -75,12 +117,7 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
     let mut img = Image::empty(Format::MachO, data);
     let short = || LoadError("the Mach-O header is cut short".into());
     let cpu = r.u32(4).ok_or_else(short)?;
-    img.arch = match cpu {
-        X86_64 => Arch::X86_64,
-        7 => Arch::X86,
-        ARM64 => Arch::Arm64,
-        c => Arch::Other(c),
-    };
+    img.arch = arch(cpu);
     img.kind = match r.u32(12).ok_or_else(short)? {
         1 => Kind::Object,
         2 => Kind::Executable,

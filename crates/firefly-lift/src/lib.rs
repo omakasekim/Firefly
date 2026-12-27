@@ -44,6 +44,7 @@ pub use image::{
     Arch, Export, Format, How, Image, Import, Kind, LoadError, Section, Segment, Symbol, SymbolKind, from_hex,
 };
 pub use listing::{Cfg, CfgBlock, Edge, Line, cfg};
+pub use macho::{Part, Universal, universal};
 
 use explore::{Explorer, Key, Mode, Node, Out};
 
@@ -559,6 +560,10 @@ mod tests {
             assert!(returns(&l), "{code:x?}\n{}", l.function);
             assert!(!l.assumptions.iter().any(|a| a.contains("do not return")), "{:?}", l.assumptions);
         }
+        // jmp [rax], which the loader knows as the way to the `exit` of another library.
+        let mut image = calls("exit", &[0xff, 0x20]);
+        image.stubs.insert(0x1010, "exit".into());
+        assert!(!returns(&lift(&image, 0x1000, &Limits::default()).unwrap()));
         // The way back is far away, and then too far to be looked for.
         for n in [100, 3000, 5000] {
             let long = [&vec![0x90; n][..], &[0xc3]].concat();
@@ -594,6 +599,10 @@ mod tests {
         let l = go(&code);
         assert!(l.calls.is_empty() && !l.function.to_string().contains("call"), "{}", l.function);
         assert!(!l.assumptions.iter().any(|a| a.contains("called")), "{:?}", l.assumptions);
+        let mut image = Image::raw(&code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+        image.begin(0x1010);
+        let graph = cfg(&image, 0x1000, &Limits::default()).unwrap();
+        assert!(graph.calls.is_empty(), "{:?}", graph.calls);
         // 100f: ret.
         code[15] = 0xc3;
         let l = go(&code);

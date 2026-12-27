@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use firefly_ir::interp::mix;
-use firefly_lift::{Arch, Format, Image, Limits, SymbolKind, cfg, functions, lift};
+use firefly_lift::{Arch, Format, Image, Limits, Section, SymbolKind, cfg, functions, lift, universal};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
 
 fn samples() -> Vec<(String, Vec<u8>)> {
@@ -293,6 +293,33 @@ fn what_the_dynamic_linker_writes() {
     assert!(other.notes.iter().any(|n| n.contains("dynamic section")), "{:?}", other.notes);
     assert_eq!(other.imports.len(), image.imports.len());
     assert!(image.notes.is_empty(), "{:?}", image.notes);
+    // No dynamic section: nobody but the program itself can seal anything.
+    let mut d = data.clone();
+    put(&mut d, dynamic, &[0; 4]);
+    assert_eq!(Image::parse(&d).unwrap().constant(strings, 8), None);
+}
+
+/// Of a file for several processors one program is read, and nobody can take it for all of them.
+#[test]
+fn the_other_parts_of_a_universal_file_are_named() {
+    use object::read::macho::{FatArch, MachOFatFile32};
+    let data = sample("fat.macho");
+    let image = Image::parse(&data).unwrap();
+    let theirs = MachOFatFile32::parse(&*data).unwrap();
+    let theirs: Vec<_> = theirs.arches().iter().map(|a| (u64::from(a.offset()), u64::from(a.size()))).collect();
+    let ours = universal(&data).unwrap();
+    assert_eq!(ours.parts.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>(), theirs);
+    assert_eq!((ours.header, ours.parts.len()), (8 + 2 * 20, 2));
+    let other = ours.parts.iter().find(|p| p.offset != image.offset).unwrap();
+    assert_eq!((image.arch, other.arch), (Arch::X86_64, Arch::Arm64));
+    let note = format!(
+        "part 2 of 2 of a universal file, at offset {:#x}; not looked at: part 1 (arm64) at {:#x} with {} bytes",
+        image.offset, other.offset, other.size
+    );
+    assert_eq!(image.notes, [note]);
+    // A file for one processor has no such table, and a Java class file another one.
+    assert!(universal(&sample("plain-O2.macho")).is_err());
+    assert!(universal(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 65]).is_err());
 }
 
 /// Memory is mapped in pages. A segment that ends in the page where the next one begins is not what it seems.
@@ -354,7 +381,9 @@ fn what_dyld_seals() {
         assert!(!known(&Image::parse(&d).unwrap()), "{name}");
         // Another name for one of the sections: a list that the Objective-C runtime may change. Its header begins with
         // the name, and that of the segment comes 16 bytes later.
-        let section = image.sections.iter().find(|x| s.contains(x.addr) && x.size >= 8).unwrap();
+        let words = |x: &Section| (x.addr..x.addr + x.size - 7).step_by(8);
+        let some = |x: &&Section| s.contains(x.addr) && x.size >= 8 && words(x).any(|a| image.constant(a, 8).is_some());
+        let section = image.sections.iter().find(some).unwrap();
         let names = [section.name.as_bytes(), b"\0"].concat();
         let head = (32..data.len() - 48)
             .find(|a| data[*a..].starts_with(&names) && data[a + 16..].starts_with(b"__DATA_CONST\0"))
@@ -362,9 +391,7 @@ fn what_dyld_seals() {
         let mut d = data.clone();
         put(&mut d, head as u64, b"__objc_classlist");
         let lists = Image::parse(&d).unwrap();
-        for a in (section.addr..section.addr + section.size - 7).step_by(8) {
-            assert_eq!(lists.constant(a, 8), None, "{name}");
-        }
+        assert!(words(section).all(|a| lists.constant(a, 8).is_none()), "{name}");
     }
 }
 

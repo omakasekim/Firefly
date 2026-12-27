@@ -1218,6 +1218,54 @@ fn one_of_two_pointers() {
             refused(&make(y, x), "could not be found");
         }
     }
+    // Of three places the last is seen when the first two have already met.
+    let three = |z: Code| {
+        let first = |a: &mut CodeAssembler| {
+            a.test(rdi, rdi)?;
+            a.je(BASE + 0x20)?;
+            a.mov(rax, rdx)?;
+            a.jmp(BASE + 0x80)
+        };
+        let second = |a: &mut CodeAssembler| {
+            a.test(rsi, rsi)?;
+            a.je(BASE + 0x40)?;
+            a.mov(rax, rcx)?;
+            a.jmp(BASE + 0x80)
+        };
+        let third = |a: &mut CodeAssembler| {
+            z(a)?;
+            a.jmp(BASE + 0x80)
+        };
+        parts(&[(0, &first), (0x20, &second), (0x40, &third), (0x80, &|a| a.jmp(rax)), (0x100, SQUARE)])
+    };
+    assert_eq!(lifted(&three(given)).calls.len(), 1);
+    for z in [calculated, from_a_table, lost] {
+        refused(&three(z), "could not be found");
+    }
+}
+
+/// A write to the memory of the file leaves the stack alone. Nobody says so of bytes behind its end.
+#[test]
+fn a_write_over_the_end_of_the_file() {
+    let make = |at: u64| {
+        let first = move |a: &mut CodeAssembler| {
+            a.lea(rax, ptr(BASE + 0x40))?;
+            a.mov(qword_ptr(rsp - 8), rax)?;
+            a.mov(qword_ptr(at), rdi)?;
+            a.mov(rcx, qword_ptr(rsp - 8))?;
+            a.jmp(rcx)
+        };
+        let second: Code = &|a| {
+            a.mov(eax, 1)?;
+            a.ret()
+        };
+        parts(&[(0, &first), (0x40, second), (0xff, &|a| a.nop())])
+    };
+    let l = lifted(&make(BASE + 0x100 - 8));
+    assert!(l.assumptions.iter().any(|a| a.contains("not in the memory of the file")), "{:?}", l.assumptions);
+    for beyond in [1, 4, 7, 8] {
+        refused(&make(BASE + 0x100 - 8 + beyond), "could not be found");
+    }
 }
 
 /// Code that the program has put there is not in the file.
