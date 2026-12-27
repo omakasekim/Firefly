@@ -1,0 +1,307 @@
+//! The shape of a function without looking at values: blocks that only go on, blocks that belong together,
+//! the order of blocks and the numbers of temporaries.
+
+use std::collections::{HashMap, HashSet};
+
+use firefly_ir::{Expr, Function, Loc, Stmt, Term};
+
+use crate::ssa::order;
+
+fn retarget(t: &mut Term, to: impl Fn(usize) -> usize) {
+    match t {
+        Term::Goto(a) | Term::Call(_, a) => *a = to(*a),
+        Term::If(_, a, b) => (*a, *b) = (to(*a), to(*b)),
+        Term::Switch(_, cases, other) => {
+            cases.iter_mut().for_each(|c| c.1 = to(c.1));
+            *other = to(*other);
+        }
+        Term::Ret(_) | Term::Trap(_) => {}
+    }
+}
+
+fn next(f: &Function, b: usize) -> Vec<usize> {
+    f.blocks[b].term.iter().flat_map(Term::targets).collect()
+}
+
+/// Gives a function whose entry is a jump target an entry of its own.
+pub fn own_entry(f: &mut Function) {
+    if (0..f.blocks.len()).any(|b| next(f, b).contains(&0)) {
+        for b in &mut f.blocks {
+            if let Some(t) = &mut b.term {
+                retarget(t, |x| x + 1);
+            }
+        }
+        let first = firefly_ir::Block { addr: None, stmts: Vec::new(), term: Some(Term::Goto(1)) };
+        f.blocks.insert(0, first);
+    }
+}
+
+pub fn tidy(f: &mut Function) {
+    skip_empty(f);
+    join(f);
+    loops_end(f);
+    skip_empty(f);
+    join(f);
+    arrange(f);
+    number(f);
+}
+
+/// Jumps to a block that only jumps go to where it leads.
+fn skip_empty(f: &mut Function) {
+    let to: Vec<usize> = (0..f.blocks.len())
+        .map(|start| {
+            let mut b = start;
+            // A circle of empty blocks is an endless loop, and stays one.
+            for _ in 0..f.blocks.len() {
+                match &f.blocks[b].term {
+                    Some(Term::Goto(t)) if f.blocks[b].stmts.is_empty() && *t != b => b = *t,
+                    _ => return b,
+                }
+            }
+            start
+        })
+        .collect();
+    for b in &mut f.blocks {
+        if let Some(t) = &mut b.term {
+            retarget(t, |x| to[x]);
+            match t {
+                Term::If(_, a, b) if a == b => *t = Term::Goto(*a),
+                Term::Switch(_, cases, other) if cases.iter().all(|c| c.1 == *other) => *t = Term::Goto(*other),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn entries(f: &Function) -> Vec<usize> {
+    let mut n = vec![0; f.blocks.len()];
+    n[0] = 1;
+    for b in order(f.blocks.len(), |b| next(f, b)) {
+        next(f, b).into_iter().for_each(|t| n[t] += 1);
+    }
+    n
+}
+
+/// A block with one way in belongs to the block it is reached from, if that only goes there.
+fn join(f: &mut Function) {
+    let entries = entries(f);
+    for b in order(f.blocks.len(), |b| next(f, b)) {
+        while let Some(Term::Goto(t)) = f.blocks[b].term {
+            if t == b || entries[t] != 1 {
+                break;
+            }
+            let mut from = std::mem::take(&mut f.blocks[t]);
+            // What is left is not reached any more.
+            f.blocks[t].term = Some(Term::Trap(0));
+            f.blocks[b].stmts.append(&mut from.stmts);
+            f.blocks[b].term = from.term;
+        }
+    }
+}
+
+/// Puts the assignments on the way back of a loop before the test, if the test can be made on the new values
+/// and the other way does not need the old ones: `t = t + 1; if t < n goto loop`.
+fn loops_end(f: &mut Function) {
+    let entries = entries(f);
+    let live = live_temporaries(f);
+    for b in 0..f.blocks.len() {
+        let Some(Term::If(c, x, y)) = f.blocks[b].term.clone() else { continue };
+        for (way, other) in [(x, y), (y, x)] {
+            let block = &f.blocks[way];
+            let Some(Term::Goto(_)) = block.term else { continue };
+            if entries[way] != 1 || way == other || way == b || block.stmts.len() > 8 {
+                continue;
+            }
+            let mut sets: Vec<(Loc, Expr)> = Vec::new();
+            for s in &block.stmts {
+                match s {
+                    // Each on the old values, so that they mean the same in the test.
+                    Stmt::Set(l @ Loc::Tmp(..), e) if !live[other].contains(l) && !reads_any(e, &sets) => {
+                        sets.push((*l, e.clone()));
+                    }
+                    _ => break,
+                }
+            }
+            if sets.is_empty() || sets.len() < block.stmts.len() {
+                continue;
+            }
+            if let Some(c) = on_new(&c, &sets) {
+                let stmts = std::mem::take(&mut f.blocks[way].stmts);
+                f.blocks[b].stmts.extend(stmts);
+                f.blocks[b].term = Some(Term::If(c, x, y));
+                break;
+            }
+        }
+    }
+}
+
+fn reads_any(e: &Expr, sets: &[(Loc, Expr)]) -> bool {
+    let mut yes = false;
+    e.visit(&mut |e| yes |= matches!(e, Expr::Loc(l) if sets.iter().any(|s| s.0 == *l)));
+    yes
+}
+
+/// The expression with the values that were assigned read from where they are now. `None`: it needs an old one.
+fn on_new(e: &Expr, sets: &[(Loc, Expr)]) -> Option<Expr> {
+    if let Some((l, _)) = sets.iter().find(|s| s.1 == *e && !matches!(e, Expr::Const(..))) {
+        return Some(Expr::Loc(*l));
+    }
+    let r = |e: &Expr| on_new(e, sets);
+    Some(match e {
+        Expr::Loc(l) if sets.iter().any(|s| s.0 == *l) => return None,
+        Expr::Const(..) | Expr::Loc(_) => e.clone(),
+        Expr::Load(n, a) => Expr::load(*n, r(a)?),
+        Expr::Un(op, a) => Expr::un(*op, r(a)?),
+        Expr::Bin(op, a, b) => Expr::bin(*op, r(a)?, r(b)?),
+        Expr::Cmp(op, a, b) => Expr::cmp(*op, r(a)?, r(b)?),
+        Expr::Ite(c, a, b) => Expr::ite(r(c)?, r(a)?, r(b)?),
+        Expr::Zext(w, a) => Expr::zext(*w, r(a)?),
+        Expr::Sext(w, a) => Expr::sext(*w, r(a)?),
+        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, r(a)?),
+        Expr::Concat(a, b) => Expr::concat(r(a)?, r(b)?),
+    })
+}
+
+/// The expressions a statement reads.
+pub fn read_by(s: &Stmt) -> Vec<&Expr> {
+    match s {
+        Stmt::Set(_, e) => vec![e],
+        Stmt::Store { addr, value, .. } => vec![addr, value],
+        Stmt::Havoc(_) => vec![],
+    }
+}
+
+pub fn read_at_end(t: &Term) -> Option<&Expr> {
+    match t {
+        Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e) => Some(e),
+        Term::Goto(_) | Term::Trap(_) => None,
+    }
+}
+
+/// The temporaries whose value is still needed at the start of each block.
+pub fn live_temporaries(f: &Function) -> Vec<HashSet<Loc>> {
+    let mut live: Vec<HashSet<Loc>> = vec![HashSet::new(); f.blocks.len()];
+    let mut order = order(f.blocks.len(), |b| next(f, b));
+    order.reverse();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            let mut now: HashSet<Loc> = next(f, b).iter().flat_map(|t| live[*t].iter().copied()).collect();
+            let add = |e: &Expr, now: &mut HashSet<Loc>| {
+                e.visit(&mut |e| {
+                    if let Expr::Loc(l @ Loc::Tmp(..)) = e {
+                        now.insert(*l);
+                    }
+                });
+            };
+            if let Some(e) = f.blocks[b].term.as_ref().and_then(read_at_end) {
+                add(e, &mut now);
+            }
+            for s in f.blocks[b].stmts.iter().rev() {
+                if let Stmt::Set(l, _) | Stmt::Havoc(l) = s {
+                    now.remove(l);
+                }
+                read_by(s).into_iter().for_each(|e| add(e, &mut now));
+            }
+            if now != live[b] {
+                live[b] = now;
+                changed = true;
+            }
+        }
+    }
+    live
+}
+
+/// For each block the first blocks of the loops it lies in.
+pub fn loops(f: &Function) -> Vec<HashSet<usize>> {
+    let n = f.blocks.len();
+    let order = order(n, |b| next(f, b));
+    let mut rank = vec![usize::MAX; n];
+    order.iter().enumerate().for_each(|(i, b)| rank[*b] = i);
+    let mut preds = vec![Vec::new(); n];
+    for b in &order {
+        next(f, *b).into_iter().for_each(|t| preds[t].push(*b));
+    }
+    let mut out = vec![HashSet::new(); n];
+    for head in &order {
+        let mut work: Vec<usize> = preds[*head].iter().copied().filter(|p| rank[*p] >= rank[*head]).collect();
+        if !work.is_empty() {
+            out[*head].insert(*head);
+        }
+        while let Some(b) = work.pop() {
+            // Blocks before the head are on another way into the loop.
+            if rank[b] > rank[*head] && out[b].insert(*head) {
+                work.extend(&preds[b]);
+            }
+        }
+    }
+    out
+}
+
+/// Puts the blocks in an order that follows the control flow, loops in one piece, and drops those that are not
+/// reached.
+fn arrange(f: &mut Function) {
+    let loops = loops(f);
+    let order = order(f.blocks.len(), |b| {
+        let mut t = next(f, b);
+        t.sort_by_key(|t| std::cmp::Reverse(loops[*t].intersection(&loops[b]).count()));
+        t
+    });
+    let mut to = vec![0; f.blocks.len()];
+    order.iter().enumerate().for_each(|(i, b)| to[*b] = i);
+    let mut old: Vec<_> = std::mem::take(&mut f.blocks);
+    for b in order {
+        let mut b = std::mem::take(&mut old[b]);
+        if let Some(t) = &mut b.term {
+            retarget(t, |x| to[x]);
+        }
+        f.blocks.push(b);
+    }
+}
+
+/// Numbers the temporaries in the order in which they appear.
+fn number(f: &mut Function) {
+    let mut to: HashMap<Loc, Loc> = HashMap::new();
+    let mut name = |l: Loc| match l {
+        Loc::Tmp(_, w) => {
+            let n = to.len() as u32;
+            *to.entry(l).or_insert(Loc::Tmp(n, w))
+        }
+        l => l,
+    };
+    for b in &mut f.blocks {
+        for s in &mut b.stmts {
+            match s {
+                Stmt::Set(l, e) => {
+                    *e = rename(e, &mut name);
+                    *l = name(*l);
+                }
+                Stmt::Store { addr, value, .. } => {
+                    *addr = rename(addr, &mut name);
+                    *value = rename(value, &mut name);
+                }
+                Stmt::Havoc(l) => *l = name(*l),
+            }
+        }
+        if let Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e)) = &mut b.term {
+            *e = rename(e, &mut name);
+        }
+    }
+}
+
+fn rename(e: &Expr, name: &mut impl FnMut(Loc) -> Loc) -> Expr {
+    match e {
+        Expr::Const(..) => e.clone(),
+        Expr::Loc(l) => Expr::Loc(name(*l)),
+        Expr::Load(n, a) => Expr::load(*n, rename(a, name)),
+        Expr::Un(op, a) => Expr::un(*op, rename(a, name)),
+        Expr::Bin(op, a, b) => Expr::bin(*op, rename(a, name), rename(b, name)),
+        Expr::Cmp(op, a, b) => Expr::cmp(*op, rename(a, name), rename(b, name)),
+        Expr::Ite(c, a, b) => Expr::ite(rename(c, name), rename(a, name), rename(b, name)),
+        Expr::Zext(w, a) => Expr::zext(*w, rename(a, name)),
+        Expr::Sext(w, a) => Expr::sext(*w, rename(a, name)),
+        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, rename(a, name)),
+        Expr::Concat(a, b) => Expr::concat(rename(a, name), rename(b, name)),
+    }
+}

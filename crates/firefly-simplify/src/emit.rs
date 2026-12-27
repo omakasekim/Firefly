@@ -1,0 +1,784 @@
+//! From values back to statements.
+//!
+//! What has to happen is written down: stores, calls and what a caller sees at a return. Every value goes to
+//! where it is used. It gets a temporary only if it is used more than once and is not short, if it joins two
+//! ways, or if the register or memory it comes from is overwritten before its use.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use firefly_ir::{Abi, BinOp, Block as IrBlock, Expr, Function, Loc, RSP, Stmt, Term, UnOp, Width, mask};
+
+use crate::Options;
+use crate::frame::{Frame, clobber};
+use crate::graph::{Graph, Leaf, Node, V};
+use crate::ssa::{Effect, End, Ssa, Var, order};
+
+/// A value used more than once gets a name from this size on.
+const SHORT: u32 = 5;
+
+/// A point in a block: before the effect with this number, or before the end, or after the call that ends it.
+type Place = (usize, usize);
+
+/// Which value each register, flag and vector register holds.
+type Hold = BTreeMap<Loc, V>;
+
+struct Emit<'a> {
+    f: &'a Function,
+    g: &'a mut Graph,
+    ssa: &'a Ssa,
+    frame: &'a Frame,
+    options: &'a Options,
+    order: Vec<usize>,
+    preds: Vec<Vec<usize>>,
+    dominator: Vec<usize>,
+    rank: Vec<usize>,
+    /// What the shortener made of each value.
+    short: HashMap<V, V>,
+    effects: Vec<Vec<Effect>>,
+    dead: HashSet<Place>,
+    /// Memory after the call that ends a block.
+    memory_after: HashMap<usize, V>,
+    /// Joins that are used: the block, and the variable whose values join there.
+    joins: BTreeMap<V, (usize, usize)>,
+    /// What the registers hold at the start of a block, and after its call.
+    hold: Vec<Hold>,
+    hold_after: Vec<Hold>,
+    /// `rsp` is set once at the start, to this value.
+    rsp_at_start: Option<V>,
+    names: HashMap<V, Loc>,
+    /// The values that get their name at a place, in order.
+    at: BTreeMap<Place, Vec<V>>,
+    next: u32,
+}
+
+/// Locations that a call reads: arguments, the number of vector arguments in al, the static chain in r10.
+fn call_reads(abi: Abi, options: &Options, target: Option<u64>) -> Vec<Loc> {
+    if let Some(l) = target.and_then(|t| options.callee_reads.get(&t)) {
+        return l.iter().copied().chain([Loc::Reg(RSP)]).collect();
+    }
+    let xmm = if abi == Abi::SysV { 8 } else { 4 };
+    let regs = abi.args().iter().copied().chain([0, 10, RSP]);
+    regs.map(Loc::Reg).chain((0..xmm).map(Loc::Xmm)).collect()
+}
+
+/// Locations that a caller reads.
+fn return_reads(abi: Abi, options: &Options) -> Vec<Loc> {
+    let mut out = vec![Loc::Reg(0)];
+    if options.returns_rdx {
+        out.push(Loc::Reg(2));
+    }
+    if options.returns_xmm0 {
+        out.push(Loc::Xmm(0));
+    }
+    out.extend(abi.preserved().iter().map(|r| Loc::Reg(*r)));
+    if abi == Abi::Windows {
+        out.extend((6..16).map(Loc::Xmm));
+    }
+    out
+}
+
+pub fn emit(f: &Function, g: &mut Graph, ssa: &Ssa, frame: &Frame, options: &Options) -> Option<Function> {
+    let n = f.blocks.len();
+    let order = order(n, |b| ssa.blocks[b].as_ref().map_or(vec![], |b| b.end.targets()));
+    let mut rank = vec![usize::MAX; n];
+    order.iter().enumerate().for_each(|(i, b)| rank[*b] = i);
+    let mut preds = vec![Vec::new(); n];
+    for b in &order {
+        for t in ssa.blocks[*b].as_ref()?.end.targets() {
+            if !preds[t].contains(b) {
+                preds[t].push(*b);
+            }
+        }
+    }
+    let dominator = dominators(&order, &rank, &preds);
+    let mut e = Emit {
+        f,
+        g,
+        ssa,
+        frame,
+        options,
+        order,
+        preds,
+        dominator,
+        rank,
+        short: HashMap::new(),
+        effects: vec![Vec::new(); n],
+        dead: HashSet::new(),
+        memory_after: HashMap::new(),
+        joins: BTreeMap::new(),
+        hold: vec![Hold::new(); n],
+        hold_after: vec![Hold::new(); n],
+        rsp_at_start: None,
+        names: HashMap::new(),
+        at: BTreeMap::new(),
+        next: 0,
+    };
+    e.prepare();
+    e.find_dead_frame_stores();
+    e.find_joins();
+    e.follow_registers();
+    e.name_values()?;
+    e.write()
+}
+
+fn dominators(order: &[usize], rank: &[usize], preds: &[Vec<usize>]) -> Vec<usize> {
+    let mut dom = vec![usize::MAX; rank.len()];
+    dom[0] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in order.iter().skip(1) {
+            let mut new = usize::MAX;
+            for p in preds[*b].iter().filter(|p| dom[**p] != usize::MAX) {
+                new = if new == usize::MAX { *p } else { common(&dom, rank, new, *p) };
+            }
+            if new != dom[*b] {
+                dom[*b] = new;
+                changed = true;
+            }
+        }
+    }
+    dom
+}
+
+fn common(dom: &[usize], rank: &[usize], mut a: usize, mut b: usize) -> usize {
+    while a != b {
+        while rank[a] > rank[b] {
+            a = dom[a];
+        }
+        while rank[b] > rank[a] {
+            b = dom[b];
+        }
+    }
+    a
+}
+
+/// Whether the expression reads the location.
+fn reads(e: &Expr, l: Loc) -> bool {
+    let mut yes = false;
+    e.visit(&mut |e| yes |= *e == Expr::Loc(l));
+    yes
+}
+
+fn replace(e: &Expr, l: Loc, by: &Expr) -> Expr {
+    let r = |e: &Expr| replace(e, l, by);
+    match e {
+        Expr::Loc(m) if *m == l => by.clone(),
+        Expr::Const(..) | Expr::Loc(_) => e.clone(),
+        // rsp + 8, where rsp is now rsp - 0x10, is one sum.
+        Expr::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => match (&**a, &**b, by) {
+            (Expr::Loc(m), Expr::Const(w, c), Expr::Bin(way @ (BinOp::Add | BinOp::Sub), base, d)) if *m == l => {
+                let Expr::Const(_, d) = **d else { return Expr::bin(*op, r(a), r(b)) };
+                let signed = |op: BinOp, c: u128| if op == BinOp::Add { c } else { c.wrapping_neg() };
+                plus((**base).clone(), *w, signed(*way, d).wrapping_add(signed(*op, *c)))
+            }
+            _ => Expr::bin(*op, r(a), r(b)),
+        },
+        Expr::Load(n, a) => Expr::load(*n, r(a)),
+        Expr::Un(op, a) => Expr::un(*op, r(a)),
+        Expr::Bin(op, a, b) => Expr::bin(*op, r(a), r(b)),
+        Expr::Cmp(op, a, b) => Expr::cmp(*op, r(a), r(b)),
+        Expr::Ite(c, a, b) => Expr::ite(r(c), r(a), r(b)),
+        Expr::Zext(w, a) => Expr::zext(*w, r(a)),
+        Expr::Sext(w, a) => Expr::sext(*w, r(a)),
+        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, r(a)),
+        Expr::Concat(a, b) => Expr::concat(r(a), r(b)),
+    }
+}
+
+/// `e + c`, or `e - c` where that is shorter.
+fn plus(e: Expr, w: Width, c: u128) -> Expr {
+    let c = c & mask(w);
+    if c == 0 {
+        e
+    } else if c > mask(w) >> 1 {
+        Expr::bin(BinOp::Sub, e, Expr::int(w, c.wrapping_neg()))
+    } else {
+        Expr::bin(BinOp::Add, e, Expr::int(w, c))
+    }
+}
+
+impl Emit<'_> {
+    fn block(&self, b: usize) -> &crate::ssa::Block {
+        // Only blocks of `order` are asked for, and those exist.
+        self.ssa.blocks[b].as_ref().expect("a block that is reached")
+    }
+
+    fn shorten(&mut self, v: V) -> V {
+        if self.options.mba { crate::shorten_all(self.g, v, &mut self.short) } else { v }
+    }
+
+    fn var(&self, l: Loc) -> usize {
+        self.ssa.index[&Var::Loc(l)]
+    }
+
+    fn prepare(&mut self) {
+        for b in self.order.clone() {
+            let effects = self.block(b).effects.clone();
+            self.effects[b] = effects
+                .into_iter()
+                .map(|e| match e {
+                    Effect::Store { bytes, addr, value } => {
+                        Effect::Store { bytes, addr: self.shorten(addr), value: self.shorten(value) }
+                    }
+                    e => e,
+                })
+                .collect();
+            let memory = self.block(b).after[self.ssa.index[&Var::Memory]];
+            self.memory_after.insert(b, memory);
+        }
+    }
+
+    fn memory(&self, (b, i): Place) -> V {
+        self.block(b).memory.get(i).copied().unwrap_or(self.memory_after[&b])
+    }
+
+    fn end_of(&self, b: usize) -> usize {
+        self.effects[b].len()
+    }
+
+    /// Stores to a private frame are only kept for calls that may read them. Those that no call can see go.
+    fn find_dead_frame_stores(&mut self) {
+        if self.frame.parts.is_empty() {
+            return;
+        }
+        let parts = &self.frame.parts;
+        let mut live: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); self.f.blocks.len()];
+        let rsp = self.var(Loc::Reg(RSP));
+        let mut changed = true;
+        while changed {
+            changed = false;
+            self.dead.clear();
+            for &b in self.order.iter().rev() {
+                let Some(block) = self.ssa.blocks[b].as_ref() else { continue };
+                let mut now: BTreeSet<usize> =
+                    block.end.targets().iter().flat_map(|t| live[*t].iter().copied()).collect();
+                if let End::Call(..) = block.end {
+                    let low = self.g.offset(block.out[rsp]).1 as i64;
+                    now.extend((0..parts.len()).filter(|i| parts[*i].0 >= low));
+                }
+                for (i, e) in block.effects.iter().enumerate().rev() {
+                    let Effect::Store { bytes, addr, .. } = e else { continue };
+                    let (base, o) = self.g.offset(*addr);
+                    let o = o as i64;
+                    let end = o.saturating_add((*bytes).into());
+                    if !self.g.is_frame(base) || end > 0 {
+                        continue;
+                    }
+                    let mine: Vec<usize> = (0..parts.len()).filter(|i| parts[*i].0 >= o && parts[*i].0 < end).collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    if !mine.iter().any(|p| now.contains(p)) {
+                        self.dead.insert((b, i));
+                    }
+                    mine.iter().for_each(|p| {
+                        now.remove(p);
+                    });
+                }
+                if now != live[b] {
+                    live[b] = now;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    /// The values that something visible needs, with the place where.
+    fn roots(&mut self) -> Vec<(V, Place)> {
+        let mut out = Vec::new();
+        for b in self.order.clone() {
+            for (i, e) in self.effects[b].iter().enumerate() {
+                if let Effect::Store { addr, value, .. } = e
+                    && !self.dead.contains(&(b, i))
+                {
+                    out.extend([(*addr, (b, i)), (*value, (b, i))]);
+                }
+            }
+            let at = (b, self.end_of(b));
+            match self.block(b).end.clone() {
+                End::If(c, ..) | End::Switch(c, ..) => out.push((self.shorten(c), at)),
+                End::Call(t, _) => {
+                    out.push((self.shorten(t), at));
+                    out.extend(self.call_values(b).into_iter().map(|(_, v)| (v, at)));
+                }
+                End::Ret(t) => {
+                    out.push((self.shorten(t), at));
+                    out.extend(self.return_values(b).into_iter().map(|(_, v)| (v, at)));
+                }
+                End::Goto(_) | End::Trap(_) => {}
+            }
+        }
+        out
+    }
+
+    /// What the registers that the call reads have to hold.
+    fn call_values(&mut self, b: usize) -> Vec<(Loc, V)> {
+        let End::Call(t, _) = self.block(b).end else { return Vec::new() };
+        let target = self.g.as_const(t).map(|t| t as u64);
+        let out = call_reads(self.f.abi, self.options, target);
+        let out: Vec<(Loc, V)> = out.into_iter().map(|l| (l, self.block(b).out[self.var(l)])).collect();
+        out.into_iter().map(|(l, v)| (l, self.shorten(v))).collect()
+    }
+
+    fn return_values(&mut self, b: usize) -> Vec<(Loc, V)> {
+        let out = return_reads(self.f.abi, self.options);
+        let out: Vec<(Loc, V)> = out.into_iter().map(|l| (l, self.block(b).out[self.var(l)])).collect();
+        out.into_iter().map(|(l, v)| (l, self.shorten(v))).collect()
+    }
+
+    /// The value a join takes on the way from `p`.
+    fn argument(&mut self, var: usize, p: usize) -> V {
+        let v = self.block(p).after[var];
+        self.shorten(v)
+    }
+
+    fn find_joins(&mut self) {
+        let mut work: Vec<V> = self.roots().into_iter().map(|r| r.0).collect();
+        let mut seen: HashSet<V> = HashSet::new();
+        while let Some(v) = work.pop() {
+            if self.g.width(v) == 0 || !seen.insert(v) {
+                continue;
+            }
+            if let Node::Leaf(Leaf::Phi(b, var)) = self.g.node(v) {
+                let (b, var) = (b as usize, var as usize);
+                self.joins.insert(v, (b, var));
+                for p in self.preds[b].clone() {
+                    work.push(self.argument(var, p));
+                }
+            }
+            work.extend(self.g.children(v));
+        }
+        self.find_covered_stores(&seen);
+    }
+
+    /// Marks stores that a later one in the same block covers before anything could read them.
+    fn find_covered_stores(&mut self, live: &HashSet<V>) {
+        let read: HashSet<V> = live
+            .iter()
+            .filter_map(|v| if let Node::Load(_, _, m) = self.g.node(*v) { Some(m) } else { None })
+            .collect();
+        for b in self.order.clone() {
+            let block = self.block(b);
+            let stores: Vec<(usize, u8, V)> = (0..block.effects.len())
+                .filter_map(|i| match block.effects[i] {
+                    Effect::Store { bytes, addr, .. } => Some((i, bytes, addr)),
+                    Effect::Havoc(_) => None,
+                })
+                .collect();
+            let mut gone = Vec::new();
+            for (k, (i, n, a)) in stores.iter().enumerate() {
+                for (j, m, c) in stores[k + 1..].iter().take(64) {
+                    if block.memory[i + 1..=*j].iter().any(|x| read.contains(x)) {
+                        break;
+                    }
+                    let ((p, x), (q, y)) = (self.g.offset(*a), self.g.offset(*c));
+                    let d = (x as u64).wrapping_sub(y as u64);
+                    if p == q && d <= 16 && d + u64::from(*n) <= u64::from(*m) {
+                        gone.push((b, *i));
+                        break;
+                    }
+                }
+            }
+            self.dead.extend(gone);
+        }
+    }
+
+    // ----- registers -----
+
+    /// Finds out what the registers hold at every block of the new function.
+    fn follow_registers(&mut self) {
+        let mut entry = Hold::new();
+        for l in crate::places() {
+            let v = self.g.leaf(Leaf::Entry(l), l.width());
+            entry.insert(l, v);
+        }
+        let calls: Vec<usize> =
+            self.order.iter().copied().filter(|b| matches!(self.block(*b).end, End::Call(..))).collect();
+        let rsp = Loc::Reg(RSP);
+        let wanted: BTreeMap<usize, Vec<(Loc, V)>> = calls.iter().map(|b| (*b, self.call_values(*b))).collect();
+        let mut depths: Vec<V> = wanted.values().flatten().filter(|x| x.0 == rsp).map(|x| x.1).collect();
+        depths.sort_unstable();
+        depths.dedup();
+        if let [v] = depths.as_slice()
+            && *v != entry[&rsp]
+            && self.g.is_frame(self.g.offset(*v).0)
+        {
+            self.rsp_at_start = Some(*v);
+            entry.insert(rsp, *v);
+        }
+        let mut hold: Vec<Option<Hold>> = vec![None; self.f.blocks.len()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in self.order.clone() {
+                let mut now: Option<Hold> = (b == 0).then(|| entry.clone());
+                for p in &self.preds[b] {
+                    if hold[*p].is_none() {
+                        continue;
+                    }
+                    let other = &self.hold_after[*p];
+                    now = Some(match now {
+                        None => other.clone(),
+                        Some(n) => n.into_iter().filter(|(l, v)| other.get(l) == Some(v)).collect(),
+                    });
+                }
+                let Some(now) = now else { continue };
+                let mut after = now.clone();
+                if let Some(w) = wanted.get(&b) {
+                    after.extend(w.iter().copied());
+                    clobber(self.f.abi, |l| {
+                        let v = self.g.leaf(Leaf::After(b as u32, l), l.width());
+                        after.insert(l, v);
+                    });
+                }
+                if hold[b].as_ref() != Some(&now) || self.hold_after[b] != after {
+                    changed = true;
+                    self.hold_after[b] = after;
+                    hold[b] = Some(now);
+                }
+            }
+        }
+        self.hold = hold.into_iter().map(Option::unwrap_or_default).collect();
+    }
+
+    fn hold_at(&self, (b, i): Place) -> &Hold {
+        if i > self.end_of(b) { &self.hold_after[b] } else { &self.hold[b] }
+    }
+
+    /// The register that holds a value at a place, or `rsp` and an offset.
+    fn held(&self, v: V, hold: &Hold) -> Option<Expr> {
+        if let Node::Leaf(Leaf::Entry(l) | Leaf::After(_, l)) = self.g.node(v)
+            && hold.get(&l) == Some(&v)
+        {
+            return Some(Expr::Loc(l));
+        }
+        let (base, o) = self.g.offset(v);
+        if self.g.is_frame(base)
+            && let Some(sp) = hold.get(&Loc::Reg(RSP))
+            && let (b, at) = self.g.offset(*sp)
+            && b == base
+        {
+            return Some(plus(Expr::reg(RSP), 64, o.wrapping_sub(at)));
+        }
+        if let Node::Leaf(_) = self.g.node(v) {
+            return hold.iter().find(|x| *x.1 == v).map(|x| Expr::Loc(*x.0));
+        }
+        None
+    }
+
+    // ----- names -----
+
+    fn new_name(&mut self, v: V) -> Loc {
+        let l = Loc::Tmp(self.next, self.g.width(v));
+        self.next += 1;
+        self.names.insert(v, l);
+        l
+    }
+
+    /// The last place that comes before all of these on every way.
+    fn meet(&self, places: &[Place]) -> Place {
+        let mut out = places[0];
+        for p in &places[1..] {
+            if p.0 == out.0 {
+                out.1 = out.1.min(p.1);
+                continue;
+            }
+            let d = common(&self.dominator, &self.rank, out.0, p.0);
+            out = match (d == out.0, d == p.0) {
+                (true, _) => out,
+                (_, true) => *p,
+                _ => (d, self.end_of(d)),
+            };
+        }
+        out
+    }
+
+    /// The nearest place at or before `p` where the load `v` gives its value.
+    fn climb(&self, v: V, p: Place) -> Option<Place> {
+        let (mut b, mut i) = p;
+        loop {
+            if let Some(i) = (0..=i).rev().find(|i| self.g.loads_same(v, self.memory((b, *i)))) {
+                return Some((b, i));
+            }
+            if b == 0 {
+                return None;
+            }
+            b = self.dominator[b];
+            i = self.end_of(b);
+        }
+    }
+
+    /// Decides which values get a temporary, and where. Children have lower numbers than what is made of them,
+    /// so going down the numbers meets every use of a value before the value.
+    fn name_values(&mut self) -> Option<()> {
+        let mut uses: BTreeMap<V, Vec<Place>> = BTreeMap::new();
+        let mut count: HashMap<V, u32> = HashMap::new();
+        let mut roots = self.roots();
+        for (v, (b, var)) in self.joins.clone() {
+            self.new_name(v);
+            for p in self.preds[b].clone() {
+                // After a call, and otherwise at the end of the block.
+                let i = self.end_of(p) + usize::from(matches!(self.block(p).end, End::Call(..)));
+                roots.push((self.argument(var, p), (p, i)));
+            }
+        }
+        for (v, p) in roots {
+            uses.entry(v).or_default().push(p);
+            *count.entry(v).or_default() += 1;
+        }
+        let mut chosen: Vec<(Place, V)> = Vec::new();
+        while let Some((v, mut places)) = uses.pop_last() {
+            places.sort_unstable();
+            places.dedup();
+            let mut place = None;
+            match self.g.node(v) {
+                Node::Const(_) | Node::Leaf(Leaf::Phi(..)) => continue,
+                Node::Leaf(l) => {
+                    if places.iter().all(|p| self.held(v, self.hold_at(*p)).is_some()) {
+                        continue;
+                    }
+                    place = Some(match l {
+                        Leaf::After(b, _) => {
+                            let b = b as usize;
+                            let next = self.block(b).end.targets()[0];
+                            if self.preds[next].len() == 1 { (next, 0) } else { (b, self.end_of(b) + 1) }
+                        }
+                        // Written by the statement itself.
+                        Leaf::Havoc(..) => {
+                            self.new_name(v);
+                            continue;
+                        }
+                        _ => (0, 0),
+                    });
+                }
+                Node::Load(..) => {
+                    let mut p = self.meet(&places);
+                    let shared = count[&v] > 1 && self.g.cost(v) > SHORT;
+                    if shared || !places.iter().all(|p| self.g.loads_same(v, self.memory(*p))) {
+                        p = self.climb(v, p)?;
+                        place = Some(p);
+                    }
+                }
+                _ => {
+                    // An offset from rsp is written as such.
+                    let frame = self.g.is_frame(self.g.offset(v).0);
+                    if frame && places.iter().all(|p| self.held(v, self.hold_at(*p)).is_some()) {
+                        continue;
+                    }
+                    if count[&v] > 1 && self.g.cost(v) > SHORT {
+                        place = Some(self.meet(&places));
+                    }
+                }
+            }
+            if let Some(p) = place {
+                self.new_name(v);
+                chosen.push((p, v));
+                places = vec![p];
+            }
+            for c in self.g.children(v).filter(|c| self.g.width(*c) > 0) {
+                uses.entry(c).or_default().extend(&places);
+                *count.entry(c).or_default() += 1;
+            }
+        }
+        // Lower numbers first: a value may be made of others that get a name at the same place.
+        chosen.sort_unstable();
+        for (p, v) in chosen {
+            self.at.entry(p).or_default().push(v);
+        }
+        Some(())
+    }
+
+    // ----- writing -----
+
+    fn leaf(&self, v: V, at: Place, own: Option<V>) -> Result<Expr, V> {
+        if own != Some(v)
+            && let Some(l) = self.names.get(&v)
+        {
+            return Ok(Expr::Loc(*l));
+        }
+        if let Some(e) = self.held(v, self.hold_at(at)) {
+            return Ok(e);
+        }
+        if let Node::Load(n, a, _) = self.g.node(v)
+            && self.g.loads_same(v, self.memory(at))
+        {
+            return Ok(Expr::load(n, self.expr(a, at, None)?));
+        }
+        Err(v)
+    }
+
+    fn expr(&self, v: V, at: Place, own: Option<V>) -> Result<Expr, V> {
+        self.g.write(v, &mut |_, x| self.leaf(x, at, own))
+    }
+
+    fn write_names(&self, at: Place, out: &mut Vec<Stmt>) -> Option<()> {
+        for v in self.at.get(&at).into_iter().flatten() {
+            out.push(Stmt::Set(self.names[v], self.expr(*v, at, Some(*v)).ok()?));
+        }
+        Some(())
+    }
+
+    /// Does all assignments at once, one after the other; then `tail` is evaluated as if before them.
+    fn parallel(&mut self, mut sets: Vec<(Loc, Expr)>, tail: Option<Expr>, out: &mut Vec<Stmt>) -> Option<Expr> {
+        sets.retain(|(l, e)| *e != Expr::Loc(*l));
+        let mut tail = tail;
+        if let Some(t) = &mut tail {
+            for (l, e) in &sets {
+                if !reads(t, *l) {
+                    continue;
+                }
+                // rsp = rsp + 8: what was rsp is rsp - 8 now.
+                let back = match e {
+                    Expr::Bin(op @ (BinOp::Add | BinOp::Sub), a, c) if **a == Expr::Loc(*l) => match (op, &**c) {
+                        (BinOp::Add, Expr::Const(w, c)) => Some((*w, c.wrapping_neg())),
+                        (_, Expr::Const(w, c)) => Some((*w, *c)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match back {
+                    Some((w, c)) => {
+                        let by = plus(Expr::Loc(*l), w, c);
+                        *t = replace(t, *l, &by);
+                    }
+                    None => {
+                        let keep = Loc::Tmp(self.next, 64);
+                        self.next += 1;
+                        out.push(Stmt::Set(keep, t.clone()));
+                        *t = Expr::Loc(keep);
+                        break;
+                    }
+                }
+            }
+        }
+        while !sets.is_empty() {
+            let free = |i: usize| (0..sets.len()).all(|j| j == i || !reads(&sets[j].1, sets[i].0));
+            match (0..sets.len()).find(|i| free(*i)) {
+                Some(i) => {
+                    let (l, e) = sets.remove(i);
+                    out.push(Stmt::Set(l, e));
+                }
+                None => {
+                    // They go round in a circle: one is computed aside.
+                    let keep = Loc::Tmp(self.next, sets[0].0.width());
+                    self.next += 1;
+                    out.push(Stmt::Set(keep, std::mem::replace(&mut sets[0].1, Expr::Loc(keep))));
+                }
+            }
+        }
+        tail
+    }
+
+    /// The assignments to the joins of `to` on the way from `from`.
+    fn copies(&mut self, from: usize, to: usize, out: &mut Vec<Stmt>) -> Option<()> {
+        let call = matches!(self.block(from).end, End::Call(..));
+        let at = (from, self.end_of(from) + usize::from(call));
+        let mut sets = Vec::new();
+        for (v, (_, var)) in self.joins.clone().into_iter().filter(|j| j.1.0 == to) {
+            let arg = self.argument(var, from);
+            sets.push((self.names[&v], self.expr(arg, at, None).ok()?));
+        }
+        self.parallel(sets, None, out);
+        Some(())
+    }
+
+    fn write(&mut self) -> Option<Function> {
+        let mut blocks: Vec<IrBlock> = (0..self.f.blocks.len())
+            .map(|i| IrBlock { addr: self.f.blocks[i].addr, stmts: Vec::new(), term: Some(Term::Trap(0)) })
+            .collect();
+        for b in self.order.clone() {
+            let mut out = Vec::new();
+            if b == 0
+                && let Some(v) = self.rsp_at_start
+            {
+                out.push(Stmt::Set(Loc::Reg(RSP), plus(Expr::reg(RSP), 64, self.g.offset(v).1)));
+            }
+            for i in 0..self.end_of(b) {
+                self.write_names((b, i), &mut out)?;
+                match self.effects[b][i] {
+                    Effect::Store { bytes, addr, value } if !self.dead.contains(&(b, i)) => out.push(Stmt::Store {
+                        bytes,
+                        addr: self.expr(addr, (b, i), None).ok()?,
+                        value: self.expr(value, (b, i), None).ok()?,
+                    }),
+                    Effect::Havoc(v) => out.extend(self.names.get(&v).map(|l| Stmt::Havoc(*l))),
+                    Effect::Store { .. } => {}
+                }
+            }
+            let at = (b, self.end_of(b));
+            self.write_names(at, &mut out)?;
+            let end = self.block(b).end.clone();
+            let term = match end {
+                End::Goto(t) => {
+                    self.copies(b, t, &mut out)?;
+                    Term::Goto(t)
+                }
+                End::Trap(n) => Term::Trap(n),
+                End::If(c, x, y) => {
+                    let c = self.shorten(c);
+                    let c = self.expr(c, at, None).ok()?;
+                    let (x, y) = (self.edge(b, x, &mut blocks)?, self.edge(b, y, &mut blocks)?);
+                    match c {
+                        Expr::Const(_, c) => Term::Goto(if c == 1 { x } else { y }),
+                        // The opposite of a condition is written by changing the ways.
+                        Expr::Un(UnOp::Not, c) => Term::If((*c).clone(), y, x),
+                        c => Term::If(c, x, y),
+                    }
+                }
+                End::Switch(v, cases, other) => {
+                    let v = self.shorten(v);
+                    let v = self.expr(v, at, None).ok()?;
+                    let mut ways: BTreeMap<usize, usize> = BTreeMap::new();
+                    for t in cases.iter().map(|c| c.1).chain([other]) {
+                        if !ways.contains_key(&t) {
+                            ways.insert(t, self.edge(b, t, &mut blocks)?);
+                        }
+                    }
+                    Term::Switch(v, cases.iter().map(|c| (c.0, ways[&c.1])).collect(), ways[&other])
+                }
+                End::Call(t, next) => {
+                    let t = self.shorten(t);
+                    let mut sets = Vec::new();
+                    for (l, v) in self.call_values(b) {
+                        if self.hold[b].get(&l) != Some(&v) {
+                            sets.push((l, self.expr(v, at, None).ok()?));
+                        }
+                    }
+                    let t = self.expr(t, at, None).ok()?;
+                    let t = self.parallel(sets, Some(t), &mut out)?;
+                    let next = self.edge(b, next, &mut blocks)?;
+                    Term::Call(t, next)
+                }
+                End::Ret(t) => {
+                    let t = self.shorten(t);
+                    let mut sets = Vec::new();
+                    for (l, v) in self.return_values(b) {
+                        if self.hold[b].get(&l) != Some(&v) {
+                            sets.push((l, self.expr(v, at, None).ok()?));
+                        }
+                    }
+                    let t = self.expr(t, at, None).ok()?;
+                    Term::Ret(self.parallel(sets, Some(t), &mut out)?)
+                }
+            };
+            blocks[b].stmts = out;
+            blocks[b].term = Some(term);
+        }
+        let f = Function { blocks, ..self.f.clone() };
+        f.check().ok()?;
+        Some(f)
+    }
+
+    /// Where the way from `b` to `to` leads: there, or to a new block that sets the joins first.
+    fn edge(&mut self, b: usize, to: usize, blocks: &mut Vec<IrBlock>) -> Option<usize> {
+        let mut stmts = Vec::new();
+        self.write_names((b, self.end_of(b) + 1), &mut stmts)?;
+        self.copies(b, to, &mut stmts)?;
+        if stmts.is_empty() {
+            return Some(to);
+        }
+        blocks.push(IrBlock { addr: None, stmts, term: Some(Term::Goto(to)) });
+        Some(blocks.len() - 1)
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "firefly-simplify"
+description = "Firefly's own simplifier: it proposes, the prover decides"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+firefly-ir = { path = "../firefly-ir" }
+
+[lints]
+workspace = true

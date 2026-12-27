@@ -1,0 +1,337 @@
+//! Whole functions: what the simplifier returns does the same as what it was given, and is shorter.
+
+use std::collections::BTreeMap;
+
+use firefly_ir::interp::{End, State, World, mix, run};
+use firefly_ir::text::parse;
+use firefly_ir::{Abi, Function, Loc, RSP};
+use firefly_simplify::{Nobody, Options, Outcome, Pattern, simplify};
+
+/// What a caller and the functions called can see.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    end: End,
+    out: Vec<u128>,
+    memory: BTreeMap<u64, u8>,
+    calls: Vec<Vec<u128>>,
+}
+
+struct Outside {
+    calls: Vec<Vec<u128>>,
+    rsp: u64,
+}
+
+impl World for Outside {
+    fn havoc(&mut self, _: Loc) -> u128 {
+        0
+    }
+
+    fn call(&mut self, target: u64, s: &mut State) -> bool {
+        let regs = [7, 6, 2, 1, 8, 9, 0, 10, RSP];
+        let mut call: Vec<u128> = regs.iter().map(|r| s.get(Loc::Reg(*r))).collect();
+        call.push(target.into());
+        // The arguments on the stack.
+        call.push(s.load(s.get(Loc::Reg(RSP)) as u64, 16));
+        call.push(outside(s, self.rsp).iter().fold(0, |h, (a, b)| u128::from(mix(h as u64 ^ mix(*a) ^ u64::from(*b)))));
+        let n = self.calls.len() as u64;
+        self.calls.push(call);
+        for r in (0..16).filter(|r| !Abi::SysV.preserved().contains(r)) {
+            s.set(Loc::Reg(r), mix(n << 8 | u64::from(r)).into());
+        }
+        for x in 0..16 {
+            s.set(Loc::Xmm(x), mix(n << 8 | u64::from(x) | 64).into());
+        }
+        for x in firefly_ir::Flag::ALL {
+            s.set(Loc::Flag(x), 0);
+        }
+        s.store(0x5000, 8, mix(n).into());
+        true
+    }
+}
+
+/// Memory that is not below the first `rsp`.
+fn outside(s: &State, rsp: u64) -> BTreeMap<u64, u8> {
+    s.mem.iter().filter(|(a, _)| **a >= rsp || **a < rsp - 0x1000).map(|(a, b)| (*a, *b)).collect()
+}
+
+fn watch(f: &Function, start: &State) -> Seen {
+    let mut s = start.clone();
+    let rsp = start.get(Loc::Reg(RSP)) as u64;
+    let mut w = Outside { calls: vec![], rsp };
+    let end = run(f, &mut s, &mut w, 3000);
+    let mut out: Vec<u128> = [0, 2, 3, 4, 5, 12, 13, 14, 15].iter().map(|r| s.get(Loc::Reg(*r))).collect();
+    out.push(s.get(Loc::Xmm(0)));
+    if !matches!(end, End::Ret(_)) {
+        out.clear();
+    }
+    Seen { end, out, memory: outside(&s, rsp), calls: w.calls }
+}
+
+fn states() -> impl Iterator<Item = State> {
+    (0..60u64).map(|n| {
+        let mut s = State { fill: n, ..State::default() };
+        for r in 0..16u8 {
+            let x = mix(n << 8 | u64::from(r));
+            let v = match n % 4 {
+                0 => x % 5,
+                1 => x % 300,
+                2 => u64::MAX - x % 3,
+                _ => x,
+            };
+            s.set(Loc::Reg(r), v.into());
+        }
+        s.set(Loc::Reg(RSP), 0x7fff_0000);
+        s
+    })
+}
+
+fn same(f: &Function, g: &Function) {
+    for s in states() {
+        let (a, b) = (watch(f, &s), watch(g, &s));
+        if a.end == End::Steps || b.end == End::Steps {
+            continue;
+        }
+        assert_eq!(a, b, "\n{f}\n{g}");
+    }
+}
+
+fn function(body: &str) -> Function {
+    parse(&format!("fn f @ 0x1000 sysv {{\n{body}\n}}")).unwrap()
+}
+
+fn done(body: &str) -> Outcome {
+    let f = function(body);
+    let out = simplify(&f, &Options::default(), &mut Nobody).expect("something to do");
+    same(&f, &out.function);
+    out
+}
+
+fn text(o: &Outcome) -> String {
+    let all = o.function.to_string();
+    let lines: Vec<&str> = all.lines().map(|l| l.trim_end()).collect();
+    lines[1..lines.len() - 1].join("\n")
+}
+
+const PROLOGUE: &str = "
+    mem64[rsp - 8] = rbp
+    rsp = rsp - 8
+    rbp = rsp";
+const EPILOGUE: &str = "
+    rbp = mem64[rsp]
+    rsp = rsp + 8
+    rsp = rsp + 8
+    ret mem64[rsp - 8]";
+
+#[test]
+fn a_frame_disappears() {
+    let o = done(&format!(
+        "bb0: {PROLOGUE}
+         mem32[rbp - 4] = rdi[31:0]
+         mem32[rbp - 8] = rsi[31:0]
+         rax = zx64(mem32[rbp - 4])
+         rcx = zx64(mem32[rbp - 8])
+         rax = zx64((rax[31:0] & rcx[31:0]) + (rax[31:0] | rcx[31:0]))
+         rdx = 0
+         {EPILOGUE}"
+    ));
+    assert_eq!(
+        text(&o),
+        "bb0:
+  rax = zx64(rdi[31:0] + rsi[31:0])
+  rdx = 0
+  rsp = rsp + 8
+  ret mem64[rsp - 8]"
+    );
+    assert!(o.patterns.contains(&Pattern::Mba) && o.patterns.contains(&Pattern::StackSlots));
+}
+
+#[test]
+fn an_opaque_predicate() {
+    let o = done(
+        "bb0:
+           t0:32 = rdi[31:0] * (rdi[31:0] + 1)
+           zf = t0:32[0:0] == 0
+           if zf goto bb1 else bb2
+         bb1:
+           rax = rdi + 1
+           rsp = rsp + 8
+           ret mem64[rsp - 8]
+         bb2:
+           mem8[rdi] = 1
+           trap 3",
+    );
+    assert_eq!(text(&o), "bb0:\n  rax = rdi + 1\n  rsp = rsp + 8\n  ret mem64[rsp - 8]");
+    assert!(o.patterns.contains(&Pattern::OpaquePredicate));
+}
+
+/// int f(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }
+fn flattened() -> String {
+    format!(
+        "bb0: {PROLOGUE}
+           mem32[rbp - 4] = rdi[31:0]
+           mem32[rbp - 0x14] = 0x1111
+           goto bb1
+         bb1:
+           t0:32 = mem32[rbp - 0x14]
+           if t0:32 == 0x1111 goto bb5 else bb2
+         bb2:
+           if t0:32 == 0x2222 goto bb6 else bb3
+         bb3:
+           if t0:32 == 0x3333 goto bb7 else bb4
+         bb4:
+           if t0:32 == 0x4444 goto bb8 else bb1
+         bb5:
+           mem32[rbp - 8] = 0
+           mem32[rbp - 12] = 0
+           mem32[rbp - 0x14] = 0x2222
+           goto bb1
+         bb6:
+           rax = 0x4444
+           rcx = 0x3333
+           t1:32 = mem32[rbp - 12]
+           rax = ite(t1:32 <s mem32[rbp - 4], rcx, rax)
+           mem32[rbp - 0x14] = rax[31:0]
+           goto bb1
+         bb7:
+           mem32[rbp - 8] = mem32[rbp - 8] + mem32[rbp - 12]
+           mem32[rbp - 12] = mem32[rbp - 12] + 1
+           mem32[rbp - 0x14] = 0x2222
+           goto bb1
+         bb8:
+           rax = zx64(mem32[rbp - 8])
+           rcx = 0
+           rdx = 0
+           {EPILOGUE}"
+    )
+}
+
+#[test]
+fn a_flattened_loop() {
+    let o = done(&flattened());
+    assert_eq!(
+        text(&o),
+        "bb0:
+  t0:32 = 0
+  t1:32 = 0
+  goto bb1
+bb1:
+  if t0:32 <s rdi[31:0] goto bb2 else bb3
+bb2:
+  t1:32 = t0:32 + t1:32
+  t0:32 = t0:32 + 1
+  goto bb1
+bb3:
+  rax = zx64(t1:32)
+  rdx = 0
+  rsp = rsp + 8
+  ret mem64[rsp - 8]"
+    );
+    assert!(o.patterns.contains(&Pattern::Flattening));
+}
+
+/// Random functions: blocks with random statements over few registers, stack slots and memory.
+struct Maker {
+    n: u64,
+}
+
+impl Maker {
+    fn below(&mut self, n: u64) -> u64 {
+        self.n += 1;
+        mix(self.n) % n
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len() as u64) as usize]
+    }
+
+    /// 32 bits.
+    fn value(&mut self, deep: u8) -> String {
+        if deep == 0 {
+            let leaves = [
+                "rdi[31:0]",
+                "rsi[31:0]",
+                "rax[31:0]",
+                "rcx[31:0]",
+                "rbx[31:0]",
+                "mem32[rsp - 0x10]",
+                "mem32[rsp - 0x14]",
+                "mem32[rsp - 0x18]",
+                "mem32[rdi + 4]",
+                "zx32(mem8[rsi])",
+                "5:32",
+                "0x1234:32",
+                "1:32",
+                "0:32",
+                "mem32[rsp - 0x12]",
+            ];
+            return self.pick(&leaves).into();
+        }
+        let (a, b) = (self.value(deep - 1), self.value(deep - 1));
+        let op = self.pick(&["+", "-", "*", "&", "|", "^", "+", "^", "<<", ">>u", ">>s", "/u", "%s"]);
+        match self.below(8) {
+            0 => format!("~({a})"),
+            1 => format!("ite({}, {a}, {b})", self.test()),
+            _ => format!("(({a}) {op} ({b}))"),
+        }
+    }
+
+    fn test(&mut self) -> String {
+        let (a, b) = (self.value(1), self.value(0));
+        let op = self.pick(&["==", "!=", "<u", "<=u", "<s", "<=s"]);
+        match self.below(4) {
+            0 => "zf".into(),
+            _ => format!("({a}) {op} ({b})"),
+        }
+    }
+
+    fn statement(&mut self) -> String {
+        let deep = self.below(3) as u8;
+        let v = self.value(deep);
+        match self.below(14) {
+            0..5 => format!("{} = zx64({v})", self.pick(&["rax", "rcx", "rbx", "rdx", "rdi"])),
+            5..9 => format!("mem32[{}] = {v}", self.pick(&["rsp - 0x10", "rsp - 0x14", "rsp - 0x18", "rsp - 0x14"])),
+            9 => format!("mem16[rsp - 0x12] = ({v})[15:0]"),
+            10 => format!("mem32[{}] = {v}", self.pick(&["rdi + 4", "rsi", "rdi + 6", "rcx"])),
+            11 => format!("zf = {}", self.test()),
+            12 => format!("mem64[rsp - 0x18] = sx64({v})"),
+            _ => format!("rcx = mem64[{}]", self.pick(&["rsp - 0x18", "rdi", "rsp - 0x14"])),
+        }
+    }
+
+    fn function(&mut self) -> String {
+        let blocks = 1 + self.below(9);
+        let mut out = String::new();
+        for b in 0..blocks {
+            out += &format!("bb{b}:\n");
+            for _ in 0..self.below(6) {
+                out += &format!("  {}\n", self.statement());
+            }
+            let (x, y) = (self.below(blocks), self.below(blocks));
+            out += &match self.below(9) {
+                0 | 1 => format!("  goto bb{x}\n"),
+                2 => format!("  rsp = rsp - 0x28 call 0x4000 then bb{blocks}\n"),
+                3 => format!("  switch zx64({} & 3) {{ 1: bb{x}, 3: bb{y}, else: bb{blocks} }}\n", self.value(1)),
+                4 => format!("  goto bb{blocks}\n"),
+                _ => format!("  if {} goto bb{x} else bb{y}\n", self.test()),
+            };
+        }
+        // Calls lower rsp; the way out puts it back.
+        out + &format!("bb{blocks}:\n  rsp = rbp + 8\n  ret mem64[rsp - 8]\n")
+    }
+}
+
+#[test]
+fn random_functions() {
+    let mut shorter = 0;
+    for n in 0..1500u64 {
+        let mut m = Maker { n: n << 32 };
+        let mut f = function(&m.function());
+        // rbp keeps the rsp of the entry; the test gives it that value.
+        f.blocks[0].stmts.insert(0, firefly_ir::Stmt::Set(Loc::Reg(5), firefly_ir::Expr::reg(RSP)));
+        let options = Options { keep_stack_arguments: n % 2 == 0, ..Options::default() };
+        let Some(o) = simplify(&f, &options, &mut Nobody) else { continue };
+        same(&f, &o.function);
+        shorter += usize::from(firefly_simplify::size(&o.function) < firefly_simplify::size(&f));
+    }
+    assert!(shorter > 1200, "{shorter}");
+}
