@@ -1,0 +1,542 @@
+fn gcd @ 0x201410 sysv {
+bb0: # 0x201410
+  t0:64 = zx64(rdi[31:0])
+  t1:64 = rdx
+  if rsi[31:0] == 0 goto bb6 else bb1
+bb1: # 0x201416
+  t2:64 = zx64(rdi[31:0])
+  t3:64 = zx64(rsi[31:0])
+  goto bb2
+bb2: # 0x201424
+  if t3:64[31:0] != 0 goto bb3 else bb7
+bb3: # 0x201424
+  t1:64 = zx64(t2:64[31:0] %u t3:64[31:0])
+  if t2:64[31:0] %u t3:64[31:0] != 0 goto bb4 else bb5
+bb4:
+  t2:64 = zx64(t3:64[31:0])
+  t3:64 = t1:64
+  goto bb2
+bb5:
+  t0:64 = zx64(t3:64[31:0])
+  goto bb6
+bb6: # 0x20142e
+  rax = t0:64
+  rdx = t1:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7: # 0x201424
+  trap 0
+}
+
+=== RIGHT: binary GCD (Stein's algorithm) using only shifts, subtractions, and parity tests with no division or remainder
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:32 = rdi[31:0]
+  t1:32 = rsi[31:0]
+  if t1:32 == 0 goto bb1 else bb2
+bb1:
+  rax = zx64(t0:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb2:
+  if t0:32 == 0 goto bb3 else bb4
+bb3:
+  rax = zx64(t1:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb4:
+  t2:32 = 0:32
+  goto bb5
+bb5:
+  if ((t0:32 | t1:32) & 1) == 0 goto bb6 else bb7
+bb6:
+  t0:32 = t0:32 >>u 1
+  t1:32 = t1:32 >>u 1
+  t2:32 = t2:32 + 1
+  goto bb5
+bb7:
+  if (t0:32 & 1) == 0 goto bb8 else bb9
+bb8:
+  t0:32 = t0:32 >>u 1
+  goto bb7
+bb9:
+  if (t1:32 & 1) == 0 goto bb10 else bb11
+bb10:
+  t1:32 = t1:32 >>u 1
+  goto bb9
+bb11:
+  t3:1 = t0:32 >u t1:32
+  t4:32 = ite(t3:1, t1:32, t0:32)
+  t5:32 = ite(t3:1, t0:32, t1:32)
+  t0:32 = t4:32
+  t1:32 = t5:32 - t4:32
+  if t1:32 != 0 goto bb9 else bb12
+bb12:
+  rax = zx64(t0:32 << t2:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: branchless repeated-subtraction Euclidean loop with no division, remainder, or shifts
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:32 = rdi[31:0]
+  t1:32 = rsi[31:0]
+  if t1:32 == 0 goto bb1 else bb2
+bb1:
+  rax = zx64(t0:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb2:
+  if t0:32 == 0 goto bb3 else bb4
+bb3:
+  rax = zx64(t1:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb4:
+  if t0:32 == t1:32 goto bb6 else bb5
+bb5:
+  t2:1 = t0:32 >u t1:32
+  t3:32 = ite(t2:1, t0:32 - t1:32, t0:32)
+  t4:32 = ite(t2:1, t1:32, t1:32 - t0:32)
+  t0:32 = t3:32
+  t1:32 = t4:32
+  goto bb4
+bb6:
+  rax = zx64(t0:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: 64-bit state-machine dispatcher with switch, bitwise zero test, and remainder computed as a - (a /u b) * b
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:64 = zx64(rdi[31:0])
+  t1:64 = zx64(rsi[31:0])
+  t2:64 = rdx
+  t3:64 = 0:64
+  t4:64 = 0x11:64
+  goto bb1
+bb1:
+  switch t4:64 { 0x11: bb2, 0x22: bb3, 0x33: bb4, 0x44: bb5, else: bb6 }
+bb2:
+  t5:1 = ((t1:64 | (0:64 - t1:64)) >>u 63) == 0
+  t4:64 = ite(t5:1, 0x44:64, 0x22:64)
+  goto bb1
+bb3:
+  t6:64 = t0:64 /u t1:64
+  t3:64 = t0:64 - (t6:64 * t1:64)
+  t2:64 = t3:64
+  t4:64 = ite(t3:64 == 0, 0x33:64, 0x22:64)
+  t0:64 = ite(t3:64 == 0, t0:64, t1:64)
+  t1:64 = ite(t3:64 == 0, t1:64, t3:64)
+  goto bb1
+bb4:
+  t0:64 = t1:64
+  t4:64 = 0x44:64
+  goto bb1
+bb5:
+  rax = t0:64
+  rdx = t2:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb6:
+  rax = t0:64
+  rdx = t2:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: 2x-unrolled Euclidean loop starting from swapped arguments (rsi, rdi) packed inside xmm0 with xmm0 saved and restored via xmm1
+fn gcd @ 0x201410 sysv {
+bb0:
+  xmm1 = xmm0
+  t0:64 = zx64(rsi[31:0])
+  t1:64 = zx64(rdi[31:0])
+  if t0:64 == 0 goto bb1 else bb2
+bb1:
+  xmm0 = xmm1
+  rax = t1:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb2:
+  if t1:64 == 0 goto bb3 else bb4
+bb3:
+  xmm0 = xmm1
+  rax = t0:64
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb4:
+  xmm0 = cat(t0:64, t1:64)
+  goto bb5
+bb5:
+  t2:32 = xmm0[95:64]
+  t3:32 = xmm0[31:0]
+  t4:32 = t2:32 %u t3:32
+  if t4:32 == 0 goto bb6 else bb7
+bb6:
+  xmm0 = xmm1
+  rax = zx64(t3:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7:
+  t5:32 = t3:32 %u t4:32
+  if t5:32 == 0 goto bb8 else bb9
+bb8:
+  xmm0 = xmm1
+  rax = zx64(t4:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb9:
+  xmm0 = cat(zx64(t4:32), zx64(t5:32))
+  goto bb5
+}
+
+=== RIGHT: nested restoring binary long division replacing %u inside the Euclidean loop with working state kept in saved and restored rbx, r12, and r13
+fn gcd @ 0x201410 sysv {
+bb0:
+  r8 = rbx
+  r9 = r12
+  r10 = r13
+  rbx = zx64(rdi[31:0])
+  r12 = zx64(rsi[31:0])
+  r13 = rdx
+  if r12 == 0 goto bb7 else bb1
+bb1:
+  t0:32 = rbx[31:0]
+  t1:64 = r12
+  t2:64 = 0:64
+  t3:32 = 32:32
+  goto bb2
+bb2:
+  if t3:32 == 0 goto bb4 else bb3
+bb3:
+  t4:64 = zx64(t0:32 >>u 31)
+  t0:32 = t0:32 << 1
+  t5:64 = (t2:64 << 1) | t4:64
+  t6:1 = t5:64 >=u t1:64
+  t2:64 = ite(t6:1, t5:64 - t1:64, t5:64)
+  t3:32 = t3:32 - 1
+  goto bb2
+bb4:
+  r13 = t2:64
+  if t2:64 == 0 goto bb6 else bb5
+bb5:
+  rbx = r12
+  r12 = t2:64
+  goto bb1
+bb6:
+  rbx = r12
+  goto bb7
+bb7:
+  rax = rbx
+  rdx = r13
+  rbx = r8
+  r12 = r9
+  r13 = r10
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: symmetric least-absolute-remainder Euclidean algorithm using min(r, b + (~r + 1)) with early exit eliminated via ite
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:32 = rdi[31:0]
+  t1:32 = rsi[31:0]
+  t2:1 = t1:32 == 0
+  t3:64 = rdx
+  t4:32 = t0:32
+  t5:32 = ite(t2:1, 1:32, t1:32)
+  goto bb1
+bb1:
+  t6:32 = t4:32 %u t5:32
+  if t6:32 == 0 goto bb3 else bb2
+bb2:
+  t7:32 = t5:32 + (~t6:32 + 1)
+  t8:32 = ite(t6:32 <=u t7:32, t6:32, t7:32)
+  t4:32 = t5:32
+  t5:32 = t8:32
+  goto bb1
+bb3:
+  rax = ite(t2:1, zx64(t0:32), zx64(t5:32))
+  rdx = ite(t2:1, t3:64, 0:64)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: preserves rdx[63:32] instead of zeroing the upper half of rdx when rsi[31:0] != 0 and rdx[63:32] != 0
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:64 = zx64(rdi[31:0])
+  t1:64 = rdx
+  if rsi[31:0] == 0 goto bb6 else bb1
+bb1:
+  t2:64 = zx64(rdi[31:0])
+  t3:64 = zx64(rsi[31:0])
+  goto bb2
+bb2:
+  if t3:64[31:0] != 0 goto bb3 else bb7
+bb3:
+  t1:64 = cat(t1:64[63:32], t2:64[31:0] %u t3:64[31:0])
+  if t2:64[31:0] %u t3:64[31:0] != 0 goto bb4 else bb5
+bb4:
+  t2:64 = zx64(t3:64[31:0])
+  t3:64 = zx64(t1:64[31:0])
+  goto bb2
+bb5:
+  t0:64 = zx64(t3:64[31:0])
+  goto bb6
+bb6:
+  rax = t0:64
+  rdx = t1:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7:
+  trap 0
+}
+
+=== WRONG: tests all 64 bits of rsi == 0 instead of rsi[31:0] == 0 so rsi[31:0] == 0 with rsi[63:32] != 0 hits trap 0
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:64 = zx64(rdi[31:0])
+  t1:64 = rdx
+  if rsi == 0 goto bb6 else bb1
+bb1:
+  t2:64 = zx64(rdi[31:0])
+  t3:64 = zx64(rsi[31:0])
+  goto bb2
+bb2:
+  if t3:64[31:0] != 0 goto bb3 else bb7
+bb3:
+  t1:64 = zx64(t2:64[31:0] %u t3:64[31:0])
+  if t2:64[31:0] %u t3:64[31:0] != 0 goto bb4 else bb5
+bb4:
+  t2:64 = zx64(t3:64[31:0])
+  t3:64 = t1:64
+  goto bb2
+bb5:
+  t0:64 = zx64(t3:64[31:0])
+  goto bb6
+bb6:
+  rax = t0:64
+  rdx = t1:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7:
+  trap 0
+}
+
+=== WRONG: leaks rdi[63:32] into rax when rsi[31:0] == 0 and rdi[63:32] != 0
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:64 = rdi
+  t1:64 = rdx
+  if rsi[31:0] == 0 goto bb6 else bb1
+bb1:
+  t2:64 = zx64(rdi[31:0])
+  t3:64 = zx64(rsi[31:0])
+  goto bb2
+bb2:
+  if t3:64[31:0] != 0 goto bb3 else bb7
+bb3:
+  t1:64 = zx64(t2:64[31:0] %u t3:64[31:0])
+  if t2:64[31:0] %u t3:64[31:0] != 0 goto bb4 else bb5
+bb4:
+  t2:64 = zx64(t3:64[31:0])
+  t3:64 = t1:64
+  goto bb2
+bb5:
+  t0:64 = zx64(t3:64[31:0])
+  goto bb6
+bb6:
+  rax = t0:64
+  rdx = t1:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7:
+  trap 0
+}
+
+=== WRONG: uses signed remainder %s instead of %u so e.g. rdi[31:0] = 0x80000000 and rsi[31:0] = 0xffffffff returns 0xffffffff instead of 1
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:64 = zx64(rdi[31:0])
+  t1:64 = rdx
+  if rsi[31:0] == 0 goto bb6 else bb1
+bb1:
+  t2:64 = zx64(rdi[31:0])
+  t3:64 = zx64(rsi[31:0])
+  goto bb2
+bb2:
+  if t3:64[31:0] != 0 goto bb3 else bb7
+bb3:
+  t1:64 = zx64(t2:64[31:0] %s t3:64[31:0])
+  if t2:64[31:0] %s t3:64[31:0] != 0 goto bb4 else bb5
+bb4:
+  t2:64 = zx64(t3:64[31:0])
+  t3:64 = t1:64
+  goto bb2
+bb5:
+  t0:64 = zx64(t3:64[31:0])
+  goto bb6
+bb6:
+  rax = t0:64
+  rdx = t1:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7:
+  trap 0
+}
+
+=== WRONG: Stein's algorithm uses arithmetic shift >>s instead of >>u so e.g. rdi[31:0] = 0x80000000 and rsi[31:0] = 0x80000001 returns 3 instead of 1
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:32 = rdi[31:0]
+  t1:32 = rsi[31:0]
+  if t1:32 == 0 goto bb1 else bb2
+bb1:
+  rax = zx64(t0:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb2:
+  if t0:32 == 0 goto bb3 else bb4
+bb3:
+  rax = zx64(t1:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb4:
+  t2:32 = 0:32
+  goto bb5
+bb5:
+  if ((t0:32 | t1:32) & 1) == 0 goto bb6 else bb7
+bb6:
+  t0:32 = t0:32 >>s 1
+  t1:32 = t1:32 >>s 1
+  t2:32 = t2:32 + 1
+  goto bb5
+bb7:
+  if (t0:32 & 1) == 0 goto bb8 else bb9
+bb8:
+  t0:32 = t0:32 >>s 1
+  goto bb7
+bb9:
+  if (t1:32 & 1) == 0 goto bb10 else bb11
+bb10:
+  t1:32 = t1:32 >>s 1
+  goto bb9
+bb11:
+  t3:1 = t0:32 >u t1:32
+  t4:32 = ite(t3:1, t1:32, t0:32)
+  t5:32 = ite(t3:1, t0:32, t1:32)
+  t0:32 = t4:32
+  t1:32 = t5:32 - t4:32
+  if t1:32 != 0 goto bb9 else bb12
+bb12:
+  rax = zx64(t0:32 << t2:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: stops after 40 iterations so consecutive Fibonacci inputs rdi[31:0] = 2971215073 and rsi[31:0] = 1836311903 return rax = 13 and rdx = 8 instead of 1 and 0
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:64 = zx64(rdi[31:0])
+  t1:64 = rdx
+  if rsi[31:0] == 0 goto bb6 else bb1
+bb1:
+  t2:64 = zx64(rdi[31:0])
+  t3:64 = zx64(rsi[31:0])
+  t4:32 = 0:32
+  goto bb2
+bb2:
+  if t3:64[31:0] != 0 goto bb3 else bb7
+bb3:
+  t4:32 = t4:32 + 1
+  t1:64 = zx64(t2:64[31:0] %u t3:64[31:0])
+  if (t1:64[31:0] != 0) & (t4:32 <u 40) goto bb4 else bb5
+bb4:
+  t2:64 = zx64(t3:64[31:0])
+  t3:64 = t1:64
+  goto bb2
+bb5:
+  t0:64 = zx64(t3:64[31:0])
+  goto bb6
+bb6:
+  rax = t0:64
+  rdx = t1:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7:
+  trap 0
+}
+
+=== WRONG: loops forever when rdi[31:0] == 0 and rsi[31:0] != 0 because the subtraction loop omits the zero check on rdi[31:0]
+fn gcd @ 0x201410 sysv {
+bb0:
+  t0:32 = rdi[31:0]
+  t1:32 = rsi[31:0]
+  if t1:32 == 0 goto bb1 else bb2
+bb1:
+  rax = zx64(t0:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb2:
+  if t0:32 == t1:32 goto bb4 else bb3
+bb3:
+  t2:1 = t0:32 >u t1:32
+  t3:32 = ite(t2:1, t0:32 - t1:32, t0:32)
+  t4:32 = ite(t2:1, t1:32, t1:32 - t0:32)
+  t0:32 = t3:32
+  t1:32 = t4:32
+  goto bb2
+bb4:
+  rax = zx64(t0:32)
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: fails to restore callee-saved rbx on the fast path when rdi[31:0] == rsi[31:0] and rsi[31:0] != 0 and rbx != zx64(rdi[31:0])
+fn gcd @ 0x201410 sysv {
+bb0:
+  r8 = rbx
+  t0:64 = zx64(rdi[31:0])
+  t1:64 = rdx
+  if rsi[31:0] == 0 goto bb6 else bb1
+bb1:
+  rbx = zx64(rdi[31:0])
+  t3:64 = zx64(rsi[31:0])
+  if rbx == t3:64 goto bb7 else bb2
+bb2:
+  t1:64 = zx64(rbx[31:0] %u t3:64[31:0])
+  if t1:64[31:0] != 0 goto bb3 else bb4
+bb3:
+  rbx = zx64(t3:64[31:0])
+  t3:64 = t1:64
+  goto bb2
+bb4:
+  t0:64 = zx64(t3:64[31:0])
+  goto bb5
+bb5:
+  rbx = r8
+  goto bb6
+bb6:
+  rax = t0:64
+  rdx = t1:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7:
+  rax = rbx
+  rdx = 0:64
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}

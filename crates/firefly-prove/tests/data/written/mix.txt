@@ -1,0 +1,335 @@
+fn mix @ 0x201430 sysv {
+bb0: # 0x201430
+  t0:32 = rsi[31:0] - 0x61c88647 ^ rdi[31:0]
+  t1:32 = t0:32 + (t0:32 << 6 ^ zx32((rsi[31:0] - 0x61c88647)[31:2] ^ rdi[31:2]))
+  rax = zx64((t1:32 ^ rsi[31:0] & 0xff00) - (rsi[31:0] | 5))
+  rdx = zx64(t1:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: replaces subtraction with addition of 0x9e3779b9, uses ripple-carry XOR-AND loops for both additions, expresses XOR via (a | b) - (a & b), uses * 64 and /u 4 for shifts, and negates (rsi | 5) via (~rsi & 0xfffffffa) + 1
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:32 = rsi[31:0]
+  t1:32 = 0x9e3779b9:32
+  goto bb1
+bb1:
+  t2:32 = t0:32 & t1:32
+  t0:32 = t0:32 ^ t1:32
+  t1:32 = t2:32 << 1
+  if t1:32 != 0 goto bb1 else bb2
+bb2:
+  t3:32 = rdi[31:0]
+  t4:32 = (t0:32 | t3:32) - (t0:32 & t3:32)
+  t5:32 = t4:32 * 64
+  t6:32 = t4:32 /u 4
+  t7:32 = t4:32
+  t8:32 = (t5:32 | t6:32) - (t5:32 & t6:32)
+  goto bb3
+bb3:
+  t9:32 = t7:32 & t8:32
+  t7:32 = t7:32 ^ t8:32
+  t8:32 = t9:32 << 1
+  if t8:32 != 0 goto bb3 else bb4
+bb4:
+  t10:32 = rsi[31:0] & 0xff00
+  t11:32 = (t7:32 | t10:32) - (t7:32 & t10:32)
+  t12:32 = (~rsi[31:0] & 0xfffffffa) + 1
+  rax = zx64(t11:32 + t12:32)
+  rdx = zx64(t7:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: splits the constant addition into 16-bit halves with explicit carry, stages values in xmm1..xmm3 including a 17-bit shifted lane, computes t1 using t0 * 65 and arithmetic XOR, slices bytes with cat, and computes (rsi | 5) as rsi + (~rsi & 5)
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:32 = zx32(rsi[15:0]) + 0x79b9:32
+  t1:16 = rsi[31:16] + 0x9e37:16 + zx16(t0:32[16:16])
+  xmm1 = cat(0:64, cat(rdi[31:0], cat(t1:16, t0:32[15:0])))
+  t2:32 = xmm1[63:32] ^ xmm1[31:0]
+  xmm2 = zx128(t2:32) << 17
+  t3:32 = zx32(xmm2[48:19])
+  t4:32 = cat(xmm2[42:17], 0:6)
+  t5:32 = (t2:32 * 65 + t3:32) - ((t4:32 & t3:32) << 1)
+  xmm3 = zx128(t5:32)
+  t6:32 = cat(xmm3[31:16], cat(xmm3[15:8] ^ rsi[15:8], xmm3[7:0]))
+  t7:32 = rsi[31:0] + (~rsi[31:0] & 5)
+  rax = zx64(t6:32 - t7:32)
+  rdx = zx64(xmm3[31:0])
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: uses a switch state-machine dispatcher, performs arithmetic at 64-bit width with (rbx << 32) >>u 34 to isolate the 32-bit right shift, and temporarily stores an intermediate in callee-saved rbx before restoring it
+fn mix @ 0x201430 sysv {
+bb0:
+  r8 = rbx
+  r9 = rsi
+  r10 = rdi
+  rcx = 66
+  goto bb1
+bb1:
+  switch rcx { 66: bb2, 23: bb3, 129: bb4, 42: bb5, 92: bb6, else: bb7 }
+bb2:
+  r11 = r9 - 0x61c88647
+  rcx = 23
+  goto bb1
+bb3:
+  rbx = r11 ^ r10
+  rcx = 129
+  goto bb1
+bb4:
+  t0:64 = rbx << 6
+  t1:64 = (rbx << 32) >>u 34
+  rdx = zx64((rbx + (t0:64 ^ t1:64))[31:0])
+  rcx = 42
+  goto bb1
+bb5:
+  t2:32 = rdx[31:0] ^ r9[31:0] & 0xff00
+  t3:32 = r9[31:0] | 5
+  rax = zx64(t2:32 - t3:32)
+  rcx = 92
+  goto bb1
+bb6:
+  rbx = r8
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb7:
+  trap 6
+}
+
+=== RIGHT: splits on rsi[0:0] with distinct XOR rewrites and forced bit 0, merges to compute (t0 << 6) ^ (t0 >>u 2) via a 26-bit XOR concatenated with t0[7:2], and splits on rsi[2:2] to compute (rsi | 5) by addition
+fn mix @ 0x201430 sysv {
+bb0:
+  if rsi[0:0] == 0 goto bb1 else bb2
+bb1:
+  t0:32 = rsi[31:0] - 0x61c88647
+  t1:32 = ~t0:32 ^ ~rdi[31:0]
+  rcx = zx64(cat(t1:32[31:1], ~rdi[0:0]))
+  goto bb3
+bb2:
+  t2:32 = rsi[31:0] + 0x9e3779b9
+  t3:32 = (t2:32 & ~rdi[31:0]) | (~t2:32 & rdi[31:0])
+  rcx = zx64(cat(t3:32[31:1], rdi[0:0]))
+  goto bb3
+bb3:
+  t4:32 = rcx[31:0]
+  t5:26 = t4:32[25:0] ^ zx26(t4:32[31:8])
+  t6:32 = t4:32 + cat(t5:26, t4:32[7:2])
+  r9 = zx64(t6:32)
+  r10 = zx64(t6:32 ^ rsi[31:0] & 0xff00)
+  if rsi[2:2] == 0 goto bb4 else bb5
+bb4:
+  r8 = zx64(rsi[31:0] + 4 + ite(rsi[0:0] == 0, 1:32, 0:32))
+  goto bb6
+bb5:
+  r8 = zx64(rsi[31:0] + ite(rsi[0:0] == 0, 1:32, 0:32))
+  goto bb6
+bb6:
+  rax = zx64(r10[31:0] - r8[31:0])
+  rdx = r9
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: uses two 4-byte loops with 16-bit intermediates and cf carry/borrow propagation to compute t0 and the final subtraction byte by byte
+fn mix @ 0x201430 sysv {
+bb0:
+  rcx = 0
+  r8 = 0x9e3779b9
+  r9 = 0
+  r10 = zx64(rsi[31:0])
+  r11 = zx64(rdi[31:0])
+  cf = 0
+  goto bb1
+bb1:
+  t0:16 = zx16(r10[7:0]) + zx16(r8[7:0]) + zx16(cf)
+  cf = t0:16[8:8]
+  t1:8 = t0:16[7:0] ^ r11[7:0]
+  r9 = r9 | (zx64(t1:8) << rcx)
+  r10 = r10 >>u 8
+  r11 = r11 >>u 8
+  r8 = r8 >>u 8
+  rcx = rcx + 8
+  if rcx != 32 goto bb1 else bb2
+bb2:
+  t2:32 = r9[31:0]
+  t3:32 = t2:32 + ((t2:32 << 6) ^ (t2:32 >>u 2))
+  rdx = zx64(t3:32)
+  r10 = zx64(t3:32 ^ rsi[31:0] & 0xff00)
+  r11 = zx64(rsi[31:0] | 5)
+  rcx = 0
+  rax = 0
+  cf = 0
+  goto bb3
+bb3:
+  t4:16 = zx16(r10[7:0]) - zx16(r11[7:0]) - zx16(cf)
+  cf = t4:16[15:15]
+  rax = rax + (zx64(t4:16[7:0]) << rcx)
+  r10 = r10 >>u 8
+  r11 = r11 >>u 8
+  rcx = rcx + 8
+  if rcx <u 32 goto bb3 else bb4
+bb4:
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: eliminates ^, |, and >>u using double complement, arithmetic XOR, masked signed shift, De Morgan OR, negated subtraction, and temporarily reuses preserved rbp, r12, and xmm0 before restoring them
+fn mix @ 0x201430 sysv {
+bb0:
+  xmm1 = xmm0
+  r9 = rbp
+  r10 = r12
+  t0:32 = ~(0x61c88646:32 - rsi[31:0])
+  t1:32 = rdi[31:0]
+  rbp = zx64(t0:32 + t1:32 - ((t0:32 & t1:32) << 1))
+  t2:32 = rbp[31:0]
+  t3:32 = (t2:32 >>s 2) & 0x3fffffff
+  t4:32 = t2:32 * 65 + t3:32 - (((t2:32 << 6) & t3:32) << 1)
+  xmm0 = cat(0:96, t4:32)
+  r12 = zx64(rsi[31:0] & 0xff00)
+  t5:32 = xmm0[31:0] + r12[31:0] - ((xmm0[31:0] & r12[31:0]) << 1)
+  t6:32 = ~(~rsi[31:0] & 0xfffffffa)
+  rax = zx64(-(t6:32 - t5:32))
+  rdx = zx64(xmm0[31:0])
+  rbp = r9
+  r12 = r10
+  xmm0 = xmm1
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: when rdi[33:32] != 0, upper bits of rdi leak into the 32-bit right shift through (t0:64 >>u 2)[31:0]
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:64 = zx64(rsi[31:0] - 0x61c88647) ^ rdi
+  t1:32 = t0:64[31:0] + ((t0:64[31:0] << 6) ^ (t0:64 >>u 2)[31:0])
+  rax = zx64((t1:32 ^ rsi[31:0] & 0xff00) - (rsi[31:0] | 5))
+  rdx = zx64(t1:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: when (rsi[31:0] - 0x61c88647 ^ rdi[31:0]) == 0xffffffff, the signed <s -1 check skips masking the sign bits of >>s 2
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:32 = rsi[31:0] - 0x61c88647 ^ rdi[31:0]
+  t1:32 = ite(t0:32 <s -1, (t0:32 >>s 2) & 0x3fffffff, t0:32 >>s 2)
+  t2:32 = t0:32 + ((t0:32 << 6) ^ t1:32)
+  rax = zx64((t2:32 ^ rsi[31:0] & 0xff00) - (rsi[31:0] | 5))
+  rdx = zx64(t2:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: when rsi[31:0] == 0x61c88647 and r14 != 0 at entry, the fast path fails to restore preserved register r14
+fn mix @ 0x201430 sysv {
+bb0:
+  r8 = r14
+  r14 = zx64(rsi[31:0] - 0x61c88647)
+  if r14 == 0 goto bb1 else bb2
+bb1:
+  t0:32 = rdi[31:0]
+  t1:32 = t0:32 + ((t0:32 << 6) ^ (t0:32 >>u 2))
+  rax = zx64((t1:32 ^ 0x8600) - 0x61c88647)
+  rdx = zx64(t1:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb2:
+  t2:32 = r14[31:0] ^ rdi[31:0]
+  t3:32 = t2:32 + ((t2:32 << 6) ^ (t2:32 >>u 2))
+  rax = zx64((t3:32 ^ rsi[31:0] & 0xff00) - (rsi[31:0] | 5))
+  rdx = zx64(t3:32)
+  r14 = r8
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: when rsi[30:0] == 0x61c88647, the ripple-carry loop for rsi[31:0] + 0x9e3779b9 stops after 31 iterations and leaves bit 31 wrong
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:32 = rsi[31:0]
+  t1:32 = 0x9e3779b9:32
+  rcx = 0
+  goto bb1
+bb1:
+  t2:32 = t0:32 & t1:32
+  t0:32 = t0:32 ^ t1:32
+  t1:32 = t2:32 << 1
+  rcx = rcx + 1
+  if (t1:32 != 0) & (rcx <u 31) goto bb1 else bb2
+bb2:
+  t3:32 = t0:32 ^ rdi[31:0]
+  t4:32 = t3:32 + ((t3:32 << 6) ^ (t3:32 >>u 2))
+  rax = zx64((t4:32 ^ rsi[31:0] & 0xff00) - (rsi[31:0] | 5))
+  rdx = zx64(t4:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: when rdi[31:0] == rsi[31:0] - 0x61c88647, the trailing-zero-skipping loop runs forever because (t0 << 6) ^ (t0 >>u 2) is 0
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:32 = rsi[31:0] - 0x61c88647 ^ rdi[31:0]
+  t1:32 = (t0:32 << 6) ^ (t0:32 >>u 2)
+  rcx = 0
+  r8 = zx64(t1:32)
+  goto bb1
+bb1:
+  if r8[0:0] == 0 goto bb2 else bb3
+bb2:
+  r8 = r8 >>u 1
+  rcx = rcx + 1
+  goto bb1
+bb3:
+  t2:32 = t0:32 + (r8[31:0] << rcx[31:0])
+  rax = zx64((t2:32 ^ rsi[31:0] & 0xff00) - (rsi[31:0] | 5))
+  rdx = zx64(t2:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: when rsi[15:0] == 0x8647, the 16-bit halfword carry condition uses >u 0x10000 instead of >=u 0x10000 and drops the carry
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:32 = zx32(rsi[15:0]) + 0x79b9:32
+  t1:16 = rsi[31:16] + 0x9e37:16 + ite(t0:32 >u 0x10000, 1:16, 0:16)
+  t2:32 = cat(t1:16, t0:32[15:0]) ^ rdi[31:0]
+  t3:32 = t2:32 + ((t2:32 << 6) ^ (t2:32 >>u 2))
+  rax = zx64((t3:32 ^ rsi[31:0] & 0xff00) - (rsi[31:0] | 5))
+  rdx = zx64(t3:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: when (rsi[31:0] - 0x61c88647 ^ rdi[31:0]) == 0x80000000 and mem64[rsp + 8] != 0x80000000, writes outside the stack frame at rsp + 8
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:32 = rsi[31:0] - 0x61c88647 ^ rdi[31:0]
+  t1:32 = t0:32 + ((t0:32 << 6) ^ (t0:32 >>u 2))
+  rax = zx64((t1:32 ^ rsi[31:0] & 0xff00) - (rsi[31:0] | 5))
+  rdx = zx64(t1:32)
+  if t0:32 == 0x80000000 goto bb1 else bb2
+bb1:
+  mem64[rsp + 8] = zx64(t0:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+bb2:
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: when rsi[31:0] == 0, 0 /u 0 yields 0xffffffff so the extracted mask becomes 0xff00 instead of 0
+fn mix @ 0x201430 sysv {
+bb0:
+  t0:32 = rsi[31:0] - 0x61c88647 ^ rdi[31:0]
+  t1:32 = t0:32 + ((t0:32 << 6) ^ (t0:32 >>u 2))
+  t2:32 = ((rsi[31:0] /u ite(rsi[31:0] == 0, 0:32, 0x100:32)) & 0xff) << 8
+  rax = zx64((t1:32 ^ t2:32) - (rsi[31:0] | 5))
+  rdx = zx64(t1:32)
+  rsp = rsp + 8
+  ret mem64[rsp - 8]
+}

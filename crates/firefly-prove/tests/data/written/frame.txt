@@ -1,0 +1,663 @@
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  if t0:32 == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb1
+}
+
+=== RIGHT: fully unrolled loop with inverted branch, skipped zero addition, swapped store order, split zero store, and cat epilogue
+fn frame @ 0x401000 sysv {
+bb0:
+  rsp = rsp - 0x38
+  mem64[rsp + 0x28] = r12
+  mem64[rsp + 0x30] = rbx
+  rbx = rdi
+  t0:32 = rsi[31:0]
+  mem16[rsp] = 0
+  mem16[rsp + 2] = 0
+  t1:32 = mem32[rbx]
+  if t1:32 != 0 goto bb1 else bb2
+bb1:
+  mem32[rsp] = mem32[rsp] + t1:32
+  mem32[rsp + 8] = t1:32 ^ t0:32
+  goto bb4
+bb2:
+  mem32[rsp + 8] = t0:32
+  r12 = 0
+  rdi = rbx
+  rsi = 0
+  call 0x402000 then bb3
+bb3:
+  t0:32 = 7
+  goto bb4
+bb4:
+  t2:32 = mem32[rbx + 4]
+  if t2:32 != 0 goto bb5 else bb6
+bb5:
+  mem32[rsp] = mem32[rsp] + t2:32
+  mem32[rsp + 12] = t2:32 ^ t0:32
+  goto bb8
+bb6:
+  mem32[rsp + 12] = t0:32
+  r12 = 1
+  rdi = rbx
+  rsi = 1
+  call 0x402000 then bb7
+bb7:
+  t0:32 = 7
+  goto bb8
+bb8:
+  t3:32 = mem32[rbx + 8]
+  if t3:32 != 0 goto bb9 else bb10
+bb9:
+  mem32[rsp] = mem32[rsp] + t3:32
+  mem32[rsp + 16] = t3:32 ^ t0:32
+  goto bb12
+bb10:
+  mem32[rsp + 16] = t0:32
+  r12 = 2
+  rdi = rbx
+  rsi = 2
+  call 0x402000 then bb11
+bb11:
+  t0:32 = 7
+  goto bb12
+bb12:
+  t4:32 = mem32[rbx + 12]
+  if t4:32 != 0 goto bb13 else bb14
+bb13:
+  mem32[rsp] = mem32[rsp] + t4:32
+  mem32[rsp + 0x14] = t4:32 ^ t0:32
+  goto bb16
+bb14:
+  mem32[rsp + 0x14] = t0:32
+  r12 = 3
+  rdi = rbx
+  rsi = 3
+  call 0x402000 then bb15
+bb15:
+  goto bb16
+bb16:
+  t5:64 = mem64[rsp + 0x38]
+  rax = cat(0:32, mem32[rsp] ^ mem32[rsp + 0x14])
+  r12 = mem64[rsp + 0x28]
+  rbx = mem64[rsp + 0x30]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret t5:64
+}
+
+=== RIGHT: mixed boolean-arithmetic rewrites, 64-bit addition, 16-bit split loads and stores, bit-test exit, and merged increment
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = r12[31:0] & ~r12[31:0]
+  goto bb1
+bb1:
+  if (r12 & 4) != 0 goto bb6 else bb2
+bb2:
+  t0:64 = rbx + (r12 * 4)
+  t1:16 = mem16[t0:64]
+  t2:16 = mem16[t0:64 + 2]
+  t3:32 = cat(t2:16, t1:16)
+  t4:32 = (t3:32 | rsi[31:0]) - (t3:32 & rsi[31:0])
+  t5:64 = (rsp + (r12 * 4)) + 8
+  mem16[t5:64] = t4:32[15:0]
+  mem16[t5:64 + 2] = t4:32[31:16]
+  t6:64 = zx64(mem32[rsp])
+  t7:64 = zx64(t3:32)
+  t8:64 = (t6:64 ^ t7:64) + ((t6:64 & t7:64) << 1)
+  mem32[rsp] = t8:64[31:0]
+  if ((t3:32 | (0 - t3:32)) >>u 31) == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb4
+bb4:
+  rsi = 7
+  goto bb5
+bb5:
+  r12 = ~(~r12 - 1)
+  goto bb1
+bb6:
+  t9:32 = mem32[rsp]
+  t10:32 = mem32[rsp + 0x14]
+  rax = zx64((t9:32 + t10:32) - ((t9:32 & t10:32) << 1))
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: rotated bottom-tested loop with decrementing signed counter, running pointers, and flag-selected XOR key
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  t0:32 = rsi[31:0]
+  t1:1 = 0
+  t2:64 = rdi
+  t3:64 = rsp + 8
+  t4:64 = 4
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  t5:32 = mem32[t2:64]
+  t6:32 = ite(t1:1, 7:32, t0:32)
+  mem32[rsp] = mem32[rsp] + t5:32
+  mem32[t3:64] = t5:32 ^ t6:32
+  if t5:32 == 0 goto bb2 else bb4
+bb2:
+  rdi = rbx
+  rsi = 4 - t4:64
+  call 0x402000 then bb3
+bb3:
+  t1:1 = 1
+  goto bb4
+bb4:
+  r12 = r12 + 1
+  t2:64 = t2:64 + 4
+  t3:64 = t3:64 + 4
+  t4:64 = t4:64 - 1
+  if t4:64 >s 0 goto bb1 else bb5
+bb5:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: control-flow flattened state-machine dispatcher with switch and branchless ite transitions
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  t0:64 = 0x23
+  goto bb1
+bb1:
+  switch t0:64 { 0x23: bb2, 0x41: bb3, 0x57: bb4, 0x72: bb6, 0x99: bb7, else: bb8 }
+bb2:
+  t0:64 = ite(r12 == 4, 0x99:64, 0x41:64)
+  goto bb1
+bb3:
+  t1:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t1:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t1:32
+  t0:64 = ite(t1:32 == 0, 0x57:64, 0x72:64)
+  goto bb1
+bb4:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb5
+bb5:
+  rsi = 7
+  t0:64 = 0x72
+  goto bb1
+bb6:
+  r12 = r12 + 1
+  t0:64 = 0x23
+  goto bb1
+bb7:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb8:
+  trap 6
+}
+
+=== RIGHT: split into pre-zero and post-zero loops with shared call-return landing pad and expanded XOR on constant 7
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb10 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  if t0:32 == 0 goto bb3 else bb4
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb5
+bb4:
+  r12 = r12 + 1
+  goto bb1
+bb5:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb6
+bb6:
+  if r12 == 4 goto bb10 else bb7
+bb7:
+  t1:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = (t1:32 & ~7:32) | (~t1:32 & 7:32)
+  mem32[rsp] = mem32[rsp] + t1:32
+  if t1:32 == 0 goto bb8 else bb9
+bb8:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb5
+bb9:
+  r12 = r12 + 1
+  goto bb6
+bb10:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+}
+
+=== RIGHT: byte-scaled loop counter, peeled final iteration forwarding temporaries on non-call path, 128-bit XOR, and negated subtraction
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  t1:64 = rsp
+  rbx = rdi
+  r12 = 0
+  t0:64 = 0
+  mem32[t1:64] = 0
+  goto bb1
+bb1:
+  if t0:64 <u 12 goto bb2 else bb6
+bb2:
+  t2:32 = mem32[rbx + t0:64]
+  t3:128 = cat(0:96, t2:32) ^ cat(0:96, rsi[31:0])
+  mem32[t1:64 + 8 + t0:64] = t3:128[31:0]
+  mem32[t1:64] = mem32[t1:64] - (0 - t2:32)
+  if t2:32 == 0 goto bb3 else bb5
+bb3:
+  r12 = t0:64 >>u 2
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb4
+bb4:
+  rsi = 7
+  goto bb5
+bb5:
+  t0:64 = t0:64 + 4
+  r12 = t0:64 >>u 2
+  goto bb1
+bb6:
+  t4:32 = mem32[rbx + 12]
+  t5:128 = cat(0:96, t4:32) ^ cat(0:96, rsi[31:0])
+  t6:32 = t5:128[31:0]
+  mem32[t1:64 + 0x14] = t6:32
+  t7:32 = mem32[t1:64] - (0 - t4:32)
+  mem32[t1:64] = t7:32
+  if t4:32 == 0 goto bb7 else bb9
+bb7:
+  r12 = 3
+  rdi = rbx
+  rsi = 3
+  call 0x402000 then bb8
+bb8:
+  rax = zx64(mem32[t1:64] ^ mem32[t1:64 + 0x14])
+  goto bb10
+bb9:
+  rax = zx64(t7:32 ^ t6:32)
+  goto bb10
+bb10:
+  rbx = mem64[t1:64 + 0x30]
+  r12 = mem64[t1:64 + 0x28]
+  rdx = 0
+  rsp = t1:64 + 0x40
+  ret mem64[rsp - 8]
+}
+
+=== WRONG: differs when bit 31 of mem32[rsp] ^ mem32[rsp + 0x14] is 1 because rax is sign-extended instead of zero-extended
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  if t0:32 == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = sx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb1
+}
+
+=== WRONG: differs when call 0x402000 modifies mem32[rsp] because the accumulator is cached in a temporary across the call
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  t1:32 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  t1:32 = t1:32 + t0:32
+  mem32[rsp] = t1:32
+  if t0:32 == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = zx64(t1:32 ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb1
+}
+
+=== WRONG: differs when rdi overlaps the stack frame (e.g. rdi == rsp - 0x34) or when call 0x402000 modifies [rdi, rdi + 16) because array loads are hoisted into bb0
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  t1:32 = mem32[rbx]
+  t2:32 = mem32[rbx + 4]
+  t3:32 = mem32[rbx + 8]
+  t4:32 = mem32[rbx + 12]
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = ite(r12 == 0, t1:32, ite(r12 == 1, t2:32, ite(r12 == 2, t3:32, t4:32)))
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  if t0:32 == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb1
+}
+
+=== WRONG: differs when any element mem32[rdi + (i << 2)] is 0 because the store to mem32[rsp + 8 + (i << 2)] is skipped on the zero branch
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  if t0:32 == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb1
+}
+
+=== WRONG: differs when entry r12 >= 0x100000000 (upper 32 bits nonzero) because r12 is restored with a 32-bit zero-extending load
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  if t0:32 == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = zx64(mem32[rsp + 0x28])
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb1
+}
+
+=== WRONG: differs when an element mem32[rdi + (i << 2)] equals 0x80000000 because (0 - t0) == t0 also holds for INT32_MIN
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  if (0 - t0:32) == t0:32 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb1
+}
+
+=== WRONG: differs when an element mem32[rdi + (i << 2)] is a nonzero multiple of 0x10000 because t0 * t0 wraps to 0 mod 2^32
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  if (t0:32 * t0:32) == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  r12 = r12 + 1
+  goto bb1
+}
+
+=== WRONG: differs when a zero element is read while mem32[rsp] == 0 (e.g. mem32[rdi] == 0 or [1, 0xffffffff, 0, 2]) because r12 is not incremented, causing an endless loop
+fn frame @ 0x401000 sysv {
+bb0:
+  mem64[rsp - 8] = rbx
+  mem64[rsp - 16] = r12
+  rsp = rsp - 0x38
+  rbx = rdi
+  r12 = 0
+  mem32[rsp] = 0
+  goto bb1
+bb1:
+  if r12 == 4 goto bb4 else bb2
+bb2:
+  t0:32 = mem32[rbx + (r12 << 2)]
+  mem32[rsp + 8 + (r12 << 2)] = t0:32 ^ rsi[31:0]
+  mem32[rsp] = mem32[rsp] + t0:32
+  if t0:32 == 0 goto bb3 else bb5
+bb3:
+  rdi = rbx
+  rsi = r12
+  call 0x402000 then bb6
+bb4:
+  rax = zx64(mem32[rsp] ^ mem32[rsp + 0x14])
+  rbx = mem64[rsp + 0x30]
+  r12 = mem64[rsp + 0x28]
+  rdx = 0
+  rsp = rsp + 0x40
+  ret mem64[rsp - 8]
+bb5:
+  r12 = r12 + 1
+  goto bb1
+bb6:
+  rsi = 7
+  if mem32[rsp] == 0 goto bb1 else bb5
+}

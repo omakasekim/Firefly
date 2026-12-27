@@ -303,6 +303,9 @@ All of this runs with the tests. Where a variable is named, a larger number in i
   return address, in undefined values, in what a callee does with the stack, or in arguments that they have got there.
 - **Loops that do not go in step** (`tests/unrolled.rs`): several rounds at once, a round before the loop or behind it,
   a loop in two parts, with the usual mistakes in the last rounds and in the limits.
+- **Candidates of a language model** (`tests/written.rs`). A model was asked for candidates that are hard to decide: for
+  each of six functions some that are right, and more that are wrong in a way that is easy to overlook. No wrong one may
+  be proven, unless the result names what makes it right.
 - **Time** (`tests/limits.rs`): a check ends when its time is over, whatever the functions look like.
 - **The encoding** (`tests/encoding.rs`) is compared with the interpreter, and the text for the solver with the terms.
 
