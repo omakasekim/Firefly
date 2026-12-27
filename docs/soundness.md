@@ -57,7 +57,8 @@ A proof says something about the lifted function, not about the machine. The fol
 
 The assumptions of each result are printed with it. The usual ones are
 
-- that no access to memory faults, and that no other thread changes memory;
+- that no access of the original to memory faults, and that no other thread changes memory. Where the simplified form uses memory
+  that the original does not use at that time, the result names the blocks;
 - that the program does not change its own code, and is loaded where it was linked for;
 - that no pointer from outside points into the function's own frame;
 - that callees follow the calling convention, and do the same when they are given the same;
