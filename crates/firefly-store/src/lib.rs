@@ -12,6 +12,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
@@ -242,7 +243,42 @@ pub struct Store {
     db: Connection,
     dir: PathBuf,
     /// Held as long as the store is open for writing.
-    _lock: Option<File>,
+    _lock: Option<Lock>,
+}
+
+/// How long a folder may be in use before it is refused. A process that was killed may have a child that lives on for
+/// a moment and has its files open.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// The right to write in a folder.
+struct Lock(File);
+
+impl Lock {
+    fn take(dir: &Path) -> Result<Lock> {
+        let file = dir.join("session.lock");
+        let f = File::options().create(true).write(true).truncate(false).open(&file).map_err(|e| at(&file, e))?;
+        let begin = Instant::now();
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(Lock(f)),
+                Err(fs::TryLockError::WouldBlock) if begin.elapsed() < PATIENCE => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(at(dir, "another Firefly is working in this folder"));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(at(&file, e)),
+            }
+        }
+    }
+}
+
+impl Drop for Lock {
+    /// Closing the file is not enough: a child that is just being started has a copy of the descriptor, and the lock
+    /// would last until that is closed too.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 pub fn sha256(data: &[u8]) -> String {
@@ -355,18 +391,7 @@ impl Store {
 
     fn connect(dir: &Path, write: bool) -> Result<Store> {
         let path = dir.join("session.db");
-        let mut lock = None;
-        if write {
-            let file = dir.join("session.lock");
-            let f = File::options().create(true).write(true).truncate(false).open(&file).map_err(|e| at(&file, e))?;
-            match f.try_lock() {
-                Ok(()) => lock = Some(f),
-                Err(fs::TryLockError::WouldBlock) => {
-                    return Err(at(dir, "another Firefly is working in this folder"));
-                }
-                Err(fs::TryLockError::Error(e)) => return Err(at(&file, e)),
-            }
-        }
+        let lock = if write { Some(Lock::take(dir)?) } else { None };
         let flags = if write {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
         } else {
@@ -374,7 +399,7 @@ impl Store {
         };
         let mut db =
             Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| at(&path, e))?;
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        db.busy_timeout(Duration::from_secs(10))?;
         let version: i64 = db
             .query_row("pragma user_version", [], |r| r.get(0))
             .map_err(|e| at(&path, format!("not an analysis database: {e}")))?;

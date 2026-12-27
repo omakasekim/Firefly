@@ -262,3 +262,29 @@ fn killed_at_any_moment() {
     }
     assert!(seen > 0, "the writer never got to write");
 }
+
+/// Between fork and exec a child has a copy of everything that is open, the lock included.
+#[cfg(unix)]
+#[test]
+fn children_do_not_keep_the_folder() {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let d = Dir::new("children");
+    drop(Store::open(&d.0, &sample("aa")).unwrap());
+    let me = fs::metadata(&d.0).unwrap().uid();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // To name a user makes the standard library fork and not use posix_spawn.
+                    std::process::Command::new("true").uid(me).status().unwrap();
+                }
+            });
+        }
+        let all: Vec<_> = (0..300).map(|_| Store::existing(&d.0, true).map(drop)).collect();
+        done.store(true, Ordering::Relaxed);
+        let bad: Vec<_> = all.into_iter().filter_map(Result::err).collect();
+        assert!(bad.is_empty(), "{} of 300: {}", bad.len(), bad[0]);
+    });
+}
