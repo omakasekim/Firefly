@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bounded::Bound;
-use crate::kernel::{Extra, Kernel, Refusal, To, check_shape};
+use crate::kernel::{Claim, Extra, Kernel, Refusal, To, check_shape};
 use crate::proof::{Call, How, Proof, Way};
 use crate::solver::{Sat, Solver};
 use crate::{Assumption, Error};
@@ -33,8 +33,8 @@ pub struct Certificate {
     pub original: String,
     pub candidate: String,
     pub proof: Proof,
-    /// The registers that turned out to be the same at the return, beside those that had to be.
-    pub also_same: Vec<Loc>,
+    /// What was not shown. The result says so.
+    pub open: BTreeSet<Claim>,
     pub questions: Vec<Question>,
     /// Equations that the normal form for mixed arithmetic decided and that some of the questions rest on. A solver
     /// would answer these with `unsat` too, but often not in any reasonable time.
@@ -47,8 +47,8 @@ pub struct Certificate {
 #[derive(Debug)]
 pub struct Made {
     pub questions: Vec<Question>,
-    /// Questions about registers that nobody promised.
-    pub extras: Vec<(Loc, Question)>,
+    /// Questions about what a proof can do without.
+    pub extras: Vec<(Claim, Question)>,
     pub assumptions: Vec<Assumption>,
     /// See [`Certificate::merges`].
     pub merges: Vec<Question>,
@@ -66,7 +66,8 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
     let (mut constants, mut kept) = (BTreeSet::new(), BTreeSet::new());
     for cut in 0..proof.cuts.len() {
         let mut k = Kernel::new(f, proof, max_terms).bounded(bound);
-        let obligations = k.obligations(cut)?;
+        let mut obligations = k.obligations(cut)?;
+        obligations.extend(k.accesses()?);
         let mut merged = BTreeSet::new();
         for (n, o) in obligations.iter().enumerate() {
             let how = |goal: Option<usize>| {
@@ -97,7 +98,7 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
                 }
                 let q = Question { name, what: o.what.clone(), text };
                 match o.to {
-                    To::Extra(l) => made.extras.push((l, q)),
+                    To::Extra(c) => made.extras.push((c, q)),
                     _ => made.questions.push(q),
                 }
             }
@@ -150,7 +151,7 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
         made.assumptions.push(Assumption::NoStackArgs(named));
     }
     // Without a hole in the candidate, the proof has shown that the original reaches none.
-    if f[1].blocks.iter().any(|b| b.term == Some(firefly_ir::Term::Trap(255))) {
+    if f[1].blocks.iter().any(|b| b.term == Some(firefly_ir::Term::Trap(crate::HOLE))) {
         made.assumptions.push(Assumption::NoHoles);
     }
     if f.iter().any(|f| touches_memory(f)) {
@@ -208,12 +209,11 @@ impl Certificate {
         let parse = |t: &str| text::parse(t).map_err(|e| Error::Input(format!("in the certificate: {e}")));
         let (a, b) = (parse(&self.original)?, parse(&self.candidate)?);
         let made = make([&a, &b], &self.proof, self.max_terms).map_err(|e| Error::Input(e.to_string()))?;
-        // Where both sides have the same term, the kernel asks nothing. About a register that it does not look at, it
-        // would ask nothing either.
-        if let Some(l) = self.also_same.iter().find(|l| !crate::kernel::extras().contains(l)) {
-            return Err(Error::Input(format!("the certificate speaks of {l}, which is not compared")));
+        // What the kernel does not ask about is plain, or it is no claim at all.
+        if !self.open.iter().all(|c| made.extras.iter().any(|e| e.0 == *c)) {
+            return Err(Error::Input("the certificate leaves something open that was not asked".into()));
         }
-        let extras = made.extras.iter().filter(|(l, _)| self.also_same.contains(l)).map(|e| &e.1);
+        let extras = made.extras.iter().filter(|(c, _)| !self.open.contains(c)).map(|e| &e.1);
         if !made.questions.iter().chain(extras).eq(&self.questions) {
             return Err(Error::Input("the questions of the certificate are not those of the proof".into()));
         }
@@ -221,7 +221,7 @@ impl Certificate {
             return Err(Error::Input("the normal forms of the certificate are not those of the proof".into()));
         }
         self.recheck(solver)?;
-        Ok(with_results(made.assumptions, &self.proof, &self.also_same))
+        Ok(with_open(made.assumptions, &self.open))
     }
 
     /// SHA-256 of the certificate as JSON.
@@ -231,13 +231,16 @@ impl Certificate {
     }
 }
 
-/// Adds the registers that are neither promised nor shown to be the same.
-pub fn with_results(mut a: Vec<Assumption>, proof: &Proof, same: &[Loc]) -> Vec<Assumption> {
-    let left: Vec<Loc> =
-        crate::kernel::extras().into_iter().filter(|l| !proof.outputs.contains(l) && !same.contains(l)).collect();
-    let returns = proof.covers.iter().any(|c| c.nodes.iter().any(|n| n.next.is_empty()));
-    if returns && !left.is_empty() {
-        a.push(Assumption::NotCompared(left));
+/// Adds what was not shown.
+pub fn with_open(mut a: Vec<Assumption>, open: &BTreeSet<Claim>) -> Vec<Assumption> {
+    let same: Vec<Loc> = crate::kernel::extras().into_iter().filter(|l| open.contains(&Claim::Same(*l))).collect();
+    let access: Vec<usize> =
+        open.iter().filter_map(|c| if let Claim::Access(b) = c { Some(*b) } else { None }).collect();
+    if !same.is_empty() {
+        a.push(Assumption::NotCompared(same));
+    }
+    if !access.is_empty() {
+        a.push(Assumption::MoreAccesses(access));
     }
     a
 }

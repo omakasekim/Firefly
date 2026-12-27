@@ -150,6 +150,23 @@ something in the original depends on a marked condition, the result names `Stack
 about in this way. For the candidate nothing is assumed. Where it uses an address without a mark, it has to be shown
 that it lies outside of the frame, and what it gives away has to be what the original gives away.
 
+## Accesses that only the candidate makes
+
+An access to memory that is not there ends a program, and the model of the functions does not have that. Of the original
+it is taken for granted that this does not happen (`Memory`). For the candidate it has to follow: a simplification that
+loads a value before the test whether the pointer is null is wrong for a null pointer, although it computes the same.
+
+So in each segment every access of the candidate is compared with those of the original: whenever the candidate reads a
+byte there, the original reads or writes it in the same segment, and what the candidate writes, the original writes.
+Between the cuts there is no call, so nobody can see which of them comes first. The frame, the return address and, on
+Windows, the 32 bytes above it are there for every function, and so are bytes that the caller of the gate has given as
+constants.
+
+A proof does not fail if this cannot be shown. Then the result names the blocks of the candidate in `MoreAccesses`. That
+happens also if the original does make the access, but in another segment, for example once before a loop. Where the
+frame is private, there is mostly no proof at all: a pointer that the original does not use there is not known to lead
+outside of the frame.
+
 ## Constant memory
 
 Tables of jumps are read from memory that the program cannot write. If the caller gives its bytes, a load from there
@@ -221,14 +238,16 @@ All of this runs with the tests. Where a variable is named, a larger number in i
 
 - **Mutants** (`tests/mutants.rs`, `FIREFLY_MUTANTS`). Random functions get right candidates, and these are changed in one
   place. What the gate calls proven is run against the original by an interpreter that shares no code with the gate, with
-  callees that change everything they may and leave the registers they have saved where a caller could read them.
+  callees that change everything they may and leave the registers they have saved where a caller could read them. It also
+  records which bytes each side uses, and compares that with what the result says.
 - **Forged proofs** (`tests/tampered.rs`, `FIREFLY_FORGERIES`). Proofs of right candidates are changed at random and
   presented for wrong ones. The kernel must neither accept one nor fail with a panic.
-- **Altered certificates.** A question that is missing, added or replaced, another function, a claim about a register that
-  was not compared: `verify` refuses each.
-- **Hard cases by hand** (`tests/straight.rs`, `tests/loops.rs`, `tests/bounded.rs`): functions that differ for one input
-  only, only in memory, only in whether they end, only in a flag, through two pointers to one place, through a frame whose
-  address escapes, in the return address, or in undefined values.
+- **Altered certificates.** A question that is missing, added or replaced, another function, something open that is not
+  said: `verify` refuses each. A solver that says `unsat` to everything makes everything proven (`tests/holes.rs`), and
+  `recheck` with another one finds it out.
+- **Hard cases by hand** (the other files in `tests`): functions that differ for one input only, only in memory, only in
+  whether they end, only in a flag, through two pointers to one place, through a frame whose address escapes, in the
+  return address, in undefined values, or in what a callee does with the stack.
 - **The encoding** (`tests/encoding.rs`) is compared with the interpreter, and the text for the solver with the terms.
 
 ## What is taken for granted
@@ -247,7 +266,8 @@ The result names each of these that it needs.
 | `NotCompared` | The caller does not use these registers after the return. They may differ. |
 | `Constants` | See above. |
 | `NoHoles` | No run comes to a `trap 255`, the place of an instruction that could not be lifted. It is named only if the candidate has such a trap; otherwise it was shown that the original never comes to one. |
-| `Memory` | No access to memory faults, and no other thread, signal handler or device changes memory. A candidate may leave out a load, or load earlier. |
+| `Memory` | No access of the original to memory faults, and no other thread, signal handler or device changes memory. A candidate may leave out an access, or make it earlier. |
+| `MoreAccesses` | In the blocks that are named the candidate may use memory that the original does not use between the same cuts, and this does not fault. |
 
 Always taken for granted, whatever the result says:
 
@@ -261,7 +281,8 @@ Always taken for granted, whatever the result says:
 
 **Refuted** is said only for an input that the reference interpreter has run on both functions with different behaviour,
 and for functions with undefined values only if no choice of them makes the behaviour the same. An input on which the
-original reaches its own frame through a foreign pointer does not count.
+original reaches its own frame through a foreign pointer does not count. Neither does one that leads to a place that
+could not be lifted (`trap 255`), unless the two differ before that: nobody knows what the original does there.
 
 **Bounded** is no proof. After a failed proof, loops are unrolled a few times, and inputs for which one of the functions
 goes on longer are left out; or, if there are no loops, only small values in the registers are looked at. The result

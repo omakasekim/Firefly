@@ -1,10 +1,10 @@
 //! Runs two functions with nothing but the interpreter and says whether somebody outside can tell them apart. It
 //! shares no code with the gate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use firefly_ir::interp::{End, State, World, mix, run};
-use firefly_ir::{Abi, Function, Loc};
+use firefly_ir::{Abi, Expr, Function, Loc, Stmt, Term};
 
 use super::random::Rng;
 
@@ -12,12 +12,72 @@ const SP: u64 = 0x7fff_0000_1000;
 /// Where pointers point to: far from the stack.
 const DATA: u64 = 0x5000_0000;
 
-struct Outside {
-    abi: Abi,
+struct Outside<'a> {
+    f: &'a Function,
     /// What each callee was given.
     calls: Vec<Vec<u128>>,
     /// Whether a callee leaves the registers that it has saved on the stack, where a caller could read them.
     leaves: bool,
+    used: Used,
+}
+
+/// The bytes outside of the frame that were read, and those that were written.
+struct Used {
+    /// So many bytes from the stack pointer at the entry on belong to the function.
+    above: u64,
+    read: BTreeSet<u64>,
+    written: BTreeSet<u64>,
+}
+
+impl Used {
+    fn bytes(&self, a: u64, n: u8) -> impl Iterator<Item = u64> + use<> {
+        let stack = SP - (1 << 20)..SP + self.above;
+        (0..n).map(move |k| a.wrapping_add(k.into())).filter(move |a| !stack.contains(a))
+    }
+
+    fn eval(&mut self, s: &State, e: &Expr) {
+        match e {
+            Expr::Load(n, a) => {
+                self.eval(s, a);
+                self.read.extend(self.bytes(s.eval(a).1 as u64, *n));
+            }
+            // The other arm is not executed.
+            Expr::Ite(c, a, b) => {
+                self.eval(s, c);
+                self.eval(s, if s.eval(c).1 == 1 { a } else { b });
+            }
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::Concat(a, b) => {
+                self.eval(s, a);
+                self.eval(s, b);
+            }
+            Expr::Un(_, a) | Expr::Zext(_, a) | Expr::Sext(_, a) | Expr::Extract(_, _, a) => self.eval(s, a),
+            Expr::Const(..) | Expr::Loc(_) => {}
+        }
+    }
+
+    /// Goes through a block once more to see where it leads. The value of a `havoc` is 0 as below.
+    fn block(&mut self, f: &Function, at: usize, s: &State) {
+        let mut s = s.clone();
+        for stmt in &f.blocks[at].stmts {
+            match stmt {
+                Stmt::Set(l, e) => {
+                    self.eval(&s, e);
+                    s.set(*l, s.eval(e).1);
+                }
+                Stmt::Store { bytes, addr, value } => {
+                    self.eval(&s, addr);
+                    self.eval(&s, value);
+                    let (a, v) = (s.eval(addr).1 as u64, s.eval(value).1);
+                    self.written.extend(self.bytes(a, *bytes));
+                    s.store(a, *bytes, v);
+                }
+                Stmt::Havoc(l) => s.set(*l, 0),
+            }
+        }
+        if let Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e)) = &f.blocks[at].term {
+            self.eval(&s, e);
+        }
+    }
 }
 
 /// The registers that a callee gives back.
@@ -29,11 +89,15 @@ fn kept(abi: Abi) -> Vec<Loc> {
     regs.into_iter().map(Loc::Reg).chain(xmm.map(Loc::Xmm)).collect()
 }
 
+/// The return address, and on Windows the space that a callee gets.
+fn above(abi: Abi) -> u64 {
+    if abi == Abi::Windows { 40 } else { 8 }
+}
+
 fn outer(s: &State, abi: Abi) -> BTreeMap<u64, u8> {
     // Only what differs from the memory at the entry counts.
     let plain = State { fill: s.fill, ..State::default() };
-    let above = if abi == Abi::Windows { 40 } else { 8 };
-    let stack = SP - (1 << 20)..SP + above;
+    let stack = SP - (1 << 20)..SP + above(abi);
     s.mem.iter().map(|(a, b)| (*a, *b)).filter(|(a, b)| !stack.contains(a) && plain.byte(*a) != *b).collect()
 }
 
@@ -42,13 +106,19 @@ fn digest(v: &[u128], m: &BTreeMap<u64, u8>) -> u64 {
     m.iter().fold(h, |h, (a, b)| mix(h ^ mix(*a) ^ u64::from(*b)))
 }
 
-impl World for Outside {
+impl World for Outside<'_> {
+    fn block(&mut self, at: usize, s: &State) -> bool {
+        self.used.block(self.f, at, s);
+        true
+    }
+
     fn havoc(&mut self, _: Loc) -> u128 {
         0
     }
 
     fn call(&mut self, target: u64, s: &mut State) -> bool {
-        let windows = self.abi == Abi::Windows;
+        let abi = self.f.abi;
+        let windows = abi == Abi::Windows;
         let home = if windows { 32 } else { 0 };
         let args: &[u8] = if windows { &[1, 2, 8, 9] } else { &[7, 6, 2, 1, 8, 9] };
         let mut given = vec![u128::from(target)];
@@ -62,12 +132,12 @@ impl World for Outside {
         let locals: Vec<u64> =
             args.iter().map(|r| s.get(Loc::Reg(*r)) as u64).filter(|a| (rsp + home..SP - 8).contains(a)).collect();
         given.extend(locals.iter().map(|a| s.load(*a, 8)));
-        let h = digest(&given, &outer(s, self.abi));
+        let h = digest(&given, &outer(s, abi));
         given.push(h.into());
         self.calls.push(given);
         // The callee changes everything that it may.
         let n = self.calls.len() as u64;
-        let kept = kept(self.abi);
+        let kept = kept(abi);
         let saved = kept.iter().fold(0, |x, l| mix(x ^ s.get(*l) as u64));
         for l in (0..16).map(Loc::Reg).filter(|l| !kept.contains(l)) {
             let old = s.get(l) as u64;
@@ -96,9 +166,10 @@ impl World for Outside {
 
 type Seen = (End, Vec<Vec<u128>>, Vec<u128>, BTreeMap<u64, u8>);
 
-fn see(f: &Function, start: &State, results: &[Loc], leaves: bool) -> Option<Seen> {
+fn see(f: &Function, start: &State, results: &[Loc], leaves: bool) -> Option<(Seen, Used)> {
     let mut s = start.clone();
-    let mut w = Outside { abi: f.abi, calls: vec![], leaves };
+    let used = Used { above: above(f.abi), read: BTreeSet::new(), written: BTreeSet::new() };
+    let mut w = Outside { f, calls: vec![], leaves, used };
     let end = run(f, &mut s, &mut w, 3000);
     let regs: Vec<u128> = match end {
         // rax, what a callee preserves, rsp among it, and the results.
@@ -107,7 +178,7 @@ fn see(f: &Function, start: &State, results: &[Loc], leaves: bool) -> Option<See
         _ => return None,
     };
     let mem = outer(&s, f.abi);
-    Some((end, w.calls, regs, mem))
+    Some(((end, w.calls, regs, mem), w.used))
 }
 
 /// A difference that one of `n` inputs shows. `fixed` registers always have the given values.
@@ -134,33 +205,57 @@ pub fn differ(
     leaves: bool,
 ) -> Option<String> {
     for _ in 0..n {
-        let mut s = State { fill: r.next(), ..State::default() };
-        for l in (0..16).map(Loc::Reg).chain((0..16).map(Loc::Xmm)) {
-            let v = match r.below(8) {
-                0 | 1 => r.below(6) as u128,
-                2 => r.number(l.width()),
-                3 => u128::from(r.next()),
-                4 => r.below(300) as u128,
-                _ => u128::from(DATA + 8 * r.below(40) as u64),
-            };
-            s.set(l, v);
-        }
-        s.set(Loc::Reg(4), SP.into());
-        for f in firefly_ir::Flag::ALL {
-            s.set(Loc::Flag(f), r.below(2) as u128);
-        }
-        // Small numbers in memory, so that loops over it end.
-        for k in 0..64 {
-            let v = if r.below(3) == 0 { 0 } else { r.next() };
-            s.store(DATA + 8 * k, 8, v.into());
-        }
-        fixed.iter().for_each(|(l, v)| s.set(*l, *v));
+        let s = input(fixed, r);
         // A side that does not end in time is no witness.
-        if let (Some(x), Some(y)) = (see(a, &s, results, leaves), see(b, &s, results, leaves))
+        if let (Some((x, _)), Some((y, _))) = (see(a, &s, results, leaves), see(b, &s, results, leaves))
             && x != y
         {
             return Some(format!("{:x?}\n{:x?}\n{:x?}", s.locs, (&x.0, &x.1, &x.2), (&y.0, &y.1, &y.2)));
         }
     }
     None
+}
+
+/// A byte outside of the frame that the second function reads and the first one does not use, or that only the second one
+/// writes, for one of `n` inputs.
+pub fn more(a: &Function, b: &Function, r: &mut Rng, n: usize) -> Option<String> {
+    more_with(a, b, &[], r, n)
+}
+
+pub fn more_with(a: &Function, b: &Function, fixed: &[(Loc, u128)], r: &mut Rng, n: usize) -> Option<String> {
+    for _ in 0..n {
+        let s = input(fixed, r);
+        if let (Some((_, x)), Some((_, y))) = (see(a, &s, &[], false), see(b, &s, &[], false)) {
+            let read = y.read.iter().find(|a| !x.read.contains(a) && !x.written.contains(a));
+            if let Some(a) = read.or(y.written.difference(&x.written).next()) {
+                return Some(format!("{a:#x} is used by one only, with {:x?}", s.locs));
+            }
+        }
+    }
+    None
+}
+
+fn input(fixed: &[(Loc, u128)], r: &mut Rng) -> State {
+    let mut s = State { fill: r.next(), ..State::default() };
+    for l in (0..16).map(Loc::Reg).chain((0..16).map(Loc::Xmm)) {
+        let v = match r.below(8) {
+            0 | 1 => r.below(6) as u128,
+            2 => r.number(l.width()),
+            3 => u128::from(r.next()),
+            4 => r.below(300) as u128,
+            _ => u128::from(DATA + 8 * r.below(40) as u64),
+        };
+        s.set(l, v);
+    }
+    s.set(Loc::Reg(4), SP.into());
+    for f in firefly_ir::Flag::ALL {
+        s.set(Loc::Flag(f), r.below(2) as u128);
+    }
+    // Small numbers in memory, so that loops over it end.
+    for k in 0..64 {
+        let v = if r.below(3) == 0 { 0 } else { r.next() };
+        s.store(DATA + 8 * k, 8, v.into());
+    }
+    fixed.iter().for_each(|(l, v)| s.set(*l, *v));
+    s
 }

@@ -344,7 +344,13 @@ pub struct Constant {
 
 impl Constant {
     pub fn holds(&self, a: u64) -> bool {
-        a.wrapping_sub(self.addr) < self.bytes.len() as u64
+        self.has(a, 1)
+    }
+
+    /// Whether all of `n` bytes are in it.
+    pub fn has(&self, a: u64, n: u8) -> bool {
+        let (d, len) = (a.wrapping_sub(self.addr), self.bytes.len() as u64);
+        d < len && len - d >= n.into()
     }
 }
 

@@ -11,6 +11,7 @@ use common::random::Rng;
 use common::{ARRAY, f, options, proven};
 use firefly_ir::{Function, Loc};
 use firefly_prove::certificate::make;
+use firefly_prove::kernel::Claim;
 use firefly_prove::proof::{Call, Def, Item, Op, Proof, Side, Value};
 use firefly_prove::solver::Sat;
 use firefly_prove::{Assumption, Certificate, Options, Solver, Verdict, check};
@@ -295,7 +296,9 @@ fn altered_certificates() {
     refused("another candidate", &|c| c.candidate = c.candidate.replace("rcx + 1", "rcx + 2"));
     refused("another original", &|c| c.original = c.original.replace("rcx + 1", "rcx + 2"));
     refused("no function", &|c| c.original = "fn".into());
-    refused("a register that was not compared", &|c| c.also_same.push(Loc::Reg(9)));
+    refused("a register that was not compared", &|c| {
+        c.open.insert(Claim::Same(Loc::Reg(9)));
+    });
     refused("another version", &|c| c.version = 2);
     refused("no covers", &|c| c.proof.covers[0].nodes.clear());
     refused("no cuts", &|c| c.proof.cuts.clear());

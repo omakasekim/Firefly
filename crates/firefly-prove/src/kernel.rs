@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, UnOp, Width};
+use serde::{Deserialize, Serialize};
 
 use crate::bounded::Bound;
 use crate::mba::{Merge, Normal};
@@ -92,9 +93,24 @@ pub enum To {
     Nowhere,
     /// The accesses of the candidate, see [`Kernel::owed`].
     Frame,
-    /// A register at the return that is not promised. If it is not shown to be equal, the result says so.
-    Extra(Loc),
+    /// What a proof can do without. If it is not shown, the result says so.
+    Extra(Claim),
 }
+
+/// What is shown if it can be, and is named in the result if not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Claim {
+    /// This register, which nobody promises, is the same at the return.
+    Same(Loc),
+    /// What the candidate reads and writes in this block, the original reads or writes too, between the same two cuts.
+    /// So it does not fault there if the original does not.
+    Access(usize),
+}
+
+/// An access to memory: the address, the number of bytes, whether it writes, and the block if that matters.
+type Access = (T, u8, bool, usize);
+/// The same with what is added to the address, and with the condition.
+type Near = (u64, u8, bool, T);
 
 /// From `given` follow all `goals`.
 #[derive(Clone, Debug)]
@@ -190,6 +206,13 @@ pub struct Kernel<'a> {
     pub dead_stack: bool,
     /// The calls for which [`crate::Assumption::KeptArgs`] was needed, as numbers in [`Proof::calls`].
     pub kept_args: BTreeSet<usize>,
+    /// The accesses of each side in this segment, but for those to the frame at a constant distance, each with the
+    /// condition under which it happens.
+    accesses: [BTreeMap<Access, T>; 2],
+    /// The block that is executed.
+    block: usize,
+    /// What the relation says where the segment begins.
+    facts: Vec<T>,
     /// Whether the original does something that depends on its stack pointer: a test of it, not arithmetic with it. An
     /// address in the frame that comes from this way is not marked as one.
     pub stack_tests: bool,
@@ -198,6 +221,8 @@ pub struct Kernel<'a> {
 }
 
 const WINDOW: i64 = STACK as i64;
+/// So many accesses of the original are compared with one of the candidate whose address is computed in another way.
+const ALIKE: usize = 40;
 /// So many parts has a term at most that [`Kernel::value_of`] tells.
 const LONGEST: usize = 40;
 
@@ -470,6 +495,9 @@ impl<'a> Kernel<'a> {
             dead: None,
             dead_stack: false,
             kept_args: BTreeSet::new(),
+            accesses: Default::default(),
+            block: 0,
+            facts: vec![],
             stack_tests: false,
             bound: None,
         };
@@ -870,7 +898,102 @@ impl<'a> Kernel<'a> {
         self.stack_tests |= side == Side::Original && self.proof.memory != Memory::Flat && open && self.t.tainted(c);
     }
 
+    /// The frame, the return address and the function's own space above it are always there.
+    fn mine(&self, off: i64) -> bool {
+        (-WINDOW..dead_above(self.f[0].abi) as i64).contains(&off)
+    }
+
+    /// Takes note of an access, unless everybody may make it.
+    fn access(&mut self, side: Side, a: T, n: u8, store: bool, guard: T) {
+        let mine = |off: i64| (0..n.into()).all(|k| self.mine(off.wrapping_add(k)));
+        if self.t.is_false(guard) || self.t.sp_offset(a).is_some_and(mine) {
+            return;
+        }
+        let block = if side == Side::Candidate { self.block } else { 0 };
+        let old = self.accesses[i(side)].get(&(a, n, store, block)).copied();
+        let when = old.map_or(guard, |g| self.t.or(g, guard));
+        self.accesses[i(side)].insert((a, n, store, block), when);
+    }
+
+    /// After [`Kernel::obligations`]: for each block of the candidate, that the original reads or writes what is read
+    /// there, and writes what is written there. Whatever is plain is left out.
+    pub fn accesses(&mut self) -> Result<Vec<Obligation>, Refusal> {
+        let [own, other] = std::mem::take(&mut self.accesses);
+        // The accesses of the original by what they add a number to.
+        let mut near: HashMap<Option<T>, Vec<Near>> = HashMap::new();
+        for ((a, n, store, _), g) in &own {
+            let (base, c) = self.t.split(*a);
+            near.entry(base).or_default().push((c as u64, *n, *store, *g));
+        }
+        let mut out: BTreeMap<usize, Vec<Goal>> = BTreeMap::new();
+        for ((a, n, store, block), guard) in other {
+            let (base, c) = self.t.split(a);
+            let c = c as u64;
+            if base.is_none() && !store && self.proof.constants.iter().any(|k| k.has(c, n)) {
+                // Memory whose contents are known is there.
+                continue;
+            }
+            // Each byte may come from another access.
+            let mut all = self.t.bool(true);
+            let place = self.t.sp_offset(a);
+            for k in 0..u64::from(n) {
+                let mine = place.is_some_and(|off| self.mine(off.wrapping_add(k as i64)));
+                let mut one = self.t.bool(mine);
+                for (d, m, writes, g) in near.get(&base).into_iter().flatten() {
+                    if (*writes || !store) && c.wrapping_add(k).wrapping_sub(*d) < u64::from(*m) {
+                        one = self.t.or(one, *g);
+                    }
+                }
+                all = self.t.and(all, one);
+            }
+            let not = self.t.not(guard);
+            let mut term = self.t.or(not, all);
+            if self.t.tainted(a) && !self.t.is_true(term) {
+                // In the frame, wherever that is.
+                for k in [0, n - 1] {
+                    let at = self.t.add_int(a, k.into());
+                    let out = self.not_in_frame(at);
+                    all = if k == 0 { out } else { self.t.or(all, out) };
+                }
+                let inside = self.t.not(all);
+                term = self.t.or(term, inside);
+            }
+            if !self.t.is_true(term) {
+                // The same address, computed in another way.
+                let far = own
+                    .iter()
+                    .filter(|((x, m, writes, _), _)| (*writes || !store) && *m >= n && self.t.split(*x).0 != base);
+                for ((x, m, ..), g) in far.take(ALIKE).collect::<Vec<_>>() {
+                    let d = self.t.bin(BinOp::Sub, a, *x);
+                    let room = self.t.int(64, u128::from(m - n));
+                    let inside = self.t.cmp(CmpOp::Ule, d, room);
+                    let is = self.t.and(*g, inside);
+                    term = self.t.or(term, is);
+                }
+            }
+            if !self.t.is_true(term) {
+                let what = format!("{} of {n} bytes in bb{block}", if store { "a store" } else { "a load" });
+                out.entry(block).or_default().push(Goal { tag: Tag::Must, what, term, at: Some(a) });
+            }
+        }
+        if self.t.len() > self.max_terms {
+            return Err(Refusal::TooLarge);
+        }
+        let given: Vec<T> = self.facts.iter().copied().filter(|g| !self.t.is_true(*g)).collect();
+        let make = |(block, goals)| Obligation {
+            to: To::Extra(Claim::Access(block)),
+            what: format!("the original reads and writes what the candidate does in bb{block}"),
+            given: given.clone(),
+            assume: self.proof.memory == Memory::Private,
+            goals,
+            values: vec![],
+            ways: vec![],
+        };
+        Ok(out.into_iter().map(make).collect())
+    }
+
     fn load(&mut self, side: Side, st: &State, a: T, n: u8, guard: T) -> Result<T, Refusal> {
+        self.access(side, a, n, false, guard);
         let v = self.load_any(side, st, a, n, guard)?;
         // An address that is a constant in read-only memory plus something is one of a table. If it stays in the
         // table, what is loaded is known.
@@ -1019,6 +1142,7 @@ impl<'a> Kernel<'a> {
     }
 
     fn store(&mut self, side: Side, st: &mut State, a: T, n: u8, v: T, guard: T) -> Result<(), Refusal> {
+        self.access(side, a, n, true, guard);
         self.keeps_constants(side, a, n, guard);
         let off = self.t.sp_offset(a);
         if let Some(off) = off {
@@ -1203,6 +1327,7 @@ impl<'a> Kernel<'a> {
             let Some((guard, mut st)) = self.merge(side, ways) else { continue };
             let node = &proof.covers[i(side)].nodes[n];
             let b = &f.blocks[node.block];
+            self.block = node.block;
             for (at, s) in b.stmts.iter().enumerate() {
                 match s {
                     Stmt::Set(l, e) => {
@@ -1731,7 +1856,7 @@ impl<'a> Kernel<'a> {
                             let mut goals = vec![];
                             self.goal(&mut goals, Tag::Must, format!("{l} at the return"), a, b);
                             out.push(Obligation {
-                                to: To::Extra(l),
+                                to: To::Extra(Claim::Same(l)),
                                 what: format!("{l} at the return"),
                                 given: given.clone(),
                                 assume: false,
@@ -1791,6 +1916,7 @@ impl<'a> Kernel<'a> {
         }
         let what = "no address that the candidate computes points into the frame by chance".to_string();
         out.push(Obligation { to: To::Frame, what, given: vec![], assume: true, goals, values: vec![], ways: vec![] });
+        self.facts.clone_from(&facts);
         for o in &mut out {
             o.given.splice(0..0, facts.iter().copied());
             o.given.retain(|g| !self.t.is_true(*g));

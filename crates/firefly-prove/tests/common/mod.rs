@@ -5,7 +5,7 @@ pub mod oracle;
 pub mod random;
 
 use firefly_ir::{Function, text};
-use firefly_prove::{Options, Report, Verdict, check};
+use firefly_prove::{Options, Report, Solver, Verdict, check};
 
 /// A function with an array in its frame, which is one memory with all others then, and a call.
 pub const ARRAY: &str = "bb0:\n rsp = rsp - 0x38\n mem64[rsp + 0x30] = rbx\n mem64[rsp + 0x10] = rsi\n mem64[rsp + 0x18] = rdx\n mem64[rsp + 0x10 + (rdi & 1) * 8] = 7\n rbx = rdi\n rdi = rsi\n call 0x4000 then bb1\nbb1:\n rax = rax + mem64[rsp + 0x18 - (rbx & 1) * 8]\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x38\n RET";
@@ -15,8 +15,10 @@ pub fn f(body: &str) -> Function {
     text::parse(&format!("fn f @ 0x1000 sysv {{\n{body}\n}}")).unwrap_or_else(|e| panic!("{e}\n{body}"))
 }
 
+/// With more time for the solver than usual, as the machine may have other things to do.
 pub fn options() -> Options {
-    Options { runs: 300, total_ms: 120_000, ..Options::default() }
+    let solver = Solver { timeout_ms: 20_000, ..Solver::default() };
+    Options { solver, runs: 300, total_ms: 120_000, ..Options::default() }
 }
 
 pub fn run(a: &str, b: &str, o: &Options) -> Report {

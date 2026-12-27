@@ -57,6 +57,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The lifter puts a trap with this number where it could not model an instruction. Nobody knows what happens there.
+pub const HOLE: u8 = 255;
+
 /// What to do about bytes that a function leaves on the stack at a call. A callee with many arguments takes them
 /// from there, and nothing in the caller tells whether it does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,13 +153,16 @@ pub enum Assumption {
     NoStackArgs(Vec<String>),
     /// The caller does not look at these registers after the return. The functions may differ in them.
     NotCompared(Vec<Loc>),
+    /// In these blocks the candidate may read or write memory that the original does not use at that time, and this does
+    /// not fault. It is what a simplification does that loads a value before the test whether there is one.
+    MoreAccesses(Vec<usize>),
     /// This memory (address and size) always holds the bytes that were given: the original does not write to it, it
     /// is not on the stack, and nobody else changes it.
     Constants(Vec<(u64, usize)>),
     /// Both functions have places that the lifter could not model (trap 255). Nothing is said of a run that reaches
     /// one.
     NoHoles,
-    /// No access to memory faults, and nothing else changes memory meanwhile.
+    /// No access of the original to memory faults, and nothing else changes memory meanwhile.
     Memory,
 }
 
@@ -189,12 +195,21 @@ impl fmt::Display for Assumption {
                 write!(f, "no arguments on the stack are taken, or changed, by {}", c.join(", "))
             }
             Assumption::NotCompared(l) => write!(f, "the caller does not use {} after the return", list(l)),
+            Assumption::MoreAccesses(b) => {
+                let b: Vec<String> = b.iter().map(|b| format!("bb{b}")).collect();
+                write!(
+                    f,
+                    "the candidate may read or write memory in {} that the original does not use at that time, and this \
+                     does not fault",
+                    b.join(", ")
+                )
+            }
             Assumption::Constants(c) => {
                 let c: Vec<String> = c.iter().map(|(a, n)| format!("{a:#x} ({n} bytes)")).collect();
                 write!(f, "memory that is never written has the bytes of the file at {}", c.join(", "))
             }
             Assumption::NoHoles => f.write_str("no run reaches a place that the lifter could not model (trap 255)"),
-            Assumption::Memory => f.write_str("no access to memory faults, and nothing else writes to it meanwhile"),
+            Assumption::Memory => f.write_str("no access to memory by the original faults, and nothing else writes to memory meanwhile"),
         }
     }
 }
@@ -265,6 +280,8 @@ pub struct Tested {
     pub unfinished: u32,
     /// Inputs that do not count, because the original would touch its own frame by a foreign pointer.
     pub skipped: u32,
+    /// Inputs that say nothing: a run comes to a [`HOLE`], or the difference depends on undefined values.
+    pub unclear: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

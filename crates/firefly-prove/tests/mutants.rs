@@ -7,7 +7,7 @@
 mod common;
 
 use common::mutate::{KEY, hidden, mutant};
-use common::oracle::{differ, difference};
+use common::oracle::{differ, difference, more_with};
 use common::random::Rng;
 use common::{ARRAY, f, options};
 use firefly_ir::{Function, text};
@@ -100,6 +100,10 @@ fn hunt(pairs: &[(&str, Function, Function)], n: u64, o: &Options, hide: bool) {
                 let leaves = !assumptions.contains(&Assumption::DeadStack);
                 if let Some(d) = differ(a, &g, &fixed, &o.outputs, &mut r, 400, leaves) {
                     panic!("{name}: called proven, but\n{d}\n{a}\n{g}");
+                }
+                let named = assumptions.iter().any(|a| matches!(a, Assumption::MoreAccesses(_)));
+                if !named && let Some(d) = more_with(a, &g, &fixed, &mut r, 200) {
+                    panic!("{name}: the candidate uses more memory, and nobody says so:\n{d}\n{a}\n{g}");
                 }
                 certificate.verify(&o.solver).unwrap();
             }

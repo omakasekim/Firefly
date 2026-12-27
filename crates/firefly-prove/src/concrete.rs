@@ -9,6 +9,7 @@ use firefly_ir::interp::{self, State, World, mix};
 use firefly_ir::{Abi, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, eval, mask};
 use serde::{Deserialize, Serialize};
 
+use crate::HOLE;
 use crate::kernel::{arguments, dead_above, home, kept, preserved, results};
 use crate::proof::{Constant, STACK, hex};
 
@@ -316,7 +317,8 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
             return Some(format!("at call {n}, {d}"));
         }
     }
-    let ended = |r: &Run| r.stop != Stop::Limit;
+    // Behind a hole anything may happen.
+    let ended = |r: &Run| !matches!(r.stop, Stop::Limit | Stop::Trapped(HOLE));
     let text = |r: &Run| match r.stop {
         Stop::Returned(_) => "returns".to_string(),
         Stop::Trapped(n) => format!("stops with trap {n}"),
@@ -333,7 +335,7 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
     }
     let (s, t) = (&a.state, &b.state);
     match (&a.stop, &b.stop) {
-        (Stop::Limit, _) | (_, Stop::Limit) => None,
+        _ if !ended(a) || !ended(b) => None,
         (Stop::Returned(x), Stop::Returned(y)) => {
             if x != y {
                 return Some(format!("it returns to {x:#x} and {y:#x}"));
@@ -481,7 +483,8 @@ impl Taints {
 pub enum Differ {
     No,
     Yes(Box<(Input, Run, Run, String)>),
-    /// They differ for one choice, and there are too many choices to try them all.
+    /// The input says nothing, and why. They may differ for one choice, and there are too many choices to try them all,
+    /// or a run comes to a place that nobody knows.
     Perhaps(String),
 }
 
@@ -498,7 +501,11 @@ pub fn compare(f: [&Function; 2], eyes: &Eyes, input: &Input, steps: usize) -> D
     };
     let sp = input.sp();
     let (a, b) = both(&mut input);
-    let Some(d) = difference(eyes, sp, &a, &b) else { return Differ::No };
+    let Some(d) = difference(eyes, sp, &a, &b) else {
+        let hole = [&a, &b].iter().any(|r| r.stop == Stop::Trapped(HOLE));
+        let why = format!("an input leads to a place that could not be lifted (trap {HOLE})");
+        return if hole { Differ::Perhaps(why) } else { Differ::No };
+    };
     let done = |mut input: Input, a: Run, b: Run, d: String| {
         input.undefined = [Some(a.undefined.clone()), Some(b.undefined.clone())];
         input.calls.truncate(a.calls.len().max(b.calls.len()));
@@ -510,11 +517,12 @@ pub fn compare(f: [&Function; 2], eyes: &Eyes, input: &Input, steps: usize) -> D
     // An undefined value may be anything, so the two are only different if one can do what the other never does.
     // With calls, what the candidate finds in a register after a call depends on the original's run, which would
     // have to be tried out in pairs. That is not worth it.
+    let perhaps = |d: String| Differ::Perhaps(format!("the functions differ for some undefined values ({d})"));
     if a.calls.len() + b.calls.len() > 0 {
-        return Differ::Perhaps(d);
+        return perhaps(d);
     }
     let (Some(xs), Some(ys)) = (choices(f[0], 0, &mut input, steps), choices(f[1], 1, &mut input, steps)) else {
-        return Differ::Perhaps(d);
+        return perhaps(d);
     };
     for (from, to, flip) in [(&ys, &xs, true), (&xs, &ys, false)] {
         for x in from {
@@ -531,7 +539,11 @@ pub fn compare(f: [&Function; 2], eyes: &Eyes, input: &Input, steps: usize) -> D
         }
     }
     // The sets of results are the same, or a run was cut off.
-    if xs.iter().chain(&ys).any(|r| r.stop == Stop::Limit) { Differ::Perhaps(d) } else { Differ::No }
+    if xs.iter().chain(&ys).any(|r| matches!(r.stop, Stop::Limit | Stop::Trapped(HOLE))) {
+        perhaps(d)
+    } else {
+        Differ::No
+    }
 }
 
 /// The runs for all choices of undefined values, if there are not too many.

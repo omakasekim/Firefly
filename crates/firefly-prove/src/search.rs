@@ -12,7 +12,7 @@ use firefly_ir::interp::{State, mix};
 use firefly_ir::{Function, Loc, Stmt};
 
 use crate::bounded::{Bound, has_loop, unroll, unused_trap};
-use crate::certificate::{self, Certificate, with_results};
+use crate::certificate::{self, Certificate, with_open};
 use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
 use crate::guess::{Place, Sample, sort};
@@ -63,8 +63,17 @@ pub struct Search<'a> {
     tables: bool,
     /// Inputs whose runs take different ways.
     inputs: Vec<Input>,
-    /// Differences that depend on undefined values.
+    /// Why an input said nothing.
     pub witness: Option<String>,
+}
+
+/// What an input shows.
+enum Look {
+    Same,
+    Differ(Box<Counterexample>),
+    /// It does not count.
+    Skipped,
+    Nothing,
 }
 
 /// How an attempt ended.
@@ -216,23 +225,28 @@ impl<'a> Search<'a> {
         Ok(None)
     }
 
-    /// Runs both sides on one input. `Some` is a difference that counts.
-    fn try_input(&mut self, input: &Input) -> Option<Box<Counterexample>> {
+    /// Runs both sides on one input.
+    fn look(&mut self, input: &Input) -> Look {
         match concrete::compare(self.real, &self.eyes, input, self.o.steps) {
-            Differ::No => None,
-            Differ::Perhaps(d) => {
-                self.witness.get_or_insert(d);
-                None
+            Differ::No => Look::Same,
+            Differ::Perhaps(why) => {
+                self.witness.get_or_insert(why);
+                Look::Nothing
             }
             Differ::Yes(d) => {
                 let (mut input, a, b, difference) = *d;
                 if self.o.private_frame && concrete::meets_frame(self.real[0], &mut input, self.o.steps) {
                     self.tested.skipped += 1;
-                    return None;
+                    return Look::Skipped;
                 }
-                Some(Box::new(Counterexample { input, ends: [a.stop, b.stop], difference }))
+                Look::Differ(Box::new(Counterexample { input, ends: [a.stop, b.stop], difference }))
             }
         }
+    }
+
+    /// `Some` is a difference that counts.
+    fn try_input(&mut self, input: &Input) -> Option<Box<Counterexample>> {
+        if let Look::Differ(c) = self.look(input) { Some(c) } else { None }
     }
 
     pub fn test(&mut self) -> Result<Option<Counterexample>, Error> {
@@ -247,13 +261,12 @@ impl<'a> Search<'a> {
             let mut input = concrete::input(self.o.seed, n.into(), &words, self.o.aligned_stack);
             input.constants.clone_from(&self.o.constants);
             input.callee_args.clone_from(&self.o.callee_args);
-            let skipped = self.tested.skipped;
-            if let Some(c) = self.try_input(&input) {
-                return Ok(Some(*c));
-            }
-            if self.tested.skipped > skipped {
-                continue;
-            }
+            let same = match self.look(&input) {
+                Look::Differ(c) => return Ok(Some(*c)),
+                Look::Skipped => continue,
+                Look::Same => true,
+                Look::Nothing => false,
+            };
             let mut seen = [BTreeSet::new(), BTreeSet::new()];
             let [x, y] = &mut seen;
             let mut watch = |s: &mut BTreeSet<usize>, b| {
@@ -267,7 +280,8 @@ impl<'a> Search<'a> {
                 self.tested.unfinished += 1;
                 continue;
             }
-            self.tested.same += 1;
+            self.tested.same += u32::from(same);
+            self.tested.unclear += u32::from(!same);
             let new = ways.len() < 200 && ways.insert(seen.map(|s| s.into_iter().collect()));
             if new || self.inputs.len() < TRACES {
                 self.inputs.push(input);
@@ -300,7 +314,7 @@ impl<'a> Search<'a> {
         let loops = self.f.iter().any(|f| has_loop(f));
         let times = if loops { self.o.unroll } else { 0 };
         let bits: &[Option<u8>] = if loops { &[None, Some(8)] } else { &[Some(8)] };
-        let [Some((a, from)), Some((b, _))] = self.f.map(|f| unroll(f, times, trap, BLOCKS_UNROLLED)) else {
+        let [Some((a, from)), Some((b, copies))] = self.f.map(|f| unroll(f, times, trap, BLOCKS_UNROLLED)) else {
             return Ok(Verdict::Unknown { why });
         };
         let mut s = Search::new([&a, &b], self.o);
@@ -327,8 +341,16 @@ impl<'a> Search<'a> {
                         limit.push(format!("the registers at the entry, but for rsp, are below 2^{n}"));
                     }
                     for a in &mut assumptions {
-                        if let Assumption::NoStackArgs(names) | Assumption::KeptArgs(names) = a {
-                            *names = self.callees(&from);
+                        match a {
+                            Assumption::NoStackArgs(names) | Assumption::KeptArgs(names) => {
+                                *names = self.callees(&from)
+                            }
+                            // The blocks of the unrolled function are copies.
+                            Assumption::MoreAccesses(blocks) => {
+                                let real: BTreeSet<usize> = blocks.iter().map(|b| copies[*b]).collect();
+                                *blocks = real.into_iter().collect();
+                            }
+                            _ => {}
                         }
                     }
                     found = Verdict::Bounded { limit: limit.join(", and "), why, assumptions };
@@ -436,7 +458,7 @@ impl<'a> Search<'a> {
             }
         }
         if let Some(w) = &self.witness {
-            why = format!("the functions differ for some undefined values ({w}); {why}");
+            why = format!("{w}; {why}");
         }
         Ok(Verdict::Unknown { why })
     }
@@ -1205,19 +1227,15 @@ impl<'a> Search<'a> {
                 return Ok(Attempt::Stuck(format!("not confirmed: {}", q.what)));
             }
         }
-        let mut different = BTreeSet::new();
-        for (l, q) in &made.extras {
-            if !different.contains(l) && self.ask(&q.text, u64::MAX)? != Sat::No {
-                different.insert(*l);
+        let mut open = BTreeSet::new();
+        for (c, q) in &made.extras {
+            if !open.contains(c) && self.ask(&q.text, u64::MAX)? != Sat::No {
+                open.insert(*c);
             }
         }
-        let also_same: Vec<Loc> = crate::kernel::extras()
-            .into_iter()
-            .filter(|l| !proof.outputs.contains(l) && !different.contains(l))
-            .collect();
         let mut questions = made.questions;
-        questions.extend(made.extras.into_iter().filter(|(l, _)| also_same.contains(l)).map(|e| e.1));
-        let assumptions: Vec<Assumption> = with_results(made.assumptions, &proof, &also_same);
+        questions.extend(made.extras.into_iter().filter(|(c, _)| !open.contains(c)).map(|e| e.1));
+        let assumptions = with_open(made.assumptions, &open);
         if self.bound.is_some() {
             // `bounded` says what was left out.
             return Ok(Attempt::Proven(Verdict::Bounded { limit: String::new(), why: String::new(), assumptions }));
@@ -1227,7 +1245,7 @@ impl<'a> Search<'a> {
             original: self.f[0].to_string(),
             candidate: self.f[1].to_string(),
             proof,
-            also_same,
+            open,
             questions,
             merges: made.merges,
             solver: self.o.solver.version()?,
