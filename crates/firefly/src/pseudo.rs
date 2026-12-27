@@ -4,6 +4,7 @@
 //! The text is made from the checked form of a function and has no part in any check. It leaves out what no caller can
 //! use, and the changes of the stack pointer where nothing is read or written by way of it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 
@@ -19,7 +20,7 @@ struct Writer<'a> {
     f: &'a Function,
     names: &'a Names,
     shown: &'a Shown,
-    out: String,
+    out: Text,
     indent: usize,
     rank: Vec<usize>,
     /// Blocks below each block in the dominator tree, in order.
@@ -36,9 +37,90 @@ struct Writer<'a> {
     labels: BTreeSet<usize>,
 }
 
-/// How a line begins behind which control does not go on.
-const LEAVES: [&str; 5] = ["return", "break;", "continue;", "goto ", "__builtin_trap"];
-const MARK: &str = "\u{1}";
+/// Control does not go on behind a line that begins like this.
+fn leaves(line: &str) -> bool {
+    ["return", "break;", "continue;", "goto ", "__builtin_trap"].iter().any(|x| line.starts_with(x))
+}
+
+/// What is written of a function. A part that was written apart is taken in as a whole, so that it costs the same
+/// however much is in it: functions can be nested thousands of times.
+#[derive(Default)]
+struct Text {
+    items: Vec<Item>,
+    /// How many lines it has, those of its parts too.
+    lines: usize,
+}
+
+enum Item {
+    /// With its distance from the left.
+    Line(usize, String),
+    /// Here a block begins.
+    Block(usize),
+    /// So much further to the left than it was written.
+    Part(Text, usize),
+}
+
+impl Text {
+    fn line(&mut self, indent: usize, text: String) {
+        self.items.push(Item::Line(indent, text));
+        self.lines += 1;
+    }
+
+    fn part(&mut self, t: Text, left: usize) {
+        self.lines += t.lines;
+        if !t.items.is_empty() {
+            self.items.push(Item::Part(t, left));
+        }
+    }
+
+    /// The last line, if nothing begins behind it.
+    fn last(&self) -> Option<&str> {
+        match self.items.last()? {
+            Item::Line(_, l) => Some(l),
+            Item::Block(_) => None,
+            Item::Part(t, _) => t.last(),
+        }
+    }
+
+    /// Whether it is one line that leaves.
+    fn only_leaves(&self) -> bool {
+        self.lines == 1
+            && self.items.iter().all(|i| match i {
+                Item::Line(_, l) => leaves(l),
+                Item::Block(_) => true,
+                Item::Part(t, _) => t.lines == 0 || t.only_leaves(),
+            })
+    }
+
+    /// Takes away `if (test) { break; }` at the end, if it is there at this distance from the left.
+    fn without_break(&mut self, test: &str, indent: usize) -> bool {
+        let there = match self.items.as_mut_slice() {
+            [.., Item::Part(t, left)] => t.without_break(test, indent + *left),
+            [.., Item::Line(at, open), Item::Part(inner, 0), Item::Line(_, close)] => {
+                let leaves = matches!(inner.items.as_slice(), [Item::Line(_, l)] if l == "break;");
+                let there = *at == indent && *open == format!("if ({test}) {{") && leaves && close == "}";
+                if there {
+                    self.items.truncate(self.items.len() - 3);
+                }
+                there
+            }
+            _ => false,
+        };
+        self.lines -= 3 * usize::from(there);
+        there
+    }
+
+    /// All lines and beginnings of blocks in order.
+    fn each<'a>(&'a self, left: usize, f: &mut dyn FnMut(Result<(usize, &'a str), usize>)) {
+        for i in &self.items {
+            match i {
+                Item::Line(at, l) => f(Ok((at.saturating_sub(left), l))),
+                Item::Block(b) => f(Err(*b)),
+                Item::Part(t, more) => t.each(left + more, f),
+            }
+        }
+    }
+}
 
 /// A function with more blocks than this is written as blocks and jumps: no reader would see its loops, and to find them takes
 /// too long in one that was made for that.
@@ -86,7 +168,7 @@ fn write(f: &Function, names: &Names) -> String {
         f,
         names,
         shown: &shown,
-        out: String::new(),
+        out: Text::default(),
         indent: 1,
         rank,
         children,
@@ -98,11 +180,10 @@ fn write(f: &Function, names: &Names) -> String {
         done: HashSet::new(),
         labels: BTreeSet::new(),
     };
-    let mut head = w.head();
     if many {
         for (i, b) in order.iter().enumerate() {
             w.done.insert(*b);
-            let _ = writeln!(w.out, "{MARK}{b}");
+            w.out.items.push(Item::Block(*b));
             w.statements(*b);
             w.end(*b, order.get(i + 1).copied());
         }
@@ -113,45 +194,48 @@ fn write(f: &Function, names: &Names) -> String {
     while let Some(b) = w.labels.iter().copied().find(|b| !w.done.contains(b)) {
         w.tree(b, None);
     }
-    let labels = w.labels.clone();
-    let mut label = String::new();
-    for line in w.out.lines() {
-        // Labels that nobody jumps to are left out.
-        if let Some(l) = line.trim_start().strip_prefix(MARK) {
-            if l.parse().is_ok_and(|b: usize| labels.contains(&b)) {
-                let _ = writeln!(label, "L{l}:");
-            }
-            continue;
-        }
-        if !label.is_empty() {
-            head.push_str(&label);
-            label.clear();
+    let mut lines: Vec<(usize, Cow<str>)> = Vec::new();
+    // Labels that wait for a statement. Those that nobody jumps to are left out.
+    let mut labels = Vec::new();
+    w.out.each(0, &mut |i| match i {
+        Err(b) if w.labels.contains(&b) => labels.push(b),
+        Err(_) => {}
+        Ok((indent, l)) => {
             // C wants a statement behind a label.
-            if line.trim_start().starts_with('}') {
-                head.insert(head.len() - 1, ';');
-            }
+            put_labels(&mut lines, &mut labels, l.starts_with('}'));
+            lines.push((indent, l.into()));
         }
-        head.push_str(line);
-        head.push('\n');
-    }
-    if !label.is_empty() {
-        let _ = writeln!(head, "{};", label.trim_end());
-    }
+    });
+    put_labels(&mut lines, &mut labels, true);
     // The end of the text is the end of the function.
-    if let Some(rest) = head.strip_suffix("\n    return;\n").filter(|r| !r.ends_with(':')) {
-        head.truncate(rest.len() + 1);
+    if let [rest @ .., (1, l)] = lines.as_slice()
+        && l == "return;"
+        && !rest.last().is_some_and(|l| l.1.ends_with(':'))
+    {
+        lines.pop();
     }
-    head.push_str("}\n");
-    chains(&head)
+    chains(&mut lines);
+    let mut out = w.head();
+    for (indent, l) in lines {
+        // What is nested deeper than this does not go further to the right.
+        let _ = writeln!(out, "{:1$}{l}", "", 4 * indent.min(24));
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn put_labels(lines: &mut Vec<(usize, Cow<str>)>, labels: &mut Vec<usize>, empty: bool) {
+    let n = labels.len();
+    let end = |i: usize| if empty && i + 1 == n { ";" } else { "" };
+    lines.extend(labels.drain(..).enumerate().map(|(i, l)| (0, format!("L{l}:{}", end(i)).into())));
 }
 
 /// An `else` with nothing inside but an `if` becomes an `else if`.
-fn chains(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
+fn chains(lines: &mut Vec<(usize, Cow<str>)>) {
     // For each line that opens something the one that closes it.
     let (mut open, mut close) = (Vec::new(), vec![usize::MAX; lines.len()]);
-    for (n, l) in lines.iter().enumerate() {
-        if l.trim_start().starts_with('}')
+    for (n, (_, l)) in lines.iter().enumerate() {
+        if l.starts_with('}')
             && let Some(o) = open.pop()
         {
             close[o] = n;
@@ -160,12 +244,12 @@ fn chains(text: &str) -> String {
             open.push(n);
         }
     }
-    let is_else = |n: usize| lines.get(n).is_some_and(|l| l.trim_start() == "} else {");
+    let is_else = |n: usize| lines.get(n).is_some_and(|l| l.1 == "} else {");
     // How many steps to the left it goes from a line on, and the lines that are not needed any more.
     let (mut left, mut gone) = (vec![0i32; lines.len() + 1], vec![false; lines.len()]);
-    let mut joined = vec![false; lines.len()];
+    let mut joined = Vec::new();
     for n in (0..lines.len()).filter(|n| is_else(*n)) {
-        let inner = lines.get(n + 1).map_or("", |l| l.trim_start());
+        let inner = lines.get(n + 1).map_or("", |l| &l.1);
         if !inner.starts_with("if (") || !inner.ends_with('{') {
             continue;
         }
@@ -174,30 +258,22 @@ fn chains(text: &str) -> String {
             end = close[end];
         }
         if end != usize::MAX && end + 1 == close[n] {
-            (joined[n], gone[end]) = (true, true);
+            (gone[n], gone[end]) = (true, true);
+            joined.push(n + 1);
             left[n + 1] += 1;
             left[close[n]] -= 1;
         }
     }
-    let mut out = String::with_capacity(text.len());
-    let mut steps = 0;
-    let mut before = false;
-    for (n, l) in lines.iter().enumerate() {
-        steps += left[n];
-        if gone[n] {
-            continue;
-        }
-        let own = l.trim_start();
-        if !std::mem::replace(&mut before, joined[n]) {
-            let space = (l.len() - own.len()).saturating_sub(4 * steps.max(0) as usize);
-            out.extend(std::iter::repeat_n(' ', space));
-        }
-        out.push_str(if joined[n] { "} else " } else { own });
-        if !joined[n] {
-            out.push('\n');
-        }
+    for n in joined {
+        lines[n].1 = format!("}} else {}", lines[n].1).into();
     }
-    out
+    let mut steps = 0;
+    for (l, left) in lines.iter_mut().zip(left) {
+        steps += left;
+        l.0 = l.0.saturating_sub(steps.max(0) as usize);
+    }
+    let mut gone = gone.into_iter();
+    lines.retain(|_| !gone.next().unwrap_or(false));
 }
 
 impl<'a> Writer<'a> {
@@ -246,9 +322,7 @@ impl<'a> Writer<'a> {
     }
 
     fn line(&mut self, text: &str) {
-        for l in text.lines() {
-            let _ = writeln!(self.out, "{}{l}", "    ".repeat(self.indent.min(24)));
-        }
+        text.lines().for_each(|l| self.out.line(self.indent, l.into()));
     }
 
     // ----- control flow -----
@@ -259,7 +333,7 @@ impl<'a> Writer<'a> {
             self.jump(b, next);
             return;
         }
-        let _ = writeln!(self.out, "{MARK}{b}");
+        self.out.items.push(Item::Block(b));
         if !self.heads.contains(&b) {
             self.with_joins(b, next, false);
             return;
@@ -319,24 +393,16 @@ impl<'a> Writer<'a> {
             self.line(&format!("}} while ({c});"));
         } else {
             self.indent += 1;
-            let body = self.aside(|w| w.with_joins(b, Some(b), true));
-            let space = "    ".repeat(self.indent.min(24));
-            self.indent -= 1;
+            let mut body = self.aside(|w| w.with_joins(b, Some(b), true));
             // do { ... } while (c) for several: nothing but the test at the end goes back to the head.
-            let last = last.filter(|l| Some(l.0) == after).and_then(|(_, c, not)| {
+            let end = last.filter(|l| Some(l.0) == after).and_then(|(_, c, not)| {
                 let leave = self.c().condition(c, !not);
-                let test = format!("{space}if ({leave}) {{\n{space}    break;\n{space}}}\n");
-                Some((body.strip_suffix(&test)?, self.c().condition(c, not)))
+                body.without_break(&leave, self.indent).then(|| self.c().condition(c, not))
             });
-            if let Some((start, c)) = last {
-                self.line("do {");
-                self.out += start;
-                self.line(&format!("}} while ({c});"));
-            } else {
-                self.line("for (;;) {");
-                self.out += &body;
-                self.line("}");
-            }
+            self.indent -= 1;
+            self.line(if end.is_some() { "do {" } else { "for (;;) {" });
+            self.out.part(body, 0);
+            self.line(&end.map_or("}".into(), |c| format!("}} while ({c});")));
         }
         self.around.pop();
         // Other blocks that the head dominates and that are not in the loop.
@@ -438,8 +504,8 @@ impl<'a> Writer<'a> {
         nothing && matches!(&block.term, Some(Term::Ret(e)) if usual(block, e))
     }
 
-    /// What `f` writes, as text.
-    fn aside(&mut self, f: impl FnOnce(&mut Self)) -> String {
+    /// What `f` writes.
+    fn aside(&mut self, f: impl FnOnce(&mut Self)) -> Text {
         let before = std::mem::take(&mut self.out);
         f(self);
         std::mem::replace(&mut self.out, before)
@@ -454,39 +520,26 @@ impl<'a> Writer<'a> {
                 let one = self.aside(|w| w.way(b, *x, next));
                 let two = self.aside(|w| w.way(b, *y, next));
                 self.indent -= 1;
-                let empty = |t: &str| t.lines().all(|l| l.trim_start().starts_with(MARK));
-                let leaves = |t: &str| {
-                    let mut l = t.lines().filter(|l| !l.trim_start().starts_with(MARK));
-                    let first = l.next().unwrap_or("").trim_start();
-                    l.next().is_none() && LEAVES.iter().any(|x| first.starts_with(x))
-                };
                 // A way that only leaves comes first: the other one needs no indentation then.
-                let turn = empty(&one) || (!empty(&two) && leaves(&two) && !leaves(&one));
+                let turn = one.lines == 0 || (two.lines > 0 && two.only_leaves() && !one.only_leaves());
                 let (one, two, not) = if turn { (two, one, true) } else { (one, two, false) };
-                if empty(&one) {
+                if one.lines == 0 {
                     // Somebody may want to jump there all the same.
-                    self.out += &one;
-                    self.out += &two;
+                    self.out.part(one, 0);
+                    self.out.part(two, 0);
                     return;
                 }
                 let c = self.c().condition(c, not);
                 self.line(&format!("if ({c}) {{"));
-                self.out += &one;
-                if empty(&two) {
-                    self.line("}");
-                    self.out += &two;
-                    return;
-                }
-                let last = one.lines().last().unwrap_or("").trim();
-                if LEAVES.iter().any(|l| last.starts_with(l)) {
+                let ends = one.last().is_some_and(leaves);
+                self.out.part(one, 0);
+                if two.lines == 0 || ends {
                     self.line("}");
                     // One step to the left: it is no branch any more.
-                    for l in two.lines() {
-                        let _ = writeln!(self.out, "{}", l.strip_prefix("    ").unwrap_or(l));
-                    }
+                    self.out.part(two, 1);
                 } else {
                     self.line("} else {");
-                    self.out += &two;
+                    self.out.part(two, 0);
                     self.line("}");
                 }
             }
@@ -563,9 +616,9 @@ impl<'a> Writer<'a> {
     fn case(&mut self, b: usize, t: usize, next: Option<usize>) {
         self.indent += 1;
         let text = self.aside(|w| w.way(b, t, None));
-        self.out += &text;
-        let last = text.lines().last().unwrap_or("").trim().to_owned();
-        if next.is_some() && !LEAVES.iter().any(|l| last.starts_with(l)) {
+        let ends = text.last().is_some_and(leaves);
+        self.out.part(text, 0);
+        if next.is_some() && !ends {
             self.line("break;");
         }
         self.indent -= 1;
@@ -789,6 +842,28 @@ mod tests {
         }
     }
 
+    /// However many tests follow on each other, each stands where it belongs.
+    #[test]
+    fn many_ways_out() {
+        let mut body = String::new();
+        for k in 0..60 {
+            let _ = writeln!(body, "bb{k}: if mem8[rdi + {k}] == 7 goto bb{} else bb{}", 61 + k, k + 1);
+        }
+        let _ = writeln!(body, "bb60: rax = 99 {RET}");
+        for k in 0..60 {
+            let _ = writeln!(body, "bb{}: rax = {k} {RET}", 61 + k);
+        }
+        let text = c(&body);
+        let lines: Vec<&str> = text.lines().skip(2).collect();
+        let (tests, end) = lines.split_at(180);
+        assert_eq!(end, ["    return 0x63;", "}"], "{text}");
+        for (k, l) in tests.chunks(3).enumerate() {
+            let k = if k < 10 { k.to_string() } else { format!("{k:#x}") };
+            assert!(l[0].starts_with("    if (") && l[2] == "    }", "{text}");
+            assert_eq!(l[1], format!("        return {k};"), "{text}");
+        }
+    }
+
     #[test]
     fn a_loop() {
         let text = c(&format!(
@@ -986,14 +1061,14 @@ mod tests {
     /// Calls of functions that a file takes from outside have the arguments that these take.
     #[test]
     fn functions_from_outside() {
-        let known = |n: &str| Callee { name: n.into(), shape: crate::known::known(n) };
+        let known = |n: &str, abi| Callee { name: n.into(), shape: crate::known::known(n, abi) };
         let mut names = Names::default();
         names.notes.insert((0x1000, 0x4000), "\"a.txt\"".into());
         for (n, name) in ["CreateFileA", "CloseHandle", "WriteFile", "ExitProcess"].iter().enumerate() {
-            names.imports.insert(0x5000 + 8 * n as u64, known(name));
+            names.imports.insert(0x5000 + 8 * n as u64, known(name, Abi::Windows));
         }
         for (n, name) in ["printf", "free", "mprotect"].iter().enumerate() {
-            names.functions.insert(0x2000 + 0x10 * n as u64, known(name));
+            names.functions.insert(0x2000 + 0x10 * n as u64, known(name, Abi::SysV));
         }
         let text =
             |abi: &str, body: &str| pseudo_c(&parse(&format!("fn f @ 0x1000 {abi} {{\n{body}\n}}")).unwrap(), &names);

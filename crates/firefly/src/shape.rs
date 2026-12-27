@@ -7,7 +7,10 @@ use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Function, Loc, REGS, RSP, Stmt,
 use firefly_simplify::{class, live_after, number, order, reads, sweep_for, with};
 
 use crate::fold::fold;
-use crate::stack::{FRAME, argument, first_free, forget_return, forget_saved, forget_unread, hand_over, name_frame};
+use crate::stack::{
+    FRAME, argument, first_free, follow_frame, forget_return, forget_saved, forget_unread, hand_over, name_frame,
+    step_back,
+};
 
 /// What is known of the functions that are called.
 #[derive(Clone, Debug, Default)]
@@ -967,9 +970,11 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
         f
     };
     let mut f = clean(reached(f, names));
+    step_back(&mut f);
     forget_return(&mut f);
     let mut kept = forget_saved(&mut f);
     f = clean(f);
+    follow_frame(&mut f);
     let mut frame = None;
     let mut handed = BTreeMap::new();
     if let Some(named) = name_frame(&f) {

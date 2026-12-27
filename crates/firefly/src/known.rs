@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use firefly_ir::Width;
+use firefly_ir::{Abi, Width};
 
 use crate::shape::{Kind, Shape};
 
@@ -106,13 +106,13 @@ const KNOWN: &str = "
 32 atoi s
 64 atol s
 64 atoll s
-64 wcslen w
-64 wcscpy w w
-64 wcscat w w
-32 wcscmp w w
+64 wcslen p
+64 wcscpy p p
+64 wcscat p p
+32 wcscmp p p
 32 _wcsicmp w w
-64 wcschr w 16
-64 wcsstr w w
+64 wcschr p 32
+64 wcsstr p p
 64 getenv s
 32 setenv s s 32
 32 putenv s
@@ -275,7 +275,7 @@ const KNOWN: &str = "
 64 __errno_location
 64 __error
 0 __stack_chk_fail
-32 __libc_start_main p 32 p p p p
+32 __libc_start_main p 32 p p p p p
 32 __cxa_atexit p p p
 0 __cxa_finalize p
 32 uname p
@@ -528,17 +528,17 @@ const KNOWN: &str = "
 32 CloseServiceHandle p
 32 CryptAcquireContextA p s s 32 32
 32 CryptAcquireContextW p w w 32 32
-32 CryptReleaseContext p 32
-32 CryptGenRandom p 32 p
-32 CryptCreateHash p 32 p 32 p
-32 CryptHashData p p 32 32
-32 CryptGetHashParam p 32 p p 32
-32 CryptDestroyHash p
-32 CryptDeriveKey p 32 p 32 p
-32 CryptImportKey p p 32 p 32 p
-32 CryptEncrypt p p 32 32 p p 32
-32 CryptDecrypt p p 32 32 p p
-32 CryptDestroyKey p
+32 CryptReleaseContext 64 32
+32 CryptGenRandom 64 32 p
+32 CryptCreateHash 64 32 64 32 p
+32 CryptHashData 64 p 32 32
+32 CryptGetHashParam 64 32 p p 32
+32 CryptDestroyHash 64
+32 CryptDeriveKey 64 32 64 32 p
+32 CryptImportKey 64 p 32 64 32 p
+32 CryptEncrypt 64 64 32 32 p p 32
+32 CryptDecrypt 64 64 32 32 p p
+32 CryptDestroyKey 64
 32 CryptUnprotectData p p p p p 32 p
 32 CryptProtectData p w p p p 32 p
 32 CryptStringToBinaryA s 32 32 p p p p
@@ -632,7 +632,46 @@ const KNOWN: &str = "
 32 LdrGetProcedureAddress p p 32 p
 ";
 
-static ALL: LazyLock<HashMap<&str, Shape>> = LazyLock::new(|| KNOWN.lines().filter_map(line).collect());
+/// Those of them that are different on Windows, where a `long` has 32 bits, a `wchar_t` 16 and a socket 64.
+const WINDOWS: &str = "
+32 fseek p 32 32
+32 ftell p
+32 strtol s p 32
+32 strtoul s p 32
+32 atol s
+32 clock
+64 wcslen w
+64 wcscpy w w
+64 wcscat w w
+32 wcscmp w w
+64 wcschr w 16
+64 wcsstr w w
+32 read 32 p 32
+32 write 32 p 32
+32 lseek 32 32 32
+32 mkdir s
+64 getcwd s 32
+64 socket 32 32 32
+32 connect 64 p 32
+32 bind 64 p 32
+32 listen 64 32
+64 accept 64 p p
+32 send 64 p 32 32
+32 recv 64 p 32 32
+32 sendto 64 p 32 32 p 32
+32 recvfrom 64 p 32 32 p p
+32 shutdown 64 32
+32 setsockopt 64 32 32 p 32
+32 getsockopt 64 32 32 p p
+32 getsockname 64 p p
+32 getpeername 64 p p
+32 gethostname s 32
+64 inet_ntop 32 p s 64
+";
+
+type Table = LazyLock<HashMap<&'static str, Shape>>;
+static ALL: Table = LazyLock::new(|| KNOWN.lines().filter_map(line).collect());
+static ON_WINDOWS: Table = LazyLock::new(|| WINDOWS.lines().filter_map(line).collect());
 
 fn line(l: &str) -> Option<(&str, Shape)> {
     let mut words = l.split_ascii_whitespace();
@@ -654,11 +693,12 @@ fn line(l: &str) -> Option<(&str, Shape)> {
     Some((name, shape))
 }
 
-/// What is known of a function that a file takes from outside.
-pub fn known(name: &str) -> Option<Shape> {
-    // Mach-O writes `_puts`, ELF `puts@GLIBC_2.2.5`.
+/// What is known of a function that a file with this calling convention takes from outside.
+pub fn known(name: &str, abi: Abi) -> Option<Shape> {
+    // Mach-O writes `_puts`, ELF `puts@GLIBC_2.2.5`, and Windows `_read` for what others call `read`.
     let name = name.split('@').next()?;
-    ALL.get(name).or_else(|| ALL.get(name.strip_prefix('_')?)).cloned()
+    let find = |name: &str| ON_WINDOWS.get(name).filter(|_| abi == Abi::Windows).or_else(|| ALL.get(name));
+    find(name).or_else(|| find(name.strip_prefix('_')?)).cloned()
 }
 
 #[cfg(test)]
@@ -667,12 +707,20 @@ mod tests {
 
     #[test]
     fn every_line_is_read() {
-        let lines: Vec<&str> = KNOWN.lines().filter(|l| !l.is_empty()).collect();
-        let mut names: Vec<&str> = lines.iter().filter_map(|l| Some(line(l)?.0)).collect();
-        assert_eq!(names.len(), lines.len());
-        names.sort_unstable();
-        assert!(names.windows(2).all(|n| n[0] != n[1]), "one of them is there twice");
-        for l in lines {
+        let lines = |t: &'static str| -> Vec<&str> { t.lines().filter(|l| !l.is_empty()).collect() };
+        let names = |t| {
+            let mut names: Vec<&str> = lines(t).iter().filter_map(|l| Some(line(l)?.0)).collect();
+            assert_eq!(names.len(), lines(t).len());
+            names.sort_unstable();
+            assert!(names.windows(2).all(|n| n[0] != n[1]), "one of them is there twice");
+            names
+        };
+        let all = names(KNOWN);
+        for name in names(WINDOWS) {
+            assert!(all.contains(&name), "{name}");
+            assert_ne!(known(name, Abi::Windows), known(name, Abi::SysV), "{name}");
+        }
+        for l in lines(KNOWN).into_iter().chain(lines(WINDOWS)) {
             let shape = line(l).unwrap().1;
             assert_eq!(shape.arguments.len() + usize::from(shape.more) + 2, l.split(' ').count(), "{l}");
             let bits = |k: &Kind| !matches!(k, Kind::Number(w) if ![8, 16, 32, 64].contains(w));
@@ -683,11 +731,13 @@ mod tests {
     #[test]
     fn names_as_files_have_them() {
         for name in ["puts", "_puts", "puts@GLIBC_2.2.5"] {
-            assert_eq!(known(name).unwrap().arguments, [Kind::Pointer(1)], "{name}");
+            assert_eq!(known(name, Abi::SysV).unwrap().arguments, [Kind::Pointer(1)], "{name}");
         }
-        assert!(known("printf").unwrap().more);
-        assert_eq!(known("_exit").unwrap().result, 0);
-        assert_eq!(known("sub_1000"), None);
-        assert_eq!(known(""), None);
+        assert!(known("printf", Abi::SysV).unwrap().more);
+        assert_eq!(known("_exit", Abi::SysV).unwrap().result, 0);
+        assert_eq!(known("sub_1000", Abi::SysV), None);
+        let read = |abi| known("_read", abi).unwrap().arguments[2];
+        assert_eq!((read(Abi::SysV), read(Abi::Windows)), (Kind::Number(64), Kind::Number(32)));
+        assert_eq!(known("", Abi::Windows), None);
     }
 }

@@ -156,6 +156,141 @@ pub fn forget_saved(f: &mut Function) -> Vec<(Loc, Loc)> {
     renamed
 }
 
+/// The sum of a place for which `at` knows where it is, and of any numbers.
+fn sum(e: &Expr, at: &dyn Fn(Loc) -> Option<i64>) -> Option<i64> {
+    let mut all = Vec::new();
+    terms(e, true, &mut all);
+    let (mut numbers, mut from) = (0i64, None);
+    for t in all {
+        match t {
+            (true, Expr::Loc(l)) if from.is_none() => from = Some(at(*l)?),
+            (true, Expr::Const(_, c)) => numbers = numbers.checked_add(*c as u64 as i64)?,
+            (false, Expr::Const(_, c)) => numbers = numbers.checked_sub(*c as u64 as i64)?,
+            _ => return None,
+        }
+    }
+    from?.checked_add(numbers)
+}
+
+/// At its end a function can get `rsp` back from another register, as `leave` does. Where that is a known way from where `rsp`
+/// is, it becomes a step of `rsp`.
+pub fn step_back(f: &mut Function) {
+    let from_other = |s: &Stmt| matches!(s, Stmt::Set(Loc::Reg(RSP), e) if place(e, 0).is_none());
+    if !f.blocks.iter().flat_map(|b| &b.stmts).any(from_other) {
+        return;
+    }
+    type Known = [Option<i64>; 16];
+    let next = |s: &Stmt, now: &mut Known| match s {
+        Stmt::Set(Loc::Reg(r), e) => {
+            now[usize::from(*r)] = sum(e, &|l| if let Loc::Reg(r) = l { now[usize::from(r)] } else { None });
+        }
+        Stmt::Havoc(Loc::Reg(r)) => now[usize::from(*r)] = None,
+        _ => {}
+    };
+    let mut at: Vec<Option<Known>> = vec![None; f.blocks.len()];
+    let mut start = Known::default();
+    start[usize::from(RSP)] = Some(0);
+    let mut work = vec![(0, start)];
+    while let Some((b, new)) = work.pop() {
+        // What is known on every way. That only gets less, so this ends.
+        let now = match at[b] {
+            None => new,
+            Some(old) => std::array::from_fn(|r| old[r].filter(|_| old[r] == new[r])),
+        };
+        if at[b] == Some(now) {
+            continue;
+        }
+        at[b] = Some(now);
+        let mut now = now;
+        f.blocks[b].stmts.iter().for_each(|s| next(s, &mut now));
+        if matches!(f.blocks[b].term, Some(Term::Call(..))) {
+            for (r, known) in now.iter_mut().enumerate() {
+                *known = known.filter(|_| r == usize::from(RSP) || f.abi.preserved().contains(&(r as u8)));
+            }
+        }
+        work.extend(f.blocks[b].term.iter().flat_map(Term::targets).map(|t| (t, now)));
+    }
+    for (b, now) in f.blocks.iter_mut().zip(at) {
+        let Some(mut now) = now else { continue };
+        for s in &mut b.stmts {
+            let before = now[usize::from(RSP)];
+            next(s, &mut now);
+            if from_other(s)
+                && let (Some(from), Some(to), Stmt::Set(_, e)) = (before, now[usize::from(RSP)], s)
+            {
+                *e = from_rsp(to.wrapping_sub(from));
+            }
+        }
+    }
+}
+
+/// Code that was not optimized reaches its variables from `rbp`, which gets its value at the start. Where such an address is
+/// given to a temporary once and for all, it is written wherever the temporary is read.
+pub fn follow_frame(f: &mut Function) {
+    let Some(depths) = depths(f) else { return };
+    if f.blocks.iter().any(|b| b.term.iter().flat_map(Term::targets).any(|t| t == 0)) {
+        return;
+    }
+    let mut times: BTreeMap<Loc, u32> = BTreeMap::new();
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        if let Stmt::Set(l, _) | Stmt::Havoc(l) = s {
+            *times.entry(*l).or_default() += 1;
+        }
+    }
+    let mut fixed: BTreeMap<Loc, i64> = BTreeMap::new();
+    let here = |e: &Expr, fixed: &BTreeMap<Loc, i64>, now: i64| {
+        let to: Vec<(Loc, Expr)> = fixed.iter().map(|(l, at)| (*l, from_rsp(at.wrapping_sub(now)))).collect();
+        with(e, &to)
+    };
+    for (b, block) in f.blocks.iter_mut().enumerate() {
+        let Some(mut now) = depths[b] else { continue };
+        let mut read: BTreeSet<Loc> = BTreeSet::new();
+        for s in &mut block.stmts {
+            let Some(next) = behind(s, now) else { return };
+            match s {
+                Stmt::Set(l, e) => {
+                    *e = here(e, &fixed, now);
+                    if b == 0
+                        && matches!(l, Loc::Tmp(..))
+                        && times.get(l) == Some(&1)
+                        && !read.contains(l)
+                        && let Some(at) = sum(e, &|l| (l == Loc::Reg(RSP)).then_some(now))
+                    {
+                        fixed.insert(*l, at);
+                    }
+                }
+                Stmt::Store { addr, value, .. } => {
+                    (*addr, *value) = (here(addr, &fixed, now), here(value, &fixed, now));
+                }
+                Stmt::Havoc(_) => {}
+            }
+            if b == 0 {
+                for e in touched(s).0 {
+                    e.visit(&mut |e| {
+                        if let Expr::Loc(l) = e {
+                            read.insert(*l);
+                        }
+                    });
+                }
+            }
+            now = next;
+        }
+        block.stmts.retain(|s| !matches!(s, Stmt::Set(l, _) if fixed.contains_key(l)));
+        if let Some(e) = block.term.as_mut().and_then(at_end_mut) {
+            *e = here(e, &fixed, now);
+        }
+    }
+}
+
+fn from_rsp(at: i64) -> Expr {
+    let n = Expr::int(64, at.unsigned_abs().into());
+    match at {
+        0 => Expr::reg(RSP),
+        1.. => Expr::bin(BinOp::Add, Expr::reg(RSP), n),
+        _ => Expr::bin(BinOp::Sub, Expr::reg(RSP), n),
+    }
+}
+
 /// Leaves out where the function reads its return address, if it does nothing with it but to go there.
 pub fn forget_return(f: &mut Function) {
     let Some(depths) = depths(f) else { return };
@@ -193,11 +328,7 @@ pub fn forget_return(f: &mut Function) {
     }
     back.retain(|t| !other.contains(t));
     for (b, _, now) in ends.into_iter().filter(|x| back.contains(&x.1)) {
-        let at = match now {
-            0 => Expr::reg(RSP),
-            n => Expr::bin(BinOp::Sub, Expr::reg(RSP), Expr::int(64, n as u64 as u128)),
-        };
-        f.blocks[b].term = Some(Term::Ret(Expr::load(8, at)));
+        f.blocks[b].term = Some(Term::Ret(Expr::load(8, from_rsp(now.wrapping_neg()))));
     }
     f.blocks.iter_mut().for_each(|b| b.stmts.retain(|s| !matches!(s, Stmt::Set(t, _) if back.contains(t))));
 }
@@ -592,6 +723,56 @@ mod tests {
         );
         let before = a.to_string();
         assert_eq!((forget_saved(&mut a), a.to_string()), (vec![], before));
+    }
+
+    #[test]
+    fn rsp_from_another_register() {
+        let text = |body: &str| {
+            let mut f = f("sysv", body);
+            step_back(&mut f);
+            f.to_string()
+        };
+        // enter, a call, leave.
+        let a = "bb0: mem64[rsp - 8] = rbp rsp = rsp - 8 rbp = rsp rsp = rsp - 0x20 call 0x2000 then bb1
+                 bb1: if rdi == 0 goto bb2 else bb1
+                 bb2: rsp = rbp rbp = mem64[rsp] rsp = rsp + 0x10 ret mem64[rsp - 8]";
+        assert!(text(a).contains("rsp = rsp + 0x20\n"), "{}", text(a));
+        for other in [
+            // A callee may change rcx, one way gives rbp another value, and rsp is not known where they meet.
+            a.replace("rbp", "rcx"),
+            a.replace("bb1: if", "bb1: rbp = rbp + 8 if"),
+            a.replace("bb1: if", "bb1: rsp = rsp - 8 if"),
+        ] {
+            assert!(!text(&other).contains("rsp = rsp + 0x20\n"), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_register_that_stays_where_it_is() {
+        let text = |body: &str| {
+            let mut f = f("sysv", body);
+            forget_saved(&mut f);
+            follow_frame(&mut f);
+            let text = f.to_string();
+            text.lines().map(str::trim).filter(|l| l.contains('=')).collect::<Vec<_>>().join("; ")
+        };
+        // push rbp; mov rbp, rsp; sub rsp, 0x20 and what follows in another block.
+        assert_eq!(
+            text(
+                "bb0: mem64[rsp - 8] = rbp rsp = rsp - 8 rbp = rsp rsp = rsp - 0x20 mem64[rbp - 8] = rdi goto bb1
+                 bb1: rax = mem64[rbp - 8] rsp = rsp + 0x20 rbp = mem64[rsp] rsp = rsp + 0x10 ret mem64[rsp - 8]"
+            ),
+            "rsp = rsp - 8; rsp = rsp - 0x20; mem64[rsp + 0x20 - 8] = rdi; rax = mem64[rsp + 0x20 - 8]; rsp = rsp + 0x20; \
+             rsp = rsp + 0x10"
+        );
+        // Set again, or read before that.
+        for other in [
+            "bb0: t0:64 = rsp - 8; rax = t0:64; t0:64 = rdi; rax = rax + t0:64; rsp = rsp + 8; ret mem64[rsp - 8]",
+            "bb0: rax = t0:64; t0:64 = rsp - 8; mem64[t0:64] = rax; rsp = rsp + 8; ret mem64[rsp - 8]",
+            "bb0: t0:64 = rsp - 8; goto bb0",
+        ] {
+            assert!(text(&other.replace(';', "")).contains("t0:64 = rsp - 8"), "{other}");
+        }
     }
 
     #[test]

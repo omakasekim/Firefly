@@ -30,6 +30,8 @@ struct Maker {
     /// Bytes of memory on the stack, and the registers of the caller that are kept above them.
     frame: u64,
     kept: Vec<u8>,
+    /// Whether the function keeps rbp and reaches its memory from there.
+    rbp: bool,
 }
 
 /// Functions that work on 16 bytes at an address, which may be on the stack of the caller.
@@ -118,7 +120,12 @@ impl Maker {
     fn local(&mut self, bytes: u8) -> Expr {
         let n = u64::from(bytes);
         let half = self.frame / 2 / n;
-        let at = |o: u64| Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, o.into()));
+        let up = self.frame + 8 * self.kept.len() as u64;
+        let rbp = self.rbp;
+        let at = |o: u64| match rbp {
+            true => Expr::bin(BinOp::Sub, Expr::reg(5), Expr::int(64, (up - o).into())),
+            false => Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, o.into())),
+        };
         match self.below(3) {
             0 => at(self.below(2 * half) * n),
             1 => at(self.below(self.frame - n + 1)),
@@ -373,10 +380,13 @@ impl Maker {
             stmts.push(Stmt::Set(Loc::Reg(0), if w == 64 { e } else { Expr::zext(64, e) }));
         }
         let up = |n: u64| Stmt::Set(Loc::Reg(RSP), Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, n.into())));
-        if self.frame > 0 {
+        if self.rbp && self.kept.is_empty() && self.below(2) == 0 {
+            // leave
+            stmts.push(Stmt::Set(Loc::Reg(RSP), Expr::reg(5)));
+        } else if self.frame > 0 {
             stmts.push(up(self.frame));
         }
-        for r in self.kept.iter().rev() {
+        for r in self.kept.iter().rev().chain(self.rbp.then_some(&5)) {
             stmts.extend([Stmt::Set(Loc::Reg(*r), Expr::load(8, Expr::reg(RSP))), up(8)]);
         }
         stmts.push(up(8));
@@ -385,15 +395,19 @@ impl Maker {
 
     /// Makes room on the stack, now and then, and puts something into all of it.
     fn enter(&mut self, stmts: &mut Vec<Stmt>) {
-        (self.frame, self.kept) = (if self.below(3) == 0 { 0x40 } else { 0 }, vec![]);
+        (self.frame, self.kept, self.rbp) = (if self.below(3) == 0 { 0x40 } else { 0 }, vec![], false);
         if self.frame == 0 {
             return;
         }
+        self.rbp = self.below(2) == 0;
         let at = |op: BinOp, n: u64| Expr::bin(op, Expr::reg(RSP), Expr::int(64, n.into()));
         self.kept = [3, 12][..self.below(3) as usize].to_vec();
-        for r in &self.kept {
+        for r in self.rbp.then_some(&5).into_iter().chain(&self.kept) {
             stmts.push(Stmt::Store { bytes: 8, addr: at(BinOp::Sub, 8), value: Expr::reg(*r) });
             stmts.push(Stmt::Set(Loc::Reg(RSP), at(BinOp::Sub, 8)));
+            if *r == 5 {
+                stmts.push(Stmt::Set(Loc::Reg(5), Expr::reg(RSP)));
+            }
         }
         stmts.push(Stmt::Set(Loc::Reg(RSP), at(BinOp::Sub, self.frame)));
         for i in 0..self.frame / 16 {
@@ -553,7 +567,8 @@ fn round(round: u64) {
         let others = names.functions.iter().filter(|f| *f.0 >= 0x1000).map(known);
         let others = others.rev().filter(|o| o.0 / 0x10 % 2 == 1).take(8).collect();
         let n0 = round << 48 | n << 32;
-        let mut m = Maker { n: n0, set: vec![], sizes: [0; 2], walkers: vec![], others, frame: 0, kept: vec![] };
+        let mut m =
+            Maker { n: n0, set: vec![], sizes: [0; 2], walkers: vec![], others, frame: 0, kept: vec![], rbp: false };
         let addr = 0x1000 + n * 0x10;
         let mut f = m.function(addr);
         f.check().unwrap_or_else(|e| panic!("{e}\n{f}"));
@@ -591,7 +606,7 @@ fn round(round: u64) {
         narrow[3] += usize::from(text.lines().any(|l| l.starts_with("    u") && l.contains(" *v")));
         narrow[4] += usize::from(text.contains("    u8 frame["));
         // The stack is an array of its own, and nobody has to know which registers are kept there.
-        assert!(!["rsp", "rbx", "r12"].iter().any(|r| text.contains(r)), "{text}\n{f}");
+        assert!(!["rsp", "rbp", "rbx", "r12"].iter().any(|r| text.contains(r)), "{text}\n{f}");
         names.functions.insert(addr, Callee { name: f.name.clone(), shape: Some(shape) });
         cases.push(Case { f, text, want });
     }

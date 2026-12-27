@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use firefly_ir::{Block, Expr, Function, Term, text};
+use firefly_ir::{Abi, Block, Expr, Function, Term, text};
 use firefly_lift::{CallSite, Edge, Image, Limits, TRAP_HOLE};
 use firefly_prove::{Certificate, Error as ProveError};
 use firefly_store::{Call, Exchange, Flow, FunctionRow, Level, NewRewrite, Rejected, Rewrite, Status, Store, Task};
@@ -171,20 +171,24 @@ fn flows(image: &Image, addr: u64, holes: bool) -> Vec<Flow> {
 /// The names of all functions that are known, what they take and what they give back.
 pub fn names(store: &Store) -> firefly_store::Result<Names> {
     let mut names = Names::default();
+    let functions = store.functions()?;
+    // It is the same for all of them.
+    let one = functions.iter().find_map(|f| text::parse(f.original.as_deref()?).ok());
+    let abi = one.map_or(Abi::SysV, |f| f.abi);
     let outside: BTreeMap<u64, String> =
         store.meta("imports")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     for c in store.calls()? {
         if let (Some(to), Some(name)) = (c.to, c.name) {
-            let shape = outside.get(&to).and_then(|n| known(n));
+            let shape = outside.get(&to).and_then(|n| known(n, abi));
             names.functions.insert(to, Callee { name: short(&name, 80), shape });
         }
     }
-    names.imports = outside.into_iter().map(|(a, name)| (a, Callee { shape: known(&name), name })).collect();
+    names.imports = outside.into_iter().map(|(a, name)| (a, Callee { shape: known(&name, abi), name })).collect();
     let simpler: BTreeMap<u64, String> =
         store.rewrites()?.into_iter().filter(|r| r.current).map(|r| (r.function, r.text)).collect();
     let mut read = Vec::new();
     let mut places = Vec::new();
-    for f in store.functions()? {
+    for f in functions {
         places.push((f.addr, f.size));
         let ir = simpler.get(&f.addr).or(f.original.as_ref());
         read.extend(ir.and_then(|t| text::parse(t).ok()).map(|x| (f.addr, x)));
@@ -466,12 +470,12 @@ fn lift_one(s: &Shared, image: &Image, t: &Task) -> Done {
 /// The names behind the calls of one function.
 pub fn callees(image: &Image, f: &Function) -> Names {
     let imports: BTreeMap<u64, Callee> =
-        slots(image).map(|(a, name)| (a, Callee { shape: known(&name), name })).collect();
+        slots(image).map(|(a, name)| (a, Callee { shape: known(&name, image.abi), name })).collect();
     let callee = |b: &Block| match b.term {
         Some(Term::Call(Expr::Const(_, a), _)) => {
             let a = a as u64;
             let name = short(image.name_at(a)?, 80);
-            Some((a, Callee { name, shape: image.import_at_stub(a).and_then(known) }))
+            Some((a, Callee { name, shape: image.import_at_stub(a).and_then(|n| known(n, image.abi)) }))
         }
         _ => None,
     };
@@ -612,9 +616,13 @@ fn simplify_one(s: &Shared, t: &Task) -> Done {
         ));
     }
     let word = j.word();
-    let what = b.patterns.join(", ");
     (s.say)(&match j.level {
-        Some(Level::Proven) => format!("  {}: proven; {}; {what}", c.row.name, sizes(&c.original, &j.function)),
+        Some(Level::Proven) => {
+            // What was undone, and why it is not simpler still.
+            let more = [b.patterns.join(", "), short(&j.why(), 200)];
+            let more: String = more.iter().filter(|m| !m.is_empty()).map(|m| format!("; {m}")).collect();
+            format!("  {}: proven; {}{more}", c.row.name, sizes(&c.original, &j.function))
+        }
         _ => format!("  {}: {word}, not taken: {}", c.row.name, short(&j.why(), 200)),
     });
     Done::Finished(word.into())
@@ -812,7 +820,8 @@ pub fn explain(j: &Judged) -> String {
 fn facts(s: &Shared, c: &Current) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(r) = &c.rewrite {
-        out.push(format!("the function was simplified already ({}): {}", r.level.word(), r.patterns.join(", ")));
+        let patterns: String = r.patterns.iter().map(|p| format!(", {p}")).collect();
+        out.push(format!("the function was simplified already ({}{patterns})", r.level.word()));
     }
     if let Ok(calls) = s.store().calls() {
         let mut seen = Vec::new();

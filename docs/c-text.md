@@ -8,7 +8,8 @@ What it leaves out, because no caller and no callee can use it:
 
 - where a register of the caller is stored at the start and loaded again before the return. Between that the register is a
   variable of the function;
-- changes of `rsp`, if it is known at every place how far it is from where it was at the entry;
+- changes of `rsp`, if it is known at every place how far it is from where it was at the entry, and `rbp` or another register that
+  gets an address in the function's own memory at the start and keeps it: the address stands where the register is used;
 - flags and registers that a callee may change, at the end of a function;
 - what stays in `rax`, `rdx` or `xmm0`, if on some way to the end it is what the caller had there. A function whose `rax`
   is left out is a `void` one;

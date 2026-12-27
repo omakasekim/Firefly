@@ -179,18 +179,22 @@ fn once(b: &Block, gone: &[bool], n: usize, l: Loc, e: &Expr, after: &HashSet<Lo
 /// The same value without the steps that cancel each other out where two instructions meet: the lower half of what was
 /// just widened, a register that was just cleared, a difference that is compared with 0.
 fn neat(e: &Expr) -> Expr {
-    let e = over(e, &mut |x| Some(neat(x))).unwrap_or_else(|| e.clone());
+    neat_root(over(e, &mut |x| Some(neat(x))).unwrap_or_else(|| e.clone()))
+}
+
+/// The same for an expression whose parts are done.
+fn neat_root(e: Expr) -> Expr {
     let width = |x: &Expr| x.width().unwrap_or(128);
     match &e {
         Expr::Extract(hi, lo, a) => match &**a {
             a if *lo == 0 && *hi + 1 == width(a) => a.clone(),
-            Expr::Zext(_, x) if *hi < width(x) => neat(&Expr::extract(*hi, *lo, (**x).clone())),
+            Expr::Zext(_, x) if *hi < width(x) => neat_root(Expr::extract(*hi, *lo, (**x).clone())),
             Expr::Zext(_, x) if *lo == 0 => Expr::zext(*hi + 1, (**x).clone()),
             Expr::Extract(_, from, x) => Expr::extract(hi + from, lo + from, (**x).clone()),
             Expr::Const(_, c) => Expr::int(hi - lo + 1, (c >> lo) & mask(hi - lo + 1)),
             _ => e,
         },
-        Expr::Concat(z, x) if matches!(**z, Expr::Const(_, 0)) => neat(&Expr::zext(width(&e), (**x).clone())),
+        Expr::Concat(z, x) if matches!(**z, Expr::Const(_, 0)) => neat_root(Expr::zext(width(&e), (**x).clone())),
         // An address that was computed for its value: 3, 5 or 9 times something.
         Expr::Bin(BinOp::Add, x, m) => match &**m {
             Expr::Bin(BinOp::Mul, y, c) if x == y => match **c {
@@ -273,6 +277,17 @@ mod tests {
         ] {
             assert_eq!(folded(stmts, &rax), want, "{stmts}");
         }
+    }
+
+    /// Every layer is taken off once, so that this takes no time.
+    #[test]
+    fn many_layers() {
+        let mut e = Expr::reg(7);
+        for _ in 0..100 {
+            e = Expr::zext(64, Expr::extract(31, 0, e));
+        }
+        assert_eq!(neat(&e), Expr::zext(64, Expr::extract(31, 0, Expr::reg(7))));
+        assert_eq!(neat(&Expr::extract(7, 0, e)), Expr::extract(7, 0, Expr::reg(7)));
     }
 
     #[test]
