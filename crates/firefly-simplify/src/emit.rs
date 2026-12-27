@@ -120,7 +120,8 @@ pub fn emit(f: &Function, g: &mut Graph, ssa: &Ssa, frame: &Frame, options: &Opt
     e.write()
 }
 
-fn dominators(order: &[usize], rank: &[usize], preds: &[Vec<usize>]) -> Vec<usize> {
+/// The immediate dominator of each block in `order`, which begins with block 0; `rank` is the place in it.
+pub fn dominators(order: &[usize], rank: &[usize], preds: &[Vec<usize>]) -> Vec<usize> {
     let mut dom = vec![usize::MAX; rank.len()];
     dom[0] = 0;
     let mut changed = true;
@@ -129,7 +130,7 @@ fn dominators(order: &[usize], rank: &[usize], preds: &[Vec<usize>]) -> Vec<usiz
         for b in order.iter().skip(1) {
             let mut new = usize::MAX;
             for p in preds[*b].iter().filter(|p| dom[**p] != usize::MAX) {
-                new = if new == usize::MAX { *p } else { common(&dom, rank, new, *p) };
+                new = if new == usize::MAX { *p } else { common_dominator(&dom, rank, new, *p) };
             }
             if new != dom[*b] {
                 dom[*b] = new;
@@ -140,7 +141,8 @@ fn dominators(order: &[usize], rank: &[usize], preds: &[Vec<usize>]) -> Vec<usiz
     dom
 }
 
-fn common(dom: &[usize], rank: &[usize], mut a: usize, mut b: usize) -> usize {
+/// The nearest block that dominates both.
+pub fn common_dominator(dom: &[usize], rank: &[usize], mut a: usize, mut b: usize) -> usize {
     while a != b {
         while rank[a] > rank[b] {
             a = dom[a];
@@ -490,7 +492,7 @@ impl Emit<'_> {
                 out.1 = out.1.min(p.1);
                 continue;
             }
-            let d = common(&self.dominator, &self.rank, out.0, p.0);
+            let d = common_dominator(&self.dominator, &self.rank, out.0, p.0);
             out = match (d == out.0, d == p.0) {
                 (true, _) => out,
                 (_, true) => *p,
