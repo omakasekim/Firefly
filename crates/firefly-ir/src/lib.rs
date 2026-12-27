@@ -171,8 +171,10 @@ pub enum Term {
     /// A jump to a known set of targets: the first pair whose value equals the 64-bit selector, or the default.
     Switch(Expr, Vec<(u64, usize)>, usize),
     /// Calls the function at the address and goes on at the block. The return address is not in memory. The
-    /// callee follows the calling convention of the function's [`Abi`]: it may change the volatile registers, the
-    /// flags, vector registers and memory, but not the stack frame of the caller unless it was given its address.
+    /// callee follows the calling convention of the function's [`Abi`]: it may change the registers that are not
+    /// preserved (on Windows `xmm6` to `xmm15` are preserved, elsewhere no vector register), the flags, and memory.
+    /// Of the stack frame of its caller it changes only what is its own, [`Abi::home`] and its arguments on the
+    /// stack, unless it was given an address.
     Call(Expr, usize),
     /// Returns to the address. `rsp` has been raised already.
     Ret(Expr),
@@ -202,6 +204,15 @@ impl Abi {
         match self {
             Abi::SysV => &[3, 4, 5, 12, 13, 14, 15],
             Abi::Windows => &[3, 4, 5, 6, 7, 12, 13, 14, 15],
+        }
+    }
+
+    /// So many bytes from `rsp` of a call on belong to the callee, whatever it is: on Windows it may write there, and
+    /// the caller must have left the room.
+    pub fn home(self) -> u8 {
+        match self {
+            Abi::SysV => 0,
+            Abi::Windows => 32,
         }
     }
 }
