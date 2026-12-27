@@ -247,6 +247,9 @@ mod tests {
         assert!(b.patterns.contains(&"mba".to_string()));
         let (before, after) = (simple::size(&a).nodes, simple::size(&b.judged.function).nodes);
         assert!(after * 2 < before, "{before} to {after}: {}", b.judged.function);
-        verify(&a.to_string(), &b.judged.function.to_string(), &b.judged.certificates, &s.solver).unwrap();
+        verify(&a.to_string(), &b.judged.function.to_string(), &b.judged.certificates, &s.solver)
+            .unwrap()
+            .check(&b.judged.assumptions, None)
+            .unwrap();
     }
 }

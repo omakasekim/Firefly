@@ -3,10 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::PathBuf;
 
 use firefly_ir::text;
-use firefly_store::{Exchange, Level, Manifest, Note, Rejected, Sample, Status, Store, write_atomic};
+use firefly_store::{Exchange, Level, Manifest, Note, Rejected, Sample, Status, Store};
 use firefly_triage::Triage;
 use serde::Serialize;
 
@@ -205,30 +204,34 @@ pub fn make(store: &Store) -> Result<Report, String> {
     })
 }
 
-/// Writes all files of a folder: the reports, the log, the call graph, the transcript, the functions and the
-/// manifest.
-pub fn write(store: &Store) -> Result<(Report, Manifest), String> {
-    let r = make(store)?;
-    let mut json = serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?;
+/// The reports, the log, the call graph and the transcript.
+fn files(store: &Store, r: &Report) -> Result<Vec<(&'static str, String)>, String> {
+    let mut json = serde_json::to_string_pretty(r).map_err(|e| e.to_string())?;
     json.push('\n');
     let mut files = vec![
         ("report.json", json),
-        ("report.md", to_markdown(&r)),
-        ("report.html", to_html(&r)),
-        ("verification.log", log(&r)),
-        ("callgraph.dot", dot(&r)),
+        ("report.md", to_markdown(r)),
+        ("report.html", to_html(r)),
+        ("verification.log", log(r)),
+        ("callgraph.dot", dot(r)),
     ];
     let talks = store.exchanges().map_err(|e| e.to_string())?;
     if !talks.is_empty() {
         files.push(("transcript.jsonl", transcript(&talks)?));
     }
-    let mut names = Vec::new();
-    for (name, body) in files {
-        write_atomic(&store.dir().join(name), body.as_bytes()).map_err(|e| e.to_string())?;
-        names.push(PathBuf::from(name));
-    }
-    let m = store.export(TOOL, &names).map_err(|e| e.to_string())?;
+    Ok(files)
+}
+
+/// Writes all files of a folder: the reports, the functions and the manifest.
+pub fn write(store: &Store) -> Result<(Report, Manifest), String> {
+    let r = make(store)?;
+    let m = store.export(TOOL, &files(store, &r)?).map_err(|e| e.to_string())?;
     Ok((r, m))
+}
+
+/// How many files there should be, and which of them are missing or say something else than the database.
+pub fn compare(store: &Store) -> Result<(usize, Vec<String>), String> {
+    store.compare(TOOL, &files(store, &make(store)?)?).map_err(|e| e.to_string())
 }
 
 fn transcript(all: &[Exchange]) -> Result<String, String> {

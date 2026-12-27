@@ -138,6 +138,12 @@ fn a_whole_session() {
     let simple = r["function"].as_str().unwrap().to_string();
     let r = c.good("propose_simplification", f(json!({"candidate": ir})));
     assert_eq!(r["stored"], false, "a longer form replaces nothing: {r}");
+    // The first that is said about another function, and the files of the folder follow.
+    let same = c.good("lift_to_ir", f(json!({"function": "twice"})))["ir"].clone();
+    let r = c.good("propose_simplification", f(json!({"function": "twice", "candidate": same})));
+    assert_eq!((&r["result"], &r["stored"]), (&json!("proven"), &json!(false)), "{r}");
+    let folder = || std::fs::read_dir(p.path("kept")).unwrap().next().unwrap().unwrap().path();
+    p.run(&["verify", folder().to_str().unwrap(), "--sample", "sample.elf"]).ends(0);
     let r = c.good("get_pseudo_code", f(json!({})));
     assert!(r["result"] == "proven" && r["code"].as_str().unwrap().contains("return esi + 1;"), "{r}");
     assert_eq!(c.good("verify_equivalence", json!({"original": ir, "candidate": simple}))["result"], "proven");
@@ -156,8 +162,7 @@ fn a_whole_session() {
     );
     c.end();
     // The same folder works with the command line.
-    let dir = std::fs::read_dir(p.path("kept")).unwrap().next().unwrap().unwrap().path();
-    p.run(&["verify", dir.to_str().unwrap(), "--sample", "sample.elf"]).ends(0);
+    p.run(&["verify", folder().to_str().unwrap(), "--sample", "sample.elf"]).ends(0);
     assert_eq!(std::fs::read(&sample).unwrap(), before);
 }
 

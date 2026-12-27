@@ -206,11 +206,76 @@ fn places(image: &Image, stubs: &[u64]) -> BTreeMap<u64, Place> {
     out
 }
 
+fn places_as_text(image: &Image, all: &[firefly_lift::Found]) -> Result<String, String> {
+    let stubs: Vec<u64> = all.iter().filter(|f| f.stub).map(|f| f.addr).collect();
+    serde_json::to_string(&places(image, &stubs)).map_err(|e| e.to_string())
+}
+
 /// Keeps what the C text has to know of the file.
 pub fn remember(store: &Store, image: &Image) -> Result<(), String> {
-    let stubs = firefly_lift::functions(image).into_iter().filter(|f| f.stub).map(|f| f.addr);
-    let all = places(image, &stubs.collect::<Vec<_>>());
-    store.set_meta("places", &serde_json::to_string(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let text = places_as_text(image, &firefly_lift::functions(image))?;
+    store.set_meta("places", &text).map_err(|e| e.to_string())
+}
+
+/// What an analysis says about its sample and is not so. All that comes neither from the simplifier nor from an agent is made
+/// once more.
+pub fn compare(store: &Store, sample: &Loaded) -> Result<Vec<String>, String> {
+    let text = |e: firefly_store::Error| e.to_string();
+    let image = &*sample.image;
+    let all = firefly_lift::functions(image);
+    let mut out = Vec::new();
+    if store.meta("places").map_err(text)? != Some(places_as_text(image, &all)?) {
+        out.push("the names in the C text are others than in the sample".into());
+    }
+    // Read from text like the other one: that can change the last digit of a number.
+    let now = serde_json::to_string(&crate::triage::run(sample, vec![])).map_err(|e| e.to_string())?;
+    let mut now: Triage = serde_json::from_str(&now).map_err(|e| e.to_string())?;
+    let mut there = stored_triage(store)?.unwrap_or_default();
+    if there.yara.take().is_some() {
+        // The rules are not at hand, and they add to these.
+        for t in [&mut now, &mut there] {
+            t.findings.clear();
+            t.notes.clear();
+        }
+    }
+    if there != now {
+        out.push("what the analysis says about the file as a whole is not so in the sample".into());
+    }
+    let found: BTreeMap<u64, _> = all.into_iter().map(|f| (f.addr, f)).collect();
+    let sorted = |mut c: Vec<Call>| {
+        c.sort_by(|a, b| (a.site, a.to, &a.name).cmp(&(b.site, b.to, &b.name)));
+        c
+    };
+    let mut calls: BTreeMap<u64, Vec<Call>> = BTreeMap::new();
+    store.calls().map_err(text)?.into_iter().for_each(|c| calls.entry(c.from).or_default().push(c));
+    for f in store.functions().map_err(text)? {
+        let mut wrong = |what: &str| out.push(format!("{:#x} {}: {what}", f.addr, short(&f.name, 80)));
+        let there = calls.remove(&f.addr).unwrap_or_default();
+        let Some(known) = found.get(&f.addr).cloned().or_else(|| sample::unlisted(image, f.addr)) else {
+            wrong("the sample has no code there");
+            continue;
+        };
+        let known = row(&known);
+        // One that was refused was refused without holes too.
+        let (now, flow, called) = match f.status {
+            Status::Found => (known, vec![], vec![]),
+            s => {
+                let (now, flow, called, _) = lifted(image, known, s == Status::Lifted);
+                (now, flow, called)
+            }
+        };
+        if (now.status, &now.original) != (f.status, &f.original) {
+            wrong("the sample lifts to something else");
+        } else if now != f {
+            wrong("its name, size, reason or assumptions are others in the sample");
+        } else if flow != store.flows(f.addr).map_err(text)? || sorted(called) != sorted(there) {
+            wrong("it has other calls or another graph in the sample");
+        }
+    }
+    if !calls.is_empty() {
+        out.push("there are calls of functions that the analysis does not have".into());
+    }
+    Ok(out)
 }
 
 /// The function at an address, as others call it.
@@ -294,6 +359,10 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     let rows = choose(sample, plan)?;
     let addrs: Vec<u64> = rows.iter().map(|r| r.addr).collect();
     let mut store = Store::open(&plan.dir, &sample.about).map_err(text)?;
+    if !store.functions().map_err(text)?.is_empty() {
+        // It need not be ours: anybody can put one next to a sample.
+        say(&format!("going on with the analysis in {}", plan.dir.display()));
+    }
     store.set_meta("solver", &version).map_err(text)?;
     remember(&store, &sample.image)?;
     store.add_functions(&rows).map_err(text)?;

@@ -29,7 +29,7 @@ fn one_command_from_a_binary_to_a_report() {
     assert!(v.contains("5 proofs verified, 0 wrong"), "{v}");
     // Nothing is left to do.
     let again = p.run(&["run", "sample.elf"]).ends(0);
-    assert_eq!(again.err(), "");
+    assert_eq!(again.err(), "going on with the analysis in sample.elf.firefly\n");
     assert_eq!(fs::read(&sample).unwrap(), before);
 }
 
@@ -75,6 +75,71 @@ fn a_changed_analysis_does_not_verify() {
     assert_eq!(n, 1);
     let v = p.run(&["verify", "sample.elf.firefly"]).ends(1).out();
     assert!(v.contains("WRONG") && v.contains("another simplified form"), "{v}");
+}
+
+/// An analysis from somebody who changes what stands in it, and makes the reports of that.
+#[test]
+fn an_analysis_that_lies_does_not_verify() {
+    let p = Place::new();
+    p.sample(&[ALL[3], ALL[4], ("odd", CPUID)]);
+    let dir = p.path("sample.elf.firefly");
+    let verify = |more: &[&str]| p.run(&[&["verify", "sample.elf.firefly"], more].concat());
+    let with = ["--sample", "sample.elf"];
+    p.run(&["run", "sample.elf"]).ends(0);
+    fs::copy(dir.join("session.db"), p.path("good.db")).unwrap();
+    let v = verify(&with).ends(0).out();
+    assert!(v.contains("ok       what the analysis says about the sample"), "{v}");
+    let one = "function = (select min(function) from rewrites where current = 1)";
+    let (is_so, other) = ("size, reason or assumptions are others", "it has other calls or another graph");
+    for (change, sample, why) in [
+        // What the proof itself shows.
+        (format!("update rewrites set assumptions = '[]' where {one}"), false, "does not say what the proof takes for"),
+        (format!("update rewrites set certificate = '[]' where {one}"), false, "there is no certificate"),
+        (format!("update rewrites set certificate = null where {one}"), false, "the certificate cannot be read"),
+        (
+            "update rewrites set certificate = replace(certificate, 'max_terms\":', 'max_terms\":9')".into(),
+            false,
+            "work",
+        ),
+        ("update questions set text = '(check-sat)'".into(), false, "other questions than the proof"),
+        ("update functions set original = replace(original, ' + ', ' - ')".into(), false, "lifts to something else"),
+        // What only the sample shows.
+        ("update functions set assumptions = '[]' where name = 'odd'".into(), true, is_so),
+        ("update functions set name = 'harmless' where name = 'odd'".into(), true, is_so),
+        ("update functions set size = 1 where name = 'odd'".into(), true, is_so),
+        (
+            "update functions set status = 'refused', reason = 'x', original = null where name = 'odd'".into(),
+            true,
+            is_so,
+        ),
+        ("update calls set name = 'puts'".into(), true, other),
+        ("delete from calls".into(), true, other),
+        ("update flows set kind = 'tail'".into(), true, other),
+        ("insert into calls values(5, 5, 0x401000, 'puts', 0)".into(), true, "calls of functions that the analysis"),
+        (
+            "update meta set value = '{\"4198400\":{\"c\":\"puts\"}}' where key = 'places'".into(),
+            true,
+            "names in the C text",
+        ),
+        ("delete from meta where key = 'places'".into(), true, "names in the C text"),
+        (
+            "update meta set value = replace(value, 'ELF', 'PE') where key = 'triage'".into(),
+            true,
+            "the file as a whole",
+        ),
+        ("delete from meta where key = 'triage'".into(), true, "the file as a whole"),
+    ] {
+        fs::copy(p.path("good.db"), dir.join("session.db")).unwrap();
+        let db = rusqlite::Connection::open(dir.join("session.db")).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        assert!(db.execute(&change, []).unwrap() > 0, "{change}");
+        drop(db);
+        p.run(&["report", "sample.elf.firefly"]).ends(0);
+        // Alone it says only what it can know.
+        verify(&[]).ends(i32::from(!sample));
+        let v = verify(&with).ends(1).out();
+        assert!(v.lines().any(|l| l.starts_with("WRONG") && l.contains(why)), "{change}: {v}");
+    }
 }
 
 /// Killed again and again, at another moment each time. In the end the result is the same as without.

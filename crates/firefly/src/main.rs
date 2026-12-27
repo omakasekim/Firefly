@@ -23,7 +23,7 @@ use firefly_backends::Tool;
 use firefly_ir::{Abi, Function, text};
 use firefly_lift::Limits;
 use firefly_prove::{Certificate, Solver};
-use firefly_store::{Level, Manifest, Store};
+use firefly_store::{Level, Store};
 use serde_json::json;
 
 const AFTER: &str = "\
@@ -162,9 +162,11 @@ enum Command {
     /// Check an analysis again: the files, and every certificate with the solver
     Verify {
         dir: PathBuf,
-        /// Lift the sample again too, and compare
+        /// The sample: lift it again too, and compare what the analysis says about it
         #[arg(long, value_name = "FILE")]
         sample: Option<PathBuf>,
+        #[command(flatten)]
+        raw: RawArgs,
         #[command(flatten)]
         solver: SolverArgs,
     },
@@ -203,6 +205,13 @@ enum Command {
 struct Input {
     /// The binary (ELF, Mach-O or PE for x86-64)
     file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+}
+
+/// For files without a header.
+#[derive(Args)]
+struct RawArgs {
     /// The file is code without a header, to be loaded at this address
     #[arg(long, value_name = "ADDRESS")]
     raw: Option<String>,
@@ -377,20 +386,21 @@ impl Check {
     }
 }
 
+impl RawArgs {
+    fn raw(&self) -> Result<Option<Raw>, String> {
+        let Some(a) = &self.raw else { return Ok(None) };
+        let base = firefly::text::address(a).ok_or_else(|| format!("--raw: `{a}` is not an address"))?;
+        let abi = match self.abi {
+            AbiArg::Sysv => Abi::SysV,
+            AbiArg::Windows => Abi::Windows,
+        };
+        Ok(Some(Raw { base, abi, hex: self.hex }))
+    }
+}
+
 impl Input {
     fn load(&self) -> Result<Loaded, String> {
-        let raw = match &self.raw {
-            None => None,
-            Some(a) => {
-                let base = firefly::text::address(a).ok_or_else(|| format!("--raw: `{a}` is not an address"))?;
-                let abi = match self.abi {
-                    AbiArg::Sysv => Abi::SysV,
-                    AbiArg::Windows => Abi::Windows,
-                };
-                Some(Raw { base, abi, hex: self.hex })
-            }
-        };
-        sample::load(&self.file, raw)
+        sample::load(&self.file, self.raw.raw()?)
     }
 
     /// A function from a binary, or from a file in the intermediate form.
@@ -492,7 +502,13 @@ fn act(command: Command) -> Result<ExitCode, String> {
                 Format::Json => print_json(&r)?,
             }
         }
-        Command::Verify { dir, sample, solver } => return verify(&dir, sample.as_deref(), &solver.solver()?),
+        Command::Verify { dir, sample, raw, solver } => {
+            let raw = raw.raw()?;
+            if raw.is_some() && sample.is_none() {
+                return Err("--raw goes with --sample".into());
+            }
+            return verify(&dir, sample.map(|p| sample::load(&p, raw)).transpose()?, &solver.solver()?);
+        }
         Command::Prompt { dir, function, role } => prompt(&dir, &function, role)?,
         Command::Mcp { allow, sessions, backends, check } => {
             mcp::serve(&allow, sessions.as_deref(), backends, check.settings()?)?
@@ -870,7 +886,7 @@ fn status(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn verify(dir: &Path, sample: Option<&Path>, solver: &Solver) -> Result<ExitCode, String> {
+fn verify(dir: &Path, sample: Option<Loaded>, solver: &Solver) -> Result<ExitCode, String> {
     let e = |e: firefly_store::Error| e.to_string();
     solver.version().map_err(|e| e.to_string())?;
     let store = open(dir, false)?;
@@ -882,44 +898,46 @@ fn verify(dir: &Path, sample: Option<&Path>, solver: &Solver) -> Result<ExitCode
     if let Err(x) = store.intact() {
         wrong(x.to_string());
     }
-    match Manifest::read(dir) {
-        Ok(m) => {
-            let changed = m.changed(dir);
-            if changed.is_empty() {
-                print(&format!("ok       {} as in MANIFEST.json", count(m.files.len(), "file")));
-            }
-            for f in changed {
-                wrong(format!("{} is missing or was changed", short(&f, 200)));
-            }
-        }
-        Err(x) => wrong(x.to_string()),
+    let (files, other) = report::compare(&store)?;
+    if other.is_empty() {
+        print(&format!("ok       {} as the analysis gives them", count(files, "file")));
     }
-    let about = store.sample().map_err(e)?.ok_or("the analysis has no sample")?;
-    let loaded = sample.map(|p| sample::load(p, None)).transpose()?;
-    if let Some(l) = &loaded
-        && l.about.sha256 != about.sha256
-    {
-        return Err(format!("{} is not the sample of this analysis", l.path.display()));
+    for f in &other {
+        wrong(format!("{} is missing or was changed", short(f, 200)));
+    }
+    if !other.is_empty() {
+        // Another version of the program writes other reports.
+        print(&format!("         `firefly report {}` writes the files again", dir.display()));
+    }
+    if let Some(l) = &sample {
+        if store.sample().map_err(e)?.is_none_or(|s| s.sha256 != l.about.sha256) {
+            return Err(format!("{} is not the sample of this analysis", l.path.display()));
+        }
+        let other = work::compare(&store, l)?;
+        if other.is_empty() {
+            print("ok       what the analysis says about the sample");
+        }
+        other.into_iter().for_each(&mut wrong);
     }
     let mut proofs = 0;
     for f in store.functions().map_err(e)? {
         let (Some(original), who) = (&f.original, format!("{:#x} {}", f.addr, short(&f.name, 80))) else { continue };
-        if let Some(l) = &loaded {
-            match work::lift(&l.image, f.addr, true) {
-                Ok(x) if x.function.to_string() == *original => {}
-                Ok(_) => wrong(format!("{who}: the sample lifts to something else")),
-                Err(x) => wrong(format!("{who}: the sample cannot be lifted: {x}")),
-            }
-        }
         let Some(r) = store.current(f.addr).map_err(e)? else { continue };
         if r.level != Level::Proven {
             print(&format!("{:<8} {who}: nothing to verify", r.level.word()));
             continue;
         }
         let text = store.certificate(r.id).map_err(e)?.unwrap_or_default();
+        let questions = store.questions(r.id).map_err(e)?;
         let result = serde_json::from_str::<Vec<Certificate>>(&text)
             .map_err(|x| format!("the certificate cannot be read: {x}"))
-            .and_then(|c| gate::verify(original, &r.text, &c, solver));
+            .and_then(|c| {
+                gate::verify(original, &r.text, &c, solver)?
+                    .check(&r.assumptions, sample.as_ref().map(|l| &*l.image))?;
+                let mut asked = gate::pack(&c)?.1;
+                asked.sort_unstable();
+                if asked == questions { Ok(()) } else { Err("its files have other questions than the proof".into()) }
+            });
         match result {
             Ok(()) => {
                 proofs += 1;

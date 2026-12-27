@@ -312,6 +312,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     write().map_err(|e| at(path, e))
 }
 
+/// All that a database defines.
+fn layout(db: &Connection) -> rusqlite::Result<Vec<(String, String, Option<String>)>> {
+    let mut all = db.prepare("select type, name, sql from sqlite_master order by name")?;
+    let rows = all.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    rows.collect()
+}
+
 const TABLES: &str = "
 create table meta(key text primary key, value text not null) without rowid;
 create table functions(
@@ -410,6 +417,12 @@ impl Store {
         }
         if version > SCHEMA {
             return Err(at(&path, format!("made by a later Firefly (layout {version}, this one knows {SCHEMA})")));
+        }
+        // It may come from somebody else, and to read a view or to change a table with a trigger is to run what they wrote.
+        let ours = Connection::open_in_memory()?;
+        ours.execute_batch(TABLES)?;
+        if tables > 0 && layout(&db)? != layout(&ours)? {
+            return Err(at(&path, "not a database of Firefly: something else is in it"));
         }
         if write {
             // Every commit is on the disk before the next step begins.
@@ -866,9 +879,14 @@ impl Store {
         PathBuf::from("functions").join(format!("{:x}_{name}", f.addr))
     }
 
-    /// Writes the files of all functions and `MANIFEST.json`, which names them with their hashes. `extra` are
-    /// files that were written beside them, relative to the folder.
-    pub fn export(&self, tool: &str, extra: &[PathBuf]) -> Result<Manifest> {
+    /// Hands over all files that belong to the analysis, with `extra` ones, and gives back the manifest, which names them with
+    /// their hashes. Everything comes from the database.
+    fn files(
+        &self,
+        tool: &str,
+        extra: &[(&str, String)],
+        each: &mut dyn FnMut(&Path, &[u8]) -> Result<()>,
+    ) -> Result<Manifest> {
         let sample = self.sample()?.ok_or_else(|| Error("no sample".into()))?;
         let mut m = Manifest {
             format: "firefly-manifest/1".into(),
@@ -878,6 +896,13 @@ impl Store {
             functions: Vec::new(),
             files: BTreeMap::new(),
         };
+        let mut put = |m: &mut Manifest, path: &Path, data: &[u8]| {
+            m.files.insert(slashes(path), sha256(data));
+            each(path, data)
+        };
+        for (name, body) in extra {
+            put(&mut m, Path::new(name), body.as_bytes())?;
+        }
         for f in self.functions()? {
             let mut entry = Entry {
                 addr: format!("{:#x}", f.addr),
@@ -891,46 +916,58 @@ impl Store {
             if let Some(original) = &f.original {
                 let folder = Self::folder(&f);
                 entry.folder = Some(folder.to_string_lossy().into_owned());
-                self.put(&mut m, &folder.join("original.ffir"), original.as_bytes())?;
+                put(&mut m, &folder.join("original.ffir"), original.as_bytes())?;
                 if let Some(r) = self.current(f.addr)? {
                     entry.level = Some(r.level);
                     entry.source = Some(r.source.clone());
                     *m.levels.entry(r.level.word().into()).or_default() += 1;
-                    self.put(&mut m, &folder.join("simplified.ffir"), r.text.as_bytes())?;
-                    self.put(&mut m, &folder.join("change.diff"), diff(original, &r.text).as_bytes())?;
+                    put(&mut m, &folder.join("simplified.ffir"), r.text.as_bytes())?;
+                    put(&mut m, &folder.join("change.diff"), diff(original, &r.text).as_bytes())?;
                     if let Some(c) = self.certificate(r.id)? {
-                        self.put(&mut m, &folder.join("proof/certificate.json"), c.as_bytes())?;
+                        put(&mut m, &folder.join("proof/certificate.json"), c.as_bytes())?;
                         for (name, text) in self.questions(r.id)? {
                             let name = Path::new(&name).file_name().map(PathBuf::from).unwrap_or_default();
-                            self.put(&mut m, &folder.join("proof").join(name), text.as_bytes())?;
+                            put(&mut m, &folder.join("proof").join(name), text.as_bytes())?;
                         }
                     }
                 }
             }
             m.functions.push(entry);
         }
-        for e in extra {
-            let path = self.dir.join(e);
-            let data = fs::read(&path).map_err(|x| at(&path, x))?;
-            m.files.insert(slashes(e), sha256(&data));
-        }
+        Ok(m)
+    }
+
+    /// Writes all files, and at last `MANIFEST.json`.
+    pub fn export(&self, tool: &str, extra: &[(&str, String)]) -> Result<Manifest> {
+        let m = self.files(tool, extra, &mut |path, data| {
+            let full = self.dir.join(path);
+            // A file that is as it should be is left alone.
+            if holds(&full, data) {
+                return Ok(());
+            }
+            if let Some(p) = full.parent() {
+                fs::create_dir_all(p).map_err(|e| at(p, e))?;
+            }
+            write_atomic(&full, data)
+        })?;
         self.sweep(&m)?;
         write_atomic(&self.dir.join("MANIFEST.json"), &pretty(&m)?)?;
         Ok(m)
     }
 
-    fn put(&self, m: &mut Manifest, path: &Path, data: &[u8]) -> Result<()> {
-        let full = self.dir.join(path);
-        let sha = sha256(data);
-        // A file that is as it should be is left alone.
-        if fs::read(&full).map(|d| sha256(&d)).ok().as_ref() != Some(&sha) {
-            if let Some(p) = full.parent() {
-                fs::create_dir_all(p).map_err(|e| at(p, e))?;
+    /// How many files belong to the analysis, and those that are missing or are not what the database gives.
+    pub fn compare(&self, tool: &str, extra: &[(&str, String)]) -> Result<(usize, Vec<String>)> {
+        let mut other = Vec::new();
+        let m = self.files(tool, extra, &mut |path, data| {
+            if !holds(&self.dir.join(path), data) {
+                other.push(slashes(path));
             }
-            write_atomic(&full, data)?;
+            Ok(())
+        })?;
+        if !holds(&self.dir.join("MANIFEST.json"), &pretty(&m)?) {
+            other.push("MANIFEST.json".into());
         }
-        m.files.insert(slashes(path), sha);
-        Ok(())
+        Ok((m.files.len() + 1, other))
     }
 
     /// Removes files in the folders of functions that belong to an earlier state: proofs of a form that was
@@ -955,6 +992,12 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Whether a file has these bytes. Somebody else may have made it: a pipe or a file without an end is not read.
+fn holds(path: &Path, data: &[u8]) -> bool {
+    let whole = |m: &fs::Metadata| m.is_file() && m.len() == data.len() as u64;
+    fs::symlink_metadata(path).is_ok_and(|m| whole(&m)) && fs::read(path).is_ok_and(|d| d == data)
 }
 
 fn slashes(p: &Path) -> String {
@@ -995,20 +1038,6 @@ pub struct Entry {
     pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
-}
-
-impl Manifest {
-    pub fn read(dir: &Path) -> Result<Manifest> {
-        let path = dir.join("MANIFEST.json");
-        let data = fs::read(&path).map_err(|e| at(&path, e))?;
-        serde_json::from_slice(&data).map_err(|e| at(&path, e))
-    }
-
-    /// The files that are missing or are not what the manifest says.
-    pub fn changed(&self, dir: &Path) -> Vec<String> {
-        let same = |(p, sha): &(&String, &String)| fs::read(dir.join(p)).is_ok_and(|d| sha256(&d) == **sha);
-        self.files.iter().filter(|f| !same(f)).map(|f| f.0.clone()).collect()
-    }
 }
 
 /// The difference between two texts in the unified form.

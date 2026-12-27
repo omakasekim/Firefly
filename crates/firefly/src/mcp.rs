@@ -637,11 +637,11 @@ impl Server {
             let nodes = |f: &Function| firefly_simplify::size(f).nodes;
             if nodes(&j.function) < nodes(&now) {
                 work::keep(&mut store, f.addr, &j, source, &patterns, &summary, false)?;
-                report::write(&store)?;
                 v["stored"] = (j.level == Some(Level::Proven)).into();
             } else {
                 v["not_stored"] = "it is not simpler than the form that is there".into();
             }
+            report::write(&store)?;
         }
         l.unchanged()?;
         Ok(v)

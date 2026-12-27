@@ -267,9 +267,38 @@ pub(crate) fn distinct(all: Vec<String>) -> Vec<String> {
     out
 }
 
+/// What proofs that are right take for granted.
+#[must_use]
+#[derive(Debug)]
+pub struct Granted {
+    assumptions: Vec<String>,
+    constants: Vec<Constant>,
+}
+
+impl Granted {
+    /// Whether all of it is said, and the constants are those of the file.
+    pub fn check(&self, said: &[String], image: Option<&Image>) -> Result<(), String> {
+        if let Some(a) = self.assumptions.iter().find(|a| !said.contains(a)) {
+            return Err(format!("the analysis does not say what the proof takes for granted: {a}"));
+        }
+        let other = |c: &&Constant| image.is_some_and(|i| i.constant(c.addr, c.bytes.len()).as_ref() != Some(&c.bytes));
+        match self.constants.iter().find(other) {
+            Some(c) => {
+                Err(format!("the proof needs other bytes at {:#x} than the sample has, or they can change", c.addr))
+            }
+            None => Ok(()),
+        }
+    }
+}
+
 /// Checks again what a list of certificates is worth: that they lead from the one function to the other, that the
 /// questions are the right ones, and that the solver still refutes each.
-pub fn verify(original: &str, simplified: &str, certificates: &[Certificate], solver: &Solver) -> Result<(), String> {
+pub fn verify(
+    original: &str,
+    simplified: &str,
+    certificates: &[Certificate],
+    solver: &Solver,
+) -> Result<Granted, String> {
     let same = |a: &str, b: &str| -> Result<bool, String> {
         let read = |t: &str| text::parse(t).map_err(|e| format!("a function cannot be read: {e}"));
         Ok(read(a)? == read(b)?)
@@ -288,10 +317,17 @@ pub fn verify(original: &str, simplified: &str, certificates: &[Certificate], so
             return Err("the certificates do not follow on each other".into());
         }
     }
+    let mut all = Granted { assumptions: vec![], constants: vec![] };
     for c in certificates {
-        c.verify(solver).map_err(|e| e.to_string())?;
+        // How large the questions may become is up to the certificate, which can be from anybody.
+        if c.max_terms > firefly_prove::Options::default().max_terms {
+            return Err("the certificate asks for more work than one of ours ever does".into());
+        }
+        let assumptions = c.verify(solver).map_err(|e| e.to_string())?;
+        all.assumptions.extend(assumptions.iter().map(ToString::to_string));
+        all.constants.extend(c.proof.constants.iter().cloned());
     }
-    Ok(())
+    Ok(all)
 }
 
 /// The certificates as they are stored: one JSON list, and the questions with names that do not collide.
@@ -331,6 +367,22 @@ mod tests {
     }
 
     #[test]
+    fn what_a_proof_takes_for_granted_has_to_be_said_and_so() {
+        let g = |addr: u64, b: &[u8]| Granted {
+            assumptions: vec!["memory".into()],
+            constants: vec![Constant { addr, bytes: b.into() }],
+        };
+        let image = Image::raw(&[1, 2, 3, 4], 0x1000, firefly_ir::Abi::SysV).unwrap();
+        let said = ["other".to_string(), "memory".to_string()];
+        assert_eq!(g(0x1001, &[2, 3]).check(&said, Some(&image)), Ok(()));
+        assert_eq!(g(0x1001, &[2, 4]).check(&said, None), Ok(()));
+        for (at, bytes) in [(0x1001, &[2u8, 4][..]), (0x1003, &[4, 0]), (0x2000, &[1]), (0xfff, &[0, 1])] {
+            assert!(g(at, bytes).check(&said, Some(&image)).unwrap_err().contains("other bytes"));
+        }
+        assert!(g(0x1001, &[2, 3]).check(&said[..1], Some(&image)).unwrap_err().ends_with(": memory"));
+    }
+
+    #[test]
     fn what_is_not_compared_is_named() {
         let s = Settings::default();
         let a = f(&format!("bb0: rdx = 5 rax = rdi {RET}"));
@@ -350,7 +402,8 @@ mod tests {
         let j = judge(&a, Some(&p), &c, &s).unwrap();
         assert_eq!(j.certificates.len(), 2);
         let text = |f: &Function| f.to_string();
-        verify(&text(&a), &text(&c), &j.certificates, &s.solver).unwrap();
+        let granted = verify(&text(&a), &text(&c), &j.certificates, &s.solver).unwrap();
+        granted.check(&j.assumptions, None).unwrap();
         // Neither another end, nor another beginning, nor a missing step passes.
         assert!(verify(&text(&a), &text(&b), &j.certificates, &s.solver).is_err());
         assert!(verify(&text(&b), &text(&c), &j.certificates, &s.solver).is_err());

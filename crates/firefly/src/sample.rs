@@ -133,21 +133,21 @@ pub fn find(image: &Image, what: &str) -> Result<firefly_lift::Found, String> {
         return Ok(f.clone());
     }
     match crate::text::address(what) {
-        Some(a) => {
-            if hexadecimal(what) && image.is_code(a) {
-                // The user knows better than the tables of the file.
-                return Ok(firefly_lift::Found {
-                    addr: a,
-                    name: image.name_at(a).map_or_else(|| format!("sub_{a:x}"), Into::into),
-                    size: None,
-                    how: firefly_lift::How::Call,
-                    stub: false,
-                });
-            }
-            Err(format!("no code at {what}"))
-        }
+        Some(a) if hexadecimal(what) => unlisted(image, a).ok_or_else(|| format!("no code at {what}")),
+        Some(_) => Err(format!("no code at {what}")),
         None => Err(format!("no function `{}`. `firefly functions FILE` lists them", crate::text::short(what, 80))),
     }
+}
+
+/// A function that is in no list. The user knows better than the tables of the file.
+pub fn unlisted(image: &Image, addr: u64) -> Option<firefly_lift::Found> {
+    image.is_code(addr).then(|| firefly_lift::Found {
+        addr,
+        name: image.name_at(addr).map_or_else(|| format!("sub_{addr:x}"), Into::into),
+        size: None,
+        how: firefly_lift::How::Call,
+        stub: false,
+    })
 }
 
 #[cfg(test)]

@@ -26,10 +26,26 @@ work, one run leaves it out and writes the report without it; the next one tries
 
 `firefly run --again` simplifies again what is there, for example with more time or a newer version.
 
+A folder `sample.bin.firefly` that came along with the sample is not yours, and `firefly run` would go on with it and believe what is
+in it. Check it first, as below, or take another folder with `-o`.
+
 ## Checking somebody else's analysis
 
-`firefly verify FOLDER` compares all files with the manifest and every simplified function with its certificate, and gives each
-question to the solver again. With `--sample FILE` it also compares the hash of the sample, and lifts each function again. Do
-that: without the sample, an analysis only proves something about the functions that stand in it.
+```sh
+firefly verify FOLDER --sample FILE
+```
+
+believes nothing that can be found out again. The exit code is 1 if something is wrong.
+
+- **Every "proven"**: the questions are made again from the two functions, the solver has to answer each once more, and what the
+  proof takes for granted has to stand in the list of assumptions.
+- **What stands there about the sample** is made from the file again and compared: names, calls, graphs, findings, the lifted
+  functions, and why others could not be lifted. Do give the sample: without it, an analysis only proves something about the
+  functions that stand in it.
+- **The files** have to be what the database gives, the report too. Those that another version of Firefly wrote are not, and
+  `firefly report FOLDER` writes them again.
+
+It cannot check what somebody said (names, remarks, summaries), the words "bounded" and "tested" and how many runs there were,
+nor what was left out: a function that is not in the list, or that is "not done".
 
 The folder holds pieces of the sample as text, but never the sample itself.

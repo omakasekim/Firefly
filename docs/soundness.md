@@ -40,12 +40,13 @@ Then the prover looks for a relation between the states of both functions at the
 SMT solver (Z3, or cvc5) that every step keeps it. The relation is a guess from the runs, and the proof does not depend on where it
 came from. Sums mixed with bit operations are brought to a normal form first, because solvers are bad at these.
 
-The certificate holds both functions, the relation, the assumptions and every question to the solver. `firefly verify` builds the
-questions anew from the functions and the relation, and asks them again. You can do that with another solver:
+The certificate holds both functions, the relation and every question to the solver. `firefly verify` builds the questions anew from
+the functions and the relation, asks them again, and looks whether all that the proof takes for granted stands among the
+assumptions of the result. You can do that with another solver:
 
 ```sh
 firefly verify sample.bin.firefly --solver cvc5
-firefly verify sample.bin.firefly --sample sample.bin    # lifts the sample again and compares that too
+firefly verify sample.bin.firefly --sample sample.bin    # makes all that comes from the sample again, and compares it
 ```
 
 ## What you have to believe

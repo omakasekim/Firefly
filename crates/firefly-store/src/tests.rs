@@ -150,6 +150,26 @@ fn a_database_of_somebody_else_or_of_the_future_is_refused() {
 }
 
 #[test]
+fn a_database_with_more_in_it_than_ours_is_refused() {
+    for more in [
+        "alter table notes rename to n; create view notes as with recursive r(x) as (select 1 union all select x from r) \
+         select n.* from n, r",
+        "create trigger t after update on tasks begin delete from notes; end",
+        "create table more(x)",
+        "drop index calls_of",
+    ] {
+        let d = Dir::new("more");
+        drop(filled(&d));
+        drop(Store::existing(&d.0, false).unwrap());
+        Connection::open(d.0.join("session.db")).unwrap().execute_batch(more).unwrap();
+        for write in [false, true] {
+            let e = Store::existing(&d.0, write).err().unwrap().to_string();
+            assert!(e.contains("something else is in it"), "{more}: {e}");
+        }
+    }
+}
+
+#[test]
 fn work_that_was_under_way_is_open_again() {
     let d = Dir::new("tasks");
     let mut s = filled(&d);
@@ -175,8 +195,9 @@ fn files_and_manifest() {
     let mut s = filled(&d);
     let q = [("../../../q1.smt2".to_string(), "(check-sat)".to_string())];
     s.add_rewrite(&NewRewrite { certificate: Some(("{}", &q)), ..rewrite(Level::Proven, "a\nX\nc\n") }).unwrap();
-    let m = s.export("firefly test", &[]).unwrap();
-    assert_eq!(m, Manifest::read(&d.0).unwrap());
+    let more = [("report.md", "good".to_string())];
+    let m = s.export("firefly test", &more).unwrap();
+    assert_eq!(fs::read(d.0.join("MANIFEST.json")).unwrap(), pretty(&m).unwrap());
     assert_eq!(m.levels["proven"], 1);
     let f = d.0.join("functions/1000_ma_in");
     assert_eq!(
@@ -184,14 +205,36 @@ fn files_and_manifest() {
         "--- original\n+++ simplified\n@@ -1,3 +1,3 @@\n a\n-b\n+X\n c\n"
     );
     assert!(f.join("proof/q1.smt2").is_file(), "a name cannot lead out of the folder");
-    assert!(m.changed(&d.0).is_empty());
-    fs::write(f.join("original.ffir"), "other").unwrap();
-    assert_eq!(m.changed(&d.0), ["functions/1000_ma_in/original.ffir"]);
+    let changed = |s: &Store| s.compare("firefly test", &more).unwrap();
+    assert_eq!(changed(&s), (7, vec![]));
+    // Nobody can hide a change by changing the manifest too.
+    let good = fs::read_to_string(d.0.join("MANIFEST.json")).unwrap();
+    fs::write(d.0.join("report.md"), "evil").unwrap();
+    fs::write(d.0.join("MANIFEST.json"), good.replace(&sha256(b"good"), &sha256(b"evil"))).unwrap();
+    fs::remove_file(f.join("original.ffir")).unwrap();
+    assert_eq!(changed(&s).1, ["report.md", "functions/1000_ma_in/original.ffir", "MANIFEST.json"]);
     // A new form takes the proof of the old one along, and files of other people stay.
     fs::write(f.join("mine.txt"), "").unwrap();
     s.add_rewrite(&NewRewrite { certificate: Some(PROOF), ..rewrite(Level::Proven, "a\n") }).unwrap();
-    let m = s.export("firefly test", &[]).unwrap();
-    assert!(m.changed(&d.0).is_empty() && !f.join("proof/q1.smt2").exists() && f.join("mine.txt").exists());
+    s.export("firefly test", &more).unwrap();
+    assert!(changed(&s).1.is_empty() && !f.join("proof/q1.smt2").exists() && f.join("mine.txt").exists());
+}
+
+/// What is no file, or has no end, is not read.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_none_is_a_changed_one() {
+    let d = Dir::new("special");
+    let s = filled(&d);
+    s.export("t", &[]).unwrap();
+    let f = d.0.join("functions/1000_ma_in/original.ffir");
+    for to in ["/dev/zero", "/dev/tty", "."] {
+        fs::remove_file(&f).unwrap();
+        std::os::unix::fs::symlink(to, &f).unwrap();
+        assert_eq!(s.compare("t", &[]).unwrap().1.len(), 1, "{to}");
+    }
+    s.export("t", &[]).unwrap();
+    assert!(s.compare("t", &[]).unwrap().1.is_empty());
 }
 
 #[test]
@@ -257,8 +300,8 @@ fn killed_at_any_moment() {
             assert_eq!(s.questions(r.id).unwrap().len(), 5, "a rewrite without its questions");
         }
         seen = seen.max(s.rewrites().unwrap().len());
-        let m = s.export("t", &[]).unwrap();
-        assert!(m.changed(&d.0).is_empty());
+        s.export("t", &[]).unwrap();
+        assert!(s.compare("t", &[]).unwrap().1.is_empty());
     }
     assert!(seen > 0, "the writer never got to write");
 }
