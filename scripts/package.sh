@@ -33,10 +33,16 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 name=firefly-$version-$target
 to=$work/$name
-mkdir -p "$to/completions" "$to/docs"
-cp "$program" LICENSE THIRD-PARTY-NOTICES.txt README.md CHANGELOG.md "$to/"
+mkdir -p "$to/completions" "$to/docs" "$to/corpus/bin" "$to/corpus/src"
+cp "$program" LICENSE THIRD-PARTY-NOTICES.txt README.md CHANGELOG.md CONTRIBUTING.md "$to/"
 cp docs/*.md "$to/docs/"
 cp scripts/install.sh "$to/"
+# What the README shows and links to, with the sample of its first example.
+cp -R assets "$to/"
+[ ! -d docs/images ] || cp -R docs/images "$to/docs/"
+cp corpus/README.md "$to/corpus/"
+cp corpus/src/functions.c "$to/corpus/src/"
+cp corpus/bin/mba.elf "$to/corpus/bin/"
 "$program" completions zsh >"$to/completions/_firefly"
 "$program" completions bash >"$to/completions/firefly.bash"
 "$program" completions fish >"$to/completions/firefly.fish"

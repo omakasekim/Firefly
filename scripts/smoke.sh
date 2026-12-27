@@ -22,6 +22,14 @@ folder=$(basename "$package" .tar.gz)
 for f in LICENSE README.md CHANGELOG.md THIRD-PARTY-NOTICES.txt docs/soundness.md; do
     [ -s "$folder/$f" ] || { echo "smoke: $f is missing" >&2; exit 1; }
 done
+cd "$folder"
+for doc in README.md CHANGELOG.md CONTRIBUTING.md corpus/README.md docs/*.md; do
+    grep -oE '(\]\(|src=")[^)"#: ]+[)"#]' "$doc" | sed -E 's/^(\]\(|src=")//; s/.$//' | while read -r to; do
+        [ -e "$(dirname "$doc")/$to" ] || echo "$doc leads to $to"
+    done
+done >"$work/dead"
+cd "$work"
+[ ! -s dead ] || { echo "smoke: not in the package: $(tr '\n' ';' <dead)" >&2; exit 1; }
 "$folder/install.sh" >/dev/null
 PATH="$HOME/.local/bin:$PATH"
 version=$(sed -E 's/^firefly-([0-9.]+)-.*/\1/' <<<"$folder")
@@ -34,6 +42,8 @@ says "$(cat run.txt)" "1  simplified, proven to be the same"
 says "$(firefly show sum.hex.firefly 0x1000)" "return edi + esi;"
 says "$(firefly verify sum.hex.firefly)" "1 proof verified, 0 wrong"
 grep -q '</html>' sum.hex.firefly/report.html
+# The sample that comes along, but only one of its functions.
+says "$(firefly run "$folder/corpus/bin/mba.elf" --function clamp 2>&1)" "1  simplified, proven to be the same"
 printf 'garbage' >bad.bin
 if firefly run bad.bin >bad.txt 2>&1; then echo "smoke: garbage was accepted" >&2; exit 1; fi
 says "$(cat bad.txt)" "--raw"
