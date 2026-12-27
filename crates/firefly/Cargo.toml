@@ -25,5 +25,8 @@ tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
+[dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+
 [lints]
 workspace = true

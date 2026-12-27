@@ -23,7 +23,8 @@ use crate::pseudo::{self, Callee, Names};
 use crate::sample::{self, Loaded};
 use crate::text::{count, short};
 
-/// A piece of work during which the whole program ended this many times is left out.
+/// A piece of work during which the whole program ended this many times is left out of one run, so that this run
+/// can end with a report. The next one tries it again: it may have been somebody who killed the program.
 const TRIES: u32 = 3;
 /// An agent that failed this many times in a row is not asked again in this run.
 const PATIENCE: u32 = 3;
@@ -139,8 +140,11 @@ pub fn has_hole(f: &Function) -> bool {
 pub fn assumptions(f: &FunctionRow, r: Option<&Rewrite>) -> Vec<String> {
     let clean = r.is_some_and(|r| r.level == Level::Proven && text::parse(&r.text).is_ok_and(|f| !has_hole(&f)));
     let mut out: Vec<String> = f.assumptions.iter().filter(|a| !(clean && a.starts_with(HOLES))).cloned().collect();
+    // The lift and the proof both assume this, in other words.
+    let memory = firefly_prove::Assumption::Memory.to_string();
+    let said = out.iter().any(|a| a.starts_with("No access to memory faults"));
     for a in r.iter().flat_map(|r| &r.assumptions) {
-        if !out.contains(a) {
+        if !out.contains(a) && !(said && *a == memory) {
             out.push(a.clone());
         }
     }
@@ -191,9 +195,11 @@ fn stack_arguments(store: &Store) -> firefly_store::Result<BTreeMap<u64, u32>> {
 pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<Ended, String> {
     let text = |e: firefly_store::Error| e.to_string();
     let version = plan.settings.solver.version().map_err(|e| e.to_string())?;
+    let rows = choose(sample, plan)?;
+    let addrs: Vec<u64> = rows.iter().map(|r| r.addr).collect();
     let mut store = Store::open(&plan.dir, &sample.about).map_err(text)?;
     store.set_meta("solver", &version).map_err(text)?;
-    let addrs = choose(&mut store, sample, plan)?;
+    store.add_functions(&rows).map_err(text)?;
     store.plan("lift", &addrs).map_err(text)?;
     if plan.again {
         for stage in ["simplify", "agent", "annotate", "review"] {
@@ -248,7 +254,7 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
 }
 
 /// Which functions are looked at, by address.
-fn choose(store: &mut Store, sample: &Loaded, plan: &Plan) -> Result<Vec<u64>, String> {
+fn choose(sample: &Loaded, plan: &Plan) -> Result<Vec<FunctionRow>, String> {
     let mut found: Vec<firefly_lift::Found> = if plan.functions.is_empty() {
         firefly_lift::functions(&sample.image).into_iter().filter(|f| !f.stub).collect()
     } else {
@@ -265,9 +271,7 @@ fn choose(store: &mut Store, sample: &Loaded, plan: &Plan) -> Result<Vec<u64>, S
     if let Some(n) = plan.limit {
         found.truncate(n);
     }
-    let rows: Vec<FunctionRow> = found.iter().map(row).collect();
-    store.add_functions(&rows).map_err(|e| e.to_string())?;
-    Ok(rows.iter().map(|r| r.addr).collect())
+    Ok(found.iter().map(row).collect())
 }
 
 /// What became of a task.
@@ -275,6 +279,8 @@ enum Done {
     Finished(String),
     /// To be done in a later run.
     Later(String),
+    /// Left out of this run, because the program keeps ending during this work.
+    LeftOut,
 }
 
 type Work<'a> = &'a (dyn Fn(&Shared, &Task) -> Done + Sync);
@@ -306,7 +312,7 @@ fn stage(s: &Shared, name: &str, work: Work) {
                         Err(e) => return s.fail(e.to_string()),
                     };
                     let done = if task.tries > TRIES {
-                        Done::Finished(format!("given up: the program ended {TRIES} times during this work"))
+                        Done::LeftOut
                     } else {
                         // One function that brings out a mistake of ours must not take the others along.
                         catch_unwind(AssertUnwindSafe(|| work(s, &task))).unwrap_or_else(|_| {
@@ -320,6 +326,15 @@ fn stage(s: &Shared, name: &str, work: Work) {
                             }
                         }
                         // Not before the end of the stage: it would be taken again at once.
+                        Done::LeftOut => {
+                            (s.say)(&format!(
+                                "  {:#x}: left out, because the program ended {TRIES} times during this work; the \
+                                 next run tries it again",
+                                task.function
+                            ));
+                            let task = Task { tries: 0, ..task };
+                            later.lock().unwrap_or_else(PoisonError::into_inner).push((task, String::new()));
+                        }
                         Done::Later(note) => {
                             later.lock().unwrap_or_else(PoisonError::into_inner).push((task, note));
                         }

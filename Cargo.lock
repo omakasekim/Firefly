@@ -267,6 +267,7 @@ dependencies = [
  "firefly-prove",
  "firefly-simplify",
  "firefly-store",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
