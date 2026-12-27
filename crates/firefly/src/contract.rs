@@ -50,7 +50,8 @@ The language of the functions:
 - Statements: `LOCATION = EXPRESSION`, `memN[ADDRESS] = EXPRESSION` (N bits: 8, 16, 32, 64, 128), `havoc LOCATION`
   (the location gets an unknown value).
 - Each block ends with exactly one of: `goto bbN`, `if CONDITION goto bbN else bbM`,
-  `switch EXPRESSION { VALUE: bbN, ..., else: bbM }`, `call TARGET then bbN`, `ret TARGET`, `trap NUMBER`.
+  `switch EXPRESSION { VALUE: bbN, ..., else: bbM }` (its expression has 64 bits), `call TARGET then bbN`,
+  `ret TARGET`, `trap NUMBER`.
 - Locations: the 64-bit registers rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15; the 1-bit flags cf, zf, sf, of
   and pf; xmm0 to xmm15 of 128 bits; temporaries tN:W with W bits, such as t0:32;
   fsbase and gsbase, which are only read.
@@ -119,7 +120,7 @@ pub fn annotator(code: &str, facts: &[String]) -> String {
     let mut p = format!(
         "{PREFACE}
 Your task: say what the function below does, so that an analyst finds it again. It is C-like text; `uN` and `iN` are
-numbers of N bits, and arithmetic wraps around.
+numbers of N bits, arithmetic wraps around, and `rotl32(x, n)` and `rotr32(x, n)` rotate.
 
 Answer with one JSON object and nothing else:
 
@@ -143,7 +144,8 @@ pub fn reviewer(code: &str, notes: &[(usize, String, String)]) -> String {
     let mut p = format!(
         "{PREFACE}
 Your task: somebody else gave the function below a name and described it. Check every remark against the code, and do not
-believe it because it sounds right. It is C-like text; `uN` and `iN` are numbers of N bits.
+believe it because it sounds right. It is C-like text; `uN` and `iN` are numbers of N bits, arithmetic
+wraps around, and `rotl32(x, n)` and `rotr32(x, n)` rotate.
 
 Answer with one JSON object and nothing else, with one entry for each remark:
 

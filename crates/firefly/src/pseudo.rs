@@ -172,6 +172,11 @@ fn unsigned(w: Width) -> String {
     if w == 1 { "bool".into() } else { format!("u{w}") }
 }
 
+/// Whether C has a type of this width (with one of 128 bits, as compilers do).
+fn whole(w: Width) -> bool {
+    matches!(w, 8 | 16 | 32 | 64 | 128)
+}
+
 /// Binding strength of the operators of C, the strongest highest.
 mod prec {
     pub const TERNARY: u8 = 1;
@@ -599,6 +604,7 @@ impl Writer<'_> {
                 CmpOp::Sle => Expr::Cmp(CmpOp::Slt, b.clone(), a.clone()),
             }),
             Expr::Un(UnOp::Not, a) => Some((**a).clone()),
+            Expr::Extract(k, l, a) if k == l => return self.bit(*k, a, false),
             _ => None,
         };
         match turned {
@@ -611,8 +617,75 @@ impl Writer<'_> {
         let w = e.width().unwrap_or(64);
         match e {
             Expr::Const(w, c) => firefly_ir::eval::signed(*w, *c).to_string(),
+            Expr::Extract(_, 0, a) if whole(w) => format!("(i{w}){}", self.expr(a, prec::UNARY)),
             e => format!("(i{w}){}", self.expr(e, prec::UNARY)),
         }
+    }
+
+    /// Whether bit `k` is set, or not.
+    fn bit(&self, k: u8, a: &Expr, set: bool) -> String {
+        let (test, w) = (if set { "!=" } else { "==" }, k + 1);
+        if whole(w) {
+            // The sign.
+            return format!("(i{w}){} {} 0", self.expr(a, prec::UNARY), if set { "<" } else { ">=" });
+        }
+        match k {
+            0 => format!("({} & 1) {test} 0", self.expr(a, prec::AND)),
+            _ => format!("({} >> {k} & 1) {test} 0", self.expr(a, prec::SHIFT)),
+        }
+    }
+
+    /// Bits `hi` to `lo`, in the types that C has.
+    fn bits(&self, hi: u8, lo: u8, a: &Expr) -> (String, u8) {
+        use prec::*;
+        let w = hi - lo + 1;
+        if w == 1 {
+            return (self.bit(hi, a, true), EQUAL);
+        }
+        if whole(w) {
+            return match lo {
+                0 => (format!("(u{w}){}", self.expr(a, UNARY)), UNARY),
+                _ => (format!("(u{w})({} >> {lo})", self.expr(a, SHIFT)), UNARY),
+            };
+        }
+        if whole(hi + 1) {
+            let a = if a.width() == Ok(hi + 1) {
+                self.expr(a, SHIFT)
+            } else {
+                format!("(u{}){}", hi + 1, self.expr(a, UNARY))
+            };
+            return (format!("{a} >> {lo}"), SHIFT);
+        }
+        let a = if lo == 0 { self.expr(a, AND) } else { format!("{} >> {lo}", self.expr(a, SHIFT)) };
+        (format!("{a} & {}", number(firefly_ir::mask(w))), AND)
+    }
+
+    /// Parts of a value that were put together again in another order, or the same part several times.
+    fn joined(&self, a: &Expr, b: &Expr, w: Width) -> (String, u8) {
+        use prec::*;
+        let low = b.width().unwrap_or(0);
+        if let (Expr::Extract(h, 0, x), Expr::Extract(top, l, y)) = (a, b)
+            && x == y
+            && *l == h + 1
+            && top + 1 == w
+            && whole(w)
+        {
+            let x = if x.width() == Ok(w) { self.expr(x, 0) } else { format!("(u{w}){}", self.expr(x, UNARY)) };
+            return (if low <= w / 2 { format!("rotl{w}({x}, {low})") } else { format!("rotr{w}({x}, {l})") }, ATOM);
+        }
+        let (mut parts, mut rest) = (vec![], b);
+        parts.push(a);
+        while let Expr::Concat(p, q) = rest {
+            parts.push(p);
+            rest = q;
+        }
+        parts.push(rest);
+        if parts.len() > 2 && parts.iter().all(|p| *p == rest) {
+            let each = rest.width().unwrap_or(1);
+            let ones = (0..parts.len()).fold(0u128, |n, k| n | 1 << (k * usize::from(each)));
+            return (format!("(u{w}){} * {}", self.expr(rest, UNARY), number(ones)), MUL);
+        }
+        (format!("(u{w}){} << {low} | {}", self.expr(a, UNARY), self.expr(b, OR + 1)), OR)
     }
 
     fn expr(&self, e: &Expr, around: u8) -> String {
@@ -657,13 +730,8 @@ impl Writer<'_> {
             }
             Expr::Zext(_, a) => (format!("({}){}", unsigned(w), self.expr(a, UNARY)), UNARY),
             Expr::Sext(_, a) => (format!("(i{w}){}", self.signed_operand(a)), UNARY),
-            Expr::Extract(_, 0, a) => (format!("({}){}", unsigned(w), self.expr(a, UNARY)), UNARY),
-            Expr::Extract(_, lo, a) => (format!("({})({} >> {lo})", unsigned(w), self.expr(a, SHIFT)), UNARY),
-            Expr::Concat(a, b) => {
-                let low = b.width().unwrap_or(0);
-                let (a, b) = (self.expr(a, UNARY), self.expr(b, UNARY));
-                (format!("({}){a} << {low} | {b}", unsigned(w)), OR)
-            }
+            Expr::Extract(hi, lo, a) => self.bits(*hi, *lo, a),
+            Expr::Concat(a, b) => self.joined(a, b, w),
         };
         if p < around { format!("({text})") } else { text }
     }
@@ -720,6 +788,32 @@ mod tests {
     const RET: &str = "rsp = rsp + 8 ret mem64[rsp - 8]";
 
     #[test]
+    fn parts_of_values() {
+        for (e, want) in [
+            ("zx64(rdi[31:3])", "(u64)((u32)rdi >> 3)"),
+            ("zx64(rdi[17:2])", "(u64)(u16)(rdi >> 2)"),
+            ("zx64(rdi[9:2])", "(u64)(u8)(rdi >> 2)"),
+            ("zx64(rdi[8:2])", "(u64)(rdi >> 2 & 0x7f)"),
+            ("zx64(rdi[4:0])", "(u64)(rdi & 0x1f)"),
+            ("ite(rdi[0:0], rsi, rdx)", "(rdi & 1) != 0 ? rsi : rdx"),
+            ("ite(~rdi[5:5], rsi, rdx)", "(rdi >> 5 & 1) == 0 ? rsi : rdx"),
+            ("ite(rdi[31:31], rsi, rdx)", "(i32)rdi < 0 ? rsi : rdx"),
+            ("zx64(cat(rdi[26:0], rdi[31:27]))", "(u64)rotl32((u32)rdi, 5)"),
+            ("zx64(cat(rdi[12:0], rdi[31:13]))", "(u64)rotr32((u32)rdi, 13)"),
+            ("cat(rdi[56:0], rdi[63:57])", "rotl64(rdi, 7)"),
+            (
+                "cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], rdi[7:0])))))))",
+                "(u64)(u8)rdi * 0x101010101010101",
+            ),
+            ("cat(rdi[31:0], rsi[31:0])", "(u64)(u32)rdi << 32 | (u32)rsi"),
+            ("ite(rdi[31:0] <s rsi[31:0], rdi, rsi)", "(i32)rdi < (i32)rsi ? rdi : rsi"),
+        ] {
+            let text = c(&format!("bb0: rax = {e} {RET}"));
+            assert!(text.contains(&format!("return {want};")), "{e}: {text}");
+        }
+    }
+
+    #[test]
     fn a_loop() {
         let text = c(&format!(
             "bb0: t0:32 = 0 t1:32 = 0 goto bb1
@@ -735,7 +829,7 @@ mod tests {
 
     v0 = 0;
     v1 = 0;
-    while ((i32)v0 < (i32)(u32)rdi) {
+    while ((i32)v0 < (i32)rdi) {
         v1 = v0 + v1;
         v0 = v0 + 1;
     }

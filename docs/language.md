@@ -29,7 +29,7 @@ bb2:
 |---|---|
 | `goto bb1` | go on there |
 | `if c goto bb1 else bb2` | `c` has one bit |
-| `switch e { 0: bb1, 7: bb2, else: bb3 }` | choose by value |
+| `switch e { 0: bb1, 7: bb2, else: bb3 }` | choose by value; `e` has 64 bits |
 | `call e then bb1` | call the function at `e`, then go on there |
 | `ret e` | return to the address `e` |
 | `trap 3` | the processor stops with this exception |
