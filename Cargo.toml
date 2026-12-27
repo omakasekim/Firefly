@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 license = "LicenseRef-MITNC-1.0" # LICENSE: MIT + No Claude
 repository = "https://github.com/omakasekim/Firefly"
 authors = ["omakasekim"]

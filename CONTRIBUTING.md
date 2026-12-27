@@ -1,6 +1,6 @@
 # Working on Firefly
 
-You need Rust 1.90 or newer and Z3 (`brew install z3`, `apt install z3`, or a release from its site).
+You need Rust 1.95 or newer and Z3 (`brew install z3`, `apt install z3`, or a release from its site).
 
 ```sh
 cargo build --release          # target/release/firefly
