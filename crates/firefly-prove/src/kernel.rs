@@ -6,11 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term};
+use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, Width};
 
 use crate::bounded::Bound;
 use crate::mba::{Merge, Normal};
-use crate::proof::{Edge, How, Item, Memory, Proof, Relation, STACK, Side, Site, Value};
+use crate::proof::{Def, Edge, How, Item, Memory, Proof, Relation, STACK, Side, Site, Value};
 use crate::term::{MEM, Node, T, Terms};
 
 /// Why there are no questions.
@@ -482,10 +482,7 @@ impl<'a> Kernel<'a> {
         for d in &r.defs {
             let v = match &d.is {
                 Some(v) => self.value(v, &known),
-                None => {
-                    let name = format!("{}_{}", if d.side == Side::Original { "o" } else { "c" }, d.item);
-                    self.t.var(d.item.width(), &name.replace(['|', '\\'], "_"), d.tainted)
-                }
+                None => self.unknown(d, r, &known),
             };
             known.insert((d.side, d.item), v);
             let st = &mut states[i(d.side)];
@@ -530,6 +527,67 @@ impl<'a> Kernel<'a> {
             let sp = self.t.sp();
             let a = self.t.add_int(sp, off as u64 as u128);
             st.mem = self.t.store_all(st.mem, a, n, v);
+        }
+    }
+
+    /// A new unknown for an item without a definition. If a fact says that only its lower bits are unknown, or are those
+    /// of an item before it, then every such value is made of fewer unknowns. The facts are given all the same; this
+    /// only makes terms equal that a solver would have to find equal.
+    fn unknown(&mut self, d: &Def, r: &Relation, known: &HashMap<(Side, Item), T>) -> T {
+        let w = d.item.width();
+        let me = (d.side, d.item);
+        let name = format!("{}_{}", if d.side == Side::Original { "o" } else { "c" }, d.item);
+        let name = name.replace(['|', '\\'], "_");
+        let low = |v: &Value| match v {
+            Value::Extract(h, 0, x) => match &**x {
+                Value::Item(s, i) => Some((*h + 1, (*s, *i))),
+                _ => None,
+            },
+            _ => None,
+        };
+        // The lower bits that decide all, and whether the others are copies of the sign.
+        let mut whole: Option<(Width, bool)> = None;
+        // The lower bits of something that is known.
+        let mut shared: Option<(Width, T)> = None;
+        for f in r.facts.iter().filter(|f| f.0 == CmpOp::Eq) {
+            match (&f.1, &f.2) {
+                (Value::Item(s, i), Value::Zext(_, x) | Value::Sext(_, x)) if (*s, *i) == me => {
+                    if let Some((h, of)) = low(x)
+                        && of == me
+                        && whole.is_none_or(|w| h < w.0)
+                    {
+                        whole = Some((h, matches!(f.2, Value::Sext(..))));
+                    }
+                }
+                (a, b) => {
+                    if let (Some((h, x)), Some((_, y))) = (low(a), low(b))
+                        && a.width() == b.width()
+                        && (x == me || y == me)
+                        && let Some(other) = known.get(if x == me { &y } else { &x })
+                        && shared.is_none_or(|s| h > s.0)
+                        && self.t.tainted(*other) <= d.tainted
+                    {
+                        shared = Some((h, *other));
+                    }
+                }
+            }
+        }
+        let bits = whole.map_or(w, |x| x.0);
+        let v = match shared {
+            Some((h, other)) if h < w => {
+                let low = self.t.extract(h.min(bits) - 1, 0, other);
+                if h >= bits {
+                    low
+                } else {
+                    let top = self.t.var(bits - h, &name, d.tainted);
+                    self.t.concat(top, low)
+                }
+            }
+            _ => self.t.var(bits, &name, d.tainted),
+        };
+        match whole {
+            Some((_, true)) => self.t.sext(w, v),
+            _ => self.t.zext(w, v),
         }
     }
 

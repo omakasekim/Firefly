@@ -491,20 +491,27 @@ impl<'a> Search<'a> {
             let of = |s: usize| t[s].iter().copied().filter(move |n| is_call(s, *n));
             calls.extend(of(0).zip(of(1)).map(|(a, b)| [a, b]));
         }
-        // A visit vector: how often each run comes to a node.
-        let count = |s: usize, inside: &BTreeSet<usize>| {
-            let mut m: BTreeMap<usize, Vec<u32>> = inside.iter().map(|n| (*n, vec![0; traces.len()])).collect();
+        // Where each run comes to a node, told by the number of meeting points it has passed. Two nodes can become a
+        // meeting point exactly if this is the same for both.
+        let visits = |s: usize, inside: &BTreeSet<usize>, cuts: &BTreeSet<usize>| {
+            let mut m: BTreeMap<usize, Vec<(usize, u32)>> = inside.iter().map(|n| (*n, vec![])).collect();
+            let mut passed = vec![];
             for (k, t) in traces.iter().enumerate() {
+                let mut before = 0;
                 for n in &t[s] {
-                    if let Some(v) = m.get_mut(n) {
-                        v[k] += 1;
+                    if cuts.contains(n) {
+                        before += 1;
+                    } else if let Some(v) = m.get_mut(n) {
+                        v.push((k, before));
                     }
                 }
+                passed.push(before);
             }
-            m
+            (m, passed)
         };
         // The states at the nodes inside of loops, to see where the sides have the same values.
         let mut seen: Vec<(u64, [Trace; 2])> = vec![];
+        let mut alike = Alike { covers, facts, nodes: HashMap::new(), counts: HashMap::new() };
         let start = cuts;
         let mut out: Vec<Meeting> = vec![];
         let mut why = String::new();
@@ -519,19 +526,21 @@ impl<'a> Search<'a> {
                 }
                 if in0.is_empty() || in1.is_empty() {
                     let who = if in0.is_empty() { "the candidate" } else { "the original" };
-                    {
-                        why = format!("{who} has a loop that the other side has not");
-                        continue 'choice;
-                    }
+                    why = format!("{who} has a loop that the other side has not");
+                    continue 'choice;
                 }
-                let (c0, c1) = (count(0, &in0), count(1, &in1));
-                let mut by: HashMap<&Vec<u32>, Vec<usize>> = HashMap::new();
+                let ((c0, passed0), (c1, passed1)) = (visits(0, &in0, &cuts[0]), visits(1, &in1, &cuts[1]));
+                if passed0 != passed1 {
+                    why = "the two functions do not go the same way through their loops and calls".into();
+                    continue 'choice;
+                }
+                let mut by: HashMap<&Vec<(usize, u32)>, Vec<usize>> = HashMap::new();
                 for (n, v) in &c1 {
                     by.entry(v).or_default().push(*n);
                 }
                 let mut pairs = vec![];
                 for (a, v) in &c0 {
-                    let visited = v.iter().any(|x| *x > 0);
+                    let visited = !v.is_empty();
                     for b in by.get(v).into_iter().flatten() {
                         let kind = |s: usize, n: usize| next[s][n].len();
                         let score = 8 * i32::from(visited)
@@ -542,28 +551,16 @@ impl<'a> Search<'a> {
                     }
                 }
                 pairs.sort_unstable();
-                let fits = |a: usize, b: usize| {
-                    let with = [(0, a), (1, b)].map(|(s, n)| {
-                        let mut c = cuts[s].clone();
-                        c.insert(n);
-                        c
-                    });
-                    traces.iter().all(|t| {
-                        let of = |s: usize| t[s].iter().copied().filter(|n| with[s].contains(n)).collect::<Vec<_>>();
-                        let (x, y) = (of(0), of(1));
-                        x.len() == y.len() && x.iter().zip(&y).all(|(x, y)| (*x == a) == (*y == b))
-                    })
-                };
                 if seen.is_empty() {
                     let keep = [in0.clone(), in1.clone()];
                     seen =
                         self.inputs.iter().take(LIKE).map(|i| (i.sp(), self.trace(covers, i, Some(&keep)))).collect();
                 }
-                let good: Vec<_> = pairs.iter().take(2000).filter(|(_, a, b)| fits(*a, *b)).take(PAIRS).collect();
-                let mut good: Vec<(i32, usize, usize)> = good.into_iter().copied().collect();
+                let mut good = pairs;
+                good.truncate(PAIRS);
                 if choice != 2 {
                     // The sort is stable, so the simple score decides between equals.
-                    good.sort_by_key(|(_, a, b)| std::cmp::Reverse(alike(&seen, covers, facts, [*a, *b])));
+                    good.sort_by_key(|(_, a, b)| std::cmp::Reverse(alike.count(&seen, [*a, *b])));
                 }
                 if choice == 0 {
                     // A rewrite often keeps what is left of the original's blocks where it was.
@@ -576,7 +573,10 @@ impl<'a> Search<'a> {
                         cuts[1].insert(*b);
                         chosen.insert([*a, *b]);
                     }
-                    None => return Err("the loops of the two functions do not run in step".into()),
+                    None => {
+                        why = "the loops of the two functions do not run in step".into();
+                        continue 'choice;
+                    }
                 }
             }
             let mut meet: BTreeSet<[usize; 2]> = chosen;
@@ -584,10 +584,8 @@ impl<'a> Search<'a> {
                 let of = |s: usize| t[s].iter().skip(1).copied().filter(|n| cuts[s].contains(n)).collect::<Vec<_>>();
                 let (x, y) = (of(0), of(1));
                 if x.len() != y.len() {
-                    {
-                        why = "the two functions do not go the same way through their loops and calls".into();
-                        continue 'choice;
-                    }
+                    why = "the two functions do not go the same way through their loops and calls".into();
+                    continue 'choice;
                 }
                 meet.extend(x.into_iter().zip(y).map(|(a, b)| [a, b]));
             }
@@ -972,31 +970,52 @@ impl<'a> Search<'a> {
     }
 }
 
-/// How many values of the original at one node are also held by the candidate at the other, whenever they meet there.
-fn alike(seen: &[(u64, [Trace; 2])], covers: &[Cover; 2], facts: &[Facts; 2], at: [usize; 2]) -> usize {
-    let items = [0, 1].map(|s: usize| {
-        let live = &facts[s].live[covers[s].nodes[at[s]].block];
-        live.iter().copied().filter(|i| i.width() >= 8).collect::<Vec<Item>>()
-    });
-    let mut columns = items.each_ref().map(|i| vec![Vec::<u128>::new(); i.len()]);
-    for (sp, t) in seen {
-        let states = |s: usize| t[s].iter().filter(move |x| x.0 == at[s]).map(|x| &x.1);
-        for (a, b) in states(0).zip(states(1)) {
-            for (s, state) in [a, b].into_iter().enumerate() {
-                for (i, c) in items[s].iter().zip(&mut columns[s]) {
-                    c.push(item(state, *sp, *i));
-                }
-            }
-        }
+/// Compares the values that the sides have at two nodes.
+struct Alike<'a> {
+    covers: &'a [Cover; 2],
+    facts: &'a [Facts; 2],
+    /// For each node its items, and their values by input and visit.
+    nodes: HashMap<(usize, usize), Values>,
+    counts: HashMap<[usize; 2], usize>,
+}
+
+type Values = (Vec<Item>, Vec<Vec<Vec<u128>>>);
+
+impl Alike<'_> {
+    fn node(&mut self, seen: &[(u64, [Trace; 2])], s: usize, n: usize) {
+        self.nodes.entry((s, n)).or_insert_with(|| {
+            let live = &self.facts[s].live[self.covers[s].nodes[n].block];
+            let items: Vec<Item> = live.iter().copied().filter(|i| i.width() >= 8).collect();
+            let of = |(sp, t): &(u64, [Trace; 2])| {
+                let states = t[s].iter().filter(|x| x.0 == n);
+                states.map(|x| items.iter().map(|i| item(&x.1, *sp, *i)).collect()).collect()
+            };
+            let values = seen.iter().map(of).collect();
+            (items, values)
+        });
     }
-    let same = |(i, x): (&Item, &Vec<u128>)| {
-        x.iter().any(|v| *v != x[0])
-            && items[1].iter().zip(&columns[1]).any(|(j, y)| {
-                let m = firefly_ir::mask(i.width().min(j.width()));
-                x.iter().zip(y).all(|(x, y)| x & m == y & m)
-            })
-    };
-    items[0].iter().zip(&columns[0]).filter(|x| same(*x)).count()
+
+    /// How many values of the original at one node are also held by the candidate at the other, whenever they meet
+    /// there.
+    fn count(&mut self, seen: &[(u64, [Trace; 2])], at: [usize; 2]) -> usize {
+        if let Some(n) = self.counts.get(&at) {
+            return *n;
+        }
+        self.node(seen, 0, at[0]);
+        self.node(seen, 1, at[1]);
+        let ((a, x), (b, y)) = (&self.nodes[&(0, at[0])], &self.nodes[&(1, at[1])]);
+        let visits: Vec<(&Vec<u128>, &Vec<u128>)> = x.iter().zip(y).flat_map(|(x, y)| x.iter().zip(y)).collect();
+        let same = |i: usize| {
+            visits.iter().any(|v| v.0[i] != visits[0].0[i])
+                && (0..b.len()).any(|j| {
+                    let m = firefly_ir::mask(a[i].width().min(b[j].width()));
+                    visits.iter().all(|(x, y)| x[i] & m == y[j] & m)
+                })
+        };
+        let n = (0..a.len()).filter(|i| same(*i)).count();
+        self.counts.insert(at, n);
+        n
+    }
 }
 
 enum Step {
