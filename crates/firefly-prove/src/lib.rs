@@ -61,6 +61,9 @@ impl std::error::Error for Error {}
 
 /// The lifter puts a trap with this number where it could not model an instruction. Nobody knows what happens there.
 pub const HOLE: u8 = 255;
+/// The trap that stands behind a call to a function that does not come back. No run gets there, and whoever lifted the function
+/// has said so.
+pub const GONE: u8 = 254;
 
 /// What to do about bytes that a function leaves on the stack at a call. A callee with many arguments takes them
 /// from there, and nothing in the caller tells whether it does.
@@ -166,6 +169,12 @@ pub enum Assumption {
     /// In these blocks the candidate may read or write memory that the original does not use at that time, and this does
     /// not fault. It is what a simplification does that loads a value before the test whether there is one.
     MoreAccesses(Vec<usize>),
+    /// Outside of the frame the candidate may leave out, add or move a store, as long as the memory is the same at the next
+    /// call and at the end. Nobody looks at it in between.
+    OtherStores,
+    /// The original may stop with these traps. The registers and the frame are not compared then, and nobody looks at
+    /// them.
+    Traps(Vec<u8>),
     /// This memory (address and size) always holds the bytes that were given: the original does not write to it, it
     /// is not on the stack, and nobody else changes it.
     Constants(Vec<(u64, usize)>),
@@ -219,6 +228,18 @@ impl fmt::Display for Assumption {
                     "the candidate may read or write memory in {} that the original does not use at that time, and this \
                      does not fault",
                     b.join(", ")
+                )
+            }
+            Assumption::OtherStores => f.write_str(
+                "nobody looks at memory while the function runs: outside of the frame the candidate may leave out, add \
+                 or move a store",
+            ),
+            Assumption::Traps(c) => {
+                let c: Vec<String> = c.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "nobody looks at the registers where the original stops with trap {}: they are not compared there",
+                    c.join(" or ")
                 )
             }
             Assumption::Constants(c) => {

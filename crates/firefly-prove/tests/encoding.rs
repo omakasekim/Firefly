@@ -34,7 +34,7 @@ fn proof(f: &Function, memory: Memory) -> Proof {
         memory,
         aligned: true,
         covers: [plain(f), plain(f)],
-        cuts: vec![Cut { at: [0, 0], on: None, relation: Relation::default() }],
+        cuts: vec![Cut { at: [0, 0], on: None, relation: Relation::default(), same: vec![] }],
         calls: vec![],
         havoc: vec![],
         outputs: vec![],

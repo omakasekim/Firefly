@@ -94,6 +94,8 @@ pub enum To {
     Nowhere,
     /// The accesses of the candidate, see [`Kernel::owed`].
     Frame,
+    /// This register is the same on both sides at this cut, see [`crate::proof::Cut::same`].
+    Same(usize, Loc),
     /// What a proof can do without. If it is not shown, the result says so.
     Extra(Claim),
 }
@@ -109,12 +111,18 @@ pub enum Claim {
     /// So many bytes of arguments that the function has got on the stack are the same at the end. They belong to it, so
     /// nobody promises this either.
     Args(u32),
+    /// No run stops with this trap. Registers are not compared there. [`crate::HOLE`] and [`crate::GONE`] are none.
+    Trap(u8),
+    /// Outside of the frame both sides store the same values at the same places, and in the same order.
+    Stores,
 }
 
 /// An access to memory: the address, the number of bytes, whether it writes, and the block if that matters.
 type Access = (T, u8, bool, usize);
 /// The same with what is added to the address, and with the condition.
 type Near = (u64, u8, bool, T);
+/// A store: the condition, the address, the number of bytes and the value.
+type Written = (T, T, u8, T);
 
 /// From `given` follow all `goals`.
 #[derive(Clone, Debug)]
@@ -130,6 +138,12 @@ pub struct Obligation {
     pub values: Vec<T>,
     /// For [`To::Nowhere`]: the ways in which it could happen, with their conditions.
     pub ways: Vec<(Meet, T)>,
+}
+
+impl Obligation {
+    fn new(to: To, what: impl Into<String>, given: Vec<T>, goals: Vec<Goal>) -> Obligation {
+        Obligation { to, what: what.into(), given, assume: false, goals, values: vec![], ways: vec![] }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +172,21 @@ pub struct End {
     pub stop: Stop,
     pub guard: T,
     pub state: State,
+}
+
+/// Two ends that fit together, one of each side.
+#[derive(Clone, Debug)]
+struct Met {
+    at: At,
+    given: Vec<T>,
+    st: [State; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Cut(usize),
+    Ret,
+    Trap(u8),
 }
 
 /// What both sides can see of a call afterwards.
@@ -216,7 +245,13 @@ pub struct Kernel<'a> {
     pub kept_args: BTreeSet<usize>,
     /// The accesses of each side in this segment, but for those to the frame at a constant distance, each with the
     /// condition under which it happens.
-    accesses: [BTreeMap<Access, T>; 2],
+    accesses: [Vec<(Access, T)>; 2],
+    /// The stores among them, in the order in which they happen.
+    stores: [Vec<Written>; 2],
+    /// Where both sides end together in this segment.
+    met: Vec<Met>,
+    /// See [`Kernel::aside`]. Only then these three are kept.
+    aside: bool,
     /// The block that is executed.
     block: usize,
     /// What the relation says where the segment begins.
@@ -231,6 +266,9 @@ pub struct Kernel<'a> {
 const WINDOW: i64 = STACK as i64;
 /// So many accesses of the original are compared with one of the candidate whose address is computed in another way.
 const ALIKE: usize = 40;
+/// So many stores of a side are compared with those of the other one, not counting those at the beginning and at the end
+/// of the segment that both have in common.
+const STORES: usize = 64;
 /// So many parts has a term at most that [`Kernel::value_of`] tells.
 const LONGEST: usize = 40;
 
@@ -284,11 +322,15 @@ pub fn arguments(abi: Abi) -> Vec<Loc> {
     regs.chain((0..vector_args(abi)).map(Loc::Xmm)).collect()
 }
 
-/// Registers that nobody promises at a return, but that a caller might look at.
-pub fn extras() -> Vec<Loc> {
-    let mut v = vec![Loc::Reg(2), Loc::Xmm(0), Loc::Xmm(1)];
-    v.extend(Flag::ALL.map(Loc::Flag));
-    v
+/// The registers that a function may leave as it likes: they carry no result and need not be given back.
+pub fn volatile(abi: Abi) -> Vec<Loc> {
+    let all = (0..16).map(Loc::Reg).chain((0..16).map(Loc::Xmm));
+    all.filter(|l| !kept(abi, *l) && !results().contains(l)).collect()
+}
+
+/// What nobody promises at a return, but a caller might look at. What can be a result comes first.
+pub fn extras(abi: Abi) -> Vec<Loc> {
+    results().into_iter().skip(1).chain(volatile(abi)).chain(Flag::ALL.map(Loc::Flag)).collect()
 }
 
 /// Every location that a function names.
@@ -390,6 +432,11 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
         let copies = |s: usize, on: [usize; 2]| on[s] != 0 && block(s, on[s]) == block(s, c.at[s]);
         if c.on.is_some_and(|on| c.at == [0, 0] || !copies(0, on) || !copies(1, on)) {
             return bad("a side does not go on where it is".into());
+        }
+        let named = |l: &Loc| c.relation.defs.iter().any(|d| d.item == Item::Loc(*l));
+        let may = volatile(f[0].abi);
+        if c.same.len() > may.len() || c.same.iter().any(|l| !may.contains(l) || named(l)) {
+            return bad("a register is the same beside a relation that speaks of it, or there are too many".into());
         }
         check_relation(&c.relation, end)?;
     }
@@ -518,6 +565,9 @@ impl<'a> Kernel<'a> {
             dead_stack: false,
             kept_args: BTreeSet::new(),
             accesses: Default::default(),
+            stores: Default::default(),
+            met: vec![],
+            aside: false,
             block: 0,
             facts: vec![],
             stack_tests: false,
@@ -535,6 +585,17 @@ impl<'a> Kernel<'a> {
     /// Leaves a part of the runs out. What is shown then is no proof.
     pub fn bounded(mut self, bound: Option<Bound>) -> Kernel<'a> {
         self.bound = bound;
+        self
+    }
+
+    /// For [`Kernel::alike`] and [`Kernel::beside`]. The segment begins with what [`crate::proof::Cut::same`] says too,
+    /// so the obligations of the proof itself must not come from here. `aligned` says whether the proof has needed the
+    /// alignment of the stack. It is not assumed for the sake of what is beside the proof.
+    pub fn aside(mut self, aligned: bool) -> Kernel<'a> {
+        self.aside = true;
+        if !aligned {
+            self.t.forget_alignment();
+        }
         self
     }
 
@@ -612,6 +673,12 @@ impl<'a> Kernel<'a> {
                 .collect();
             State { locs, slots: BTreeMap::new(), mem, frame_tainted: r.frame_tainted[i(s)], called: false }
         });
+        if self.aside {
+            for l in &self.proof.cuts[cut].same {
+                let v = self.item(Side::Original, &states[0], Item::Loc(*l));
+                states[1].locs.insert(*l, v);
+            }
+        }
         let mut known: HashMap<(Side, Item), T> = HashMap::new();
         let mut places = vec![];
         for d in &r.defs {
@@ -968,16 +1035,26 @@ impl<'a> Kernel<'a> {
                 return;
             }
         }
+        if !self.aside {
+            return;
+        }
         let block = if side == Side::Candidate { self.block } else { 0 };
-        let old = self.accesses[i(side)].get(&(a, n, store, block)).copied();
-        let when = old.map_or(guard, |g| self.t.or(g, guard));
-        self.accesses[i(side)].insert((a, n, store, block), when);
+        self.accesses[i(side)].push(((a, n, store, block), guard));
     }
 
-    /// After [`Kernel::obligations`]: for each block of the candidate, that the original reads or writes what is read
-    /// there, and writes what is written there. Whatever is plain is left out.
-    pub fn accesses(&mut self) -> Result<Vec<Obligation>, Refusal> {
-        let [own, other] = std::mem::take(&mut self.accesses);
+    /// For each block of the candidate, that the original reads or writes what is read there, and writes what is written
+    /// there. Whatever is plain is left out.
+    fn more_accesses(&mut self) -> Vec<Obligation> {
+        // The same access at several places happens if one of them does.
+        let [own, other] = std::mem::take(&mut self.accesses).map(|all| {
+            let mut when: BTreeMap<Access, T> = BTreeMap::new();
+            for (access, guard) in all {
+                let old = when.get(&access).copied();
+                let guard = old.map_or(guard, |g| self.t.or(g, guard));
+                when.insert(access, guard);
+            }
+            when
+        });
         // The accesses of the original by what they add a number to.
         let mut near: HashMap<Option<T>, Vec<Near>> = HashMap::new();
         for ((a, n, store, _), g) in &own {
@@ -1037,19 +1114,164 @@ impl<'a> Kernel<'a> {
             }
         }
         if self.t.len() > self.max_terms {
-            return Err(Refusal::TooLarge);
+            let no = self.t.bool(false);
+            out.values_mut().flatten().for_each(|g| g.term = no);
         }
-        let given: Vec<T> = self.facts.iter().copied().filter(|g| !self.t.is_true(*g)).collect();
-        let make = |(block, goals)| Obligation {
-            to: To::Extra(Claim::Access(block)),
-            what: format!("the original reads and writes what the candidate does in bb{block}"),
-            given: given.clone(),
-            assume: self.proof.memory == Memory::Private,
-            goals,
-            values: vec![],
-            ways: vec![],
+        let make = |(block, goals)| {
+            let what = format!("the original reads and writes what the candidate does in bb{block}");
+            Obligation::new(To::Extra(Claim::Access(block)), what, vec![], goals)
         };
-        Ok(out.into_iter().map(make).collect())
+        out.into_iter().map(make).collect()
+    }
+
+    /// That both sides store the same outside of the frame, in the same order. Nothing if that is plain.
+    ///
+    /// Each store has a place: so many were done before it. The sequences are the same exactly if they are of the same
+    /// length and two stores at the same place are the same.
+    fn same_stores(&mut self) -> Option<Goal> {
+        let [mut own, mut other] = std::mem::take(&mut self.stores).map(|all| {
+            let mut out = vec![];
+            for (guard, a, n, v) in all {
+                let mut when = guard;
+                if self.t.sp_offset(a).is_none() && (self.proof.memory == Memory::Flat || self.t.tainted(a)) {
+                    let last = self.t.add_int(a, (n - 1).into());
+                    let (x, y) = (self.not_in_frame(a), self.not_in_frame(last));
+                    let outside = self.t.or(x, y);
+                    when = self.t.and(guard, outside);
+                }
+                if !self.t.is_false(when) {
+                    out.push((when, a, n, v));
+                }
+            }
+            out
+        });
+        // What both begin and end with says nothing about the rest.
+        let n = own.iter().zip(&other).take_while(|(x, y)| x == y).count();
+        own.drain(..n);
+        other.drain(..n);
+        while own.last().is_some_and(|x| other.last() == Some(x)) {
+            own.pop();
+            other.pop();
+        }
+        if own.is_empty() && other.is_empty() {
+            return None;
+        }
+        let goal = |term| Some(Goal { tag: Tag::Must, what: "the stores".into(), term, at: None });
+        let no = self.t.bool(false);
+        if own.len().max(other.len()) > STORES {
+            return goal(no);
+        }
+        let mut places = |all: &[Written]| {
+            let mut n = self.t.int(8, 0);
+            let mut out = vec![n];
+            for x in all {
+                let one = self.t.zext(8, x.0);
+                n = self.t.bin(BinOp::Add, n, one);
+                out.push(n);
+            }
+            out
+        };
+        let (p, q) = (places(&own), places(&other));
+        let mut all = self.t.eq(p[own.len()], q[other.len()]);
+        for (x, p) in own.iter().zip(&p) {
+            for (y, q) in other.iter().zip(&q) {
+                let (both, meet) = (self.t.and(x.0, y.0), self.t.eq(*p, *q));
+                let both = self.t.and(both, meet);
+                if self.t.is_false(both) {
+                    continue;
+                }
+                let mut same = self.t.bool(x.2 == y.2);
+                if x.2 == y.2 {
+                    let (a, v) = (self.t.eq(x.1, y.1), self.t.eq(x.3, y.3));
+                    same = self.t.and(a, v);
+                }
+                let not = self.t.not(both);
+                let one = self.t.or(not, same);
+                all = self.t.and(all, one);
+            }
+            if self.t.len() > self.max_terms {
+                return goal(no);
+            }
+        }
+        if self.t.is_true(all) { None } else { goal(all) }
+    }
+
+    /// After [`Kernel::obligations`]: that the registers of [`crate::proof::Cut::same`] are the same at the next cuts. What
+    /// [`Kernel::beside`] says rests on that.
+    pub fn alike(&mut self) -> Vec<Obligation> {
+        let (proof, met) = (self.proof, std::mem::take(&mut self.met));
+        let mut out = vec![];
+        for Met { at, given, st } in &met {
+            let At::Cut(c) = *at else { continue };
+            for l in &proof.cuts[c].same {
+                let what = format!("{l} at nodes {} and {}", proof.cuts[c].at[0], proof.cuts[c].at[1]);
+                out.push(self.same_register(To::Same(c, *l), what, given, [&st[0], &st[1]], *l));
+            }
+        }
+        self.met = met;
+        self.complete(&mut out);
+        out
+    }
+
+    fn same_register(&mut self, to: To, what: String, given: &[T], st: [&State; 2], l: Loc) -> Obligation {
+        let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
+        let mut goals = vec![];
+        self.goal(&mut goals, Tag::Must, what.clone(), a, b);
+        Obligation::new(to, what, given.to_vec(), goals)
+    }
+
+    /// After [`Kernel::obligations`]: what a proof can do without, see [`Claim`]. If the formulas become too large, it is
+    /// not shown.
+    pub fn beside(&mut self) -> Vec<Obligation> {
+        let proof = self.proof;
+        let mut out = vec![];
+        for Met { at, given, st } in std::mem::take(&mut self.met) {
+            let st = [&st[0], &st[1]];
+            let end = match at {
+                At::Cut(_) => continue,
+                At::Ret => "the return".to_string(),
+                At::Trap(c) => format!("trap {c}"),
+            };
+            if at == At::Ret {
+                for l in extras(self.f[0].abi).into_iter().filter(|l| !proof.outputs.contains(l)) {
+                    out.push(self.same_register(
+                        To::Extra(Claim::Same(l)),
+                        format!("{l} at the return"),
+                        &given,
+                        st,
+                        l,
+                    ));
+                }
+            }
+            let goals = self.own_args_goals(st);
+            let what = format!("the function's own arguments at {end}");
+            out.push(Obligation::new(To::Extra(Claim::Args(proof.args)), what, given.clone(), goals));
+            if let At::Trap(c) = at
+                && ![crate::GONE, crate::HOLE].contains(&c)
+            {
+                let what = format!("no run stops with trap {c}");
+                let goals = vec![Goal { tag: Tag::Must, what: what.clone(), term: self.t.bool(false), at: None }];
+                out.push(Obligation::new(To::Extra(Claim::Trap(c)), what, given, goals));
+            }
+        }
+        if let Some(goal) = self.same_stores() {
+            let what = "both sides store the same outside of the frame, in the same order";
+            out.push(Obligation::new(To::Extra(Claim::Stores), what, vec![], vec![goal]));
+        }
+        out.extend(self.more_accesses());
+        self.complete(&mut out);
+        out
+    }
+
+    /// Adds what holds where the segment begins, and leaves out what is plain or cannot happen.
+    fn complete(&self, out: &mut Vec<Obligation>) {
+        for o in &mut *out {
+            o.given.splice(0..0, self.facts.iter().copied());
+            o.given.retain(|g| !self.t.is_true(*g));
+            o.assume |= self.proof.memory == Memory::Private;
+        }
+        // What cannot be reached needs no proof.
+        out.retain(|o| !o.goals.is_empty() && !o.given.iter().any(|g| self.t.is_false(*g)));
     }
 
     fn load(&mut self, side: Side, st: &State, a: T, n: u8, guard: T) -> Result<T, Refusal> {
@@ -1220,6 +1442,10 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
+        let inside = off.is_some_and(|o| self.in_frame(o) && self.in_frame(o.wrapping_add(i64::from(n) - 1)));
+        if self.aside && !inside {
+            self.stores[i(side)].push((guard, a, n, v));
+        }
         match (self.proof.memory, off) {
             (Memory::Flat, _) => {}
             (Memory::Split, Some(off)) => {
@@ -1241,7 +1467,6 @@ impl<'a> Kernel<'a> {
             (Memory::Split, None) if self.t.tainted(a) => return Err(self.address(side)),
             (Memory::Private, _) if self.t.tainted(a) => {
                 if self.t.tainted(v) {
-                    let inside = off.is_some_and(|o| self.in_frame(o) && self.in_frame(o + i64::from(n) - 1));
                     if !inside {
                         return Err(self.escapes(side, "stores"));
                     }
@@ -1939,18 +2164,8 @@ impl<'a> Kernel<'a> {
                 out.push(self.nowhere(what, vec![e.guard], vec![]));
             }
         }
+        let left: Vec<T> = ends.iter().flatten().filter(|e| self.left_out(&e.stop)).map(|e| e.guard).collect();
         let ends = ends.map(|e| e.into_iter().filter(|e| !self.left_out(&e.stop)).collect::<Vec<End>>());
-        // What nobody promises at the end, but somebody might look at.
-        let extra = |claim: Claim, what: String, given: &[T], goals: Vec<Goal>| Obligation {
-            to: To::Extra(claim),
-            what,
-            given: given.to_vec(),
-            assume: false,
-            goals,
-            values: vec![],
-            ways: vec![],
-        };
-        let args = Claim::Args(proof.args);
         for x in ends[0].iter().filter(|e| !matches!(e.stop, Stop::Never)) {
             let mut others = self.t.bool(false);
             let mut ways = vec![];
@@ -1967,52 +2182,18 @@ impl<'a> Kernel<'a> {
                     {
                         let (goals, after, _) = self.call(c, [*a, *b], st)?;
                         let what = format!("the call at nodes {n} and {m}");
-                        out.push(Obligation {
-                            to: To::Call(c),
-                            what,
-                            given,
-                            assume: false,
-                            goals,
-                            values: vec![],
-                            ways: vec![],
-                        });
+                        out.push(Obligation::new(To::Call(c), what, given, goals));
                         self.after_call([*n, *m], [x.guard, y.guard], after, &mut out)?;
                     }
                     (Stop::Ret(a), Stop::Ret(b)) => {
                         let goals = self.ret_goals([*a, *b], st);
-                        for l in extras().into_iter().filter(|l| !proof.outputs.contains(l)) {
-                            let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
-                            let mut goals = vec![];
-                            self.goal(&mut goals, Tag::Must, format!("{l} at the return"), a, b);
-                            out.push(extra(Claim::Same(l), format!("{l} at the return"), &given, goals));
-                        }
-                        let left = self.own_args_goals(st);
-                        out.push(extra(args, "the function's own arguments at the return".into(), &given, left));
-                        let what = "both return the same".to_string();
-                        out.push(Obligation {
-                            to: To::Ret,
-                            what,
-                            given,
-                            assume: false,
-                            goals,
-                            values: vec![],
-                            ways: vec![],
-                        });
+                        self.meet(At::Ret, &given, st);
+                        out.push(Obligation::new(To::Ret, "both return the same", given, goals));
                     }
                     (Stop::Trap(a), Stop::Trap(b)) if a == b => {
-                        let left = self.own_args_goals(st);
-                        out.push(extra(args, format!("the function's own arguments at trap {a}"), &given, left));
                         let goals = self.trap_goals(st);
-                        let what = format!("both stop with trap {a}");
-                        out.push(Obligation {
-                            to: To::Trap(*a),
-                            what,
-                            given,
-                            assume: false,
-                            goals,
-                            values: vec![],
-                            ways: vec![],
-                        });
+                        self.meet(At::Trap(*a), &given, st);
+                        out.push(Obligation::new(To::Trap(*a), format!("both stop with trap {a}"), given, goals));
                     }
                     (x, y) => {
                         let meet = match (x, y) {
@@ -2039,25 +2220,31 @@ impl<'a> Kernel<'a> {
                 });
             }
         }
-        let what = "no address that the candidate computes points into the frame by chance".to_string();
-        out.push(Obligation { to: To::Frame, what, given: vec![], assume: true, goals, values: vec![], ways: vec![] });
-        self.facts.clone_from(&facts);
-        for o in &mut out {
-            o.given.splice(0..0, facts.iter().copied());
-            o.given.retain(|g| !self.t.is_true(*g));
-            o.assume |= proof.memory == Memory::Private;
-        }
-        // What cannot be reached needs no proof.
-        out.retain(|o| !o.goals.is_empty() && !o.given.iter().any(|g| self.t.is_false(*g)));
+        let what = "no address that the candidate computes points into the frame by chance";
+        out.push(Obligation { assume: true, ..Obligation::new(To::Frame, what, vec![], goals) });
+        self.facts = facts;
+        self.complete(&mut out);
         if self.t.len() > self.max_terms {
             return Err(Refusal::TooLarge);
+        }
+        for guard in left {
+            // Nothing is said of these runs beside the proof either.
+            let not = self.t.not(guard);
+            self.facts.push(not);
         }
         Ok(out)
     }
 
+    /// Takes note of two ends that fit together.
+    fn meet(&mut self, at: At, given: &[T], st: [&State; 2]) {
+        if self.aside {
+            self.met.push(Met { at, given: given.to_vec(), st: st.map(Clone::clone) });
+        }
+    }
+
     fn nowhere(&mut self, what: String, given: Vec<T>, ways: Vec<(Meet, T)>) -> Obligation {
         let goals = vec![Goal { tag: Tag::Must, what: what.clone(), term: self.t.bool(false), at: None }];
-        Obligation { to: To::Nowhere, what, given, assume: false, goals, values: vec![], ways }
+        Obligation { ways, ..Obligation::new(To::Nowhere, what, given, goals) }
     }
 
     fn cut_obligations(
@@ -2068,15 +2255,15 @@ impl<'a> Kernel<'a> {
         out: &mut Vec<Obligation>,
     ) -> Result<(), Refusal> {
         let (mut goals, values) = self.cut_goals(to, st)?;
+        self.meet(At::Cut(to), &given, st);
         let at = self.proof.cuts[to].at;
         let of = |what: &str| format!("{what} at nodes {} and {}", at[0], at[1]);
         let far = goals.iter().position(|g| matches!(g.tag, Tag::Far(_))).map(|n| goals.split_off(n));
-        let (what, given_too) = (of("the relation"), given.clone());
-        out.push(Obligation { to: To::Cut(to), what, given, assume: false, goals, values, ways: vec![] });
+        out.push(Obligation { values, ..Obligation::new(To::Cut(to), of("the relation"), given.clone(), goals) });
         // What the original has used on the way is not in the frame.
         if let Some(goals) = far {
-            let (to, what, given) = (To::Far(to), of("the addresses outside of the frame"), given_too);
-            out.push(Obligation { to, what, given, assume: true, goals, values: vec![], ways: vec![] });
+            let what = of("the addresses outside of the frame");
+            out.push(Obligation { assume: true, ..Obligation::new(To::Far(to), what, given, goals) });
         }
         Ok(())
     }
@@ -2134,7 +2321,10 @@ impl<'a> Kernel<'a> {
             roots = self.near(&roots, goals);
         }
         let mut rest: Vec<T> = goals.iter().map(|g| g.term).chain(extra.also.iter().copied()).collect();
-        self.normal.begin();
+        if !self.aside {
+            // What is beside a proof has to do with one budget for all questions of a segment.
+            self.normal.begin();
+        }
         let solved = how.normal && self.t.solve(&mut roots, &mut rest);
         let mut split = false;
         if how.parts {

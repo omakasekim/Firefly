@@ -15,12 +15,13 @@ use firefly_ir::{Function, Loc, Stmt};
 
 use crate::align::{CHOICES, Meeting, Pair, Runs, TRACES, item};
 use crate::bounded::{Bound, has_loop, unroll, unused_trap};
-use crate::certificate::{self, Certificate, with_open};
+use crate::certificate::{self, Certificate, Made, with_open};
 use crate::concrete::{self, Differ, Stop, View};
 use crate::cover::{self, Facts};
 use crate::guess::{Hints, Place, Sample, sort};
 use crate::kernel::{
-    Extra, Goal, Kernel, Meet, Obligation, Refusal, TARGETS, Tag, Tainted, To, arguments, frame_end, home, locs,
+    Claim, Extra, Goal, Kernel, Meet, Obligation, Refusal, TARGETS, Tag, Tainted, To, arguments, extras, frame_end,
+    home, locs, volatile,
 };
 use crate::proof::{
     Call, Constant, Cover, Cut, Def, Edge, How, Item, Memory, Pointer, Proof, Relation, Side, Site, Way,
@@ -73,6 +74,8 @@ pub struct Search<'a> {
     /// over, and how many blocks each took. The candidate may be only slow, so this is no difference, but it is worth a
     /// look.
     endless: Option<([u64; 2], Vec<concrete::Val>)>,
+    /// What a proof can do without, and the runs show that it is not so.
+    not_so: BTreeSet<Claim>,
 }
 
 /// What an input shows.
@@ -105,6 +108,10 @@ const TRIES: usize = 60;
 /// So long a question may take in each way before the next one is tried: at first, and in the second round.
 const QUICK_MS: u64 = 300;
 const FIRST_MS: u64 = 1000;
+/// Once there is a proof, a question about what the result has to name gets so much time, and all of them together no more
+/// than this.
+const BESIDE_MS: u64 = 2000;
+const ALL_BESIDE_MS: u64 = 10_000;
 
 /// Why nothing was found when the time is over.
 fn late(last: &str) -> String {
@@ -134,6 +141,7 @@ impl<'a> Search<'a> {
             inputs: vec![],
             witness: None,
             endless: None,
+            not_so: BTreeSet::new(),
         }
     }
 
@@ -334,6 +342,9 @@ impl<'a> Search<'a> {
                 }
                 continue;
             }
+            if same {
+                self.note(&a, &b);
+            }
             self.tested.same += u32::from(same);
             self.tested.unclear += u32::from(!same);
             let new = ways.len() < 200 && ways.insert(seen.map(|s| s.into_iter().collect()));
@@ -342,6 +353,21 @@ impl<'a> Search<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// Remembers what two runs show that nobody promises: a register that differs at the return, or a trap.
+    fn note(&mut self, a: &concrete::Run, b: &concrete::Run) {
+        if let Stop::Trapped(c) = a.stop
+            && ![crate::GONE, crate::HOLE].contains(&c)
+        {
+            self.not_so.insert(Claim::Trap(c));
+        }
+        // Of undefined values the proof may choose others.
+        let returned = matches!(a.stop, Stop::Returned(_)) && a.undefined.is_empty() && b.undefined.is_empty();
+        if returned && a.state.locs != b.state.locs {
+            let differ = extras(self.view.abi).into_iter().filter(|l| a.state.get(*l) != b.state.get(*l));
+            self.not_so.extend(differ.map(Claim::Same));
+        }
     }
 
     /// The input that `endless` tells of, by the registers that the functions look at.
@@ -780,8 +806,7 @@ impl<'a> Search<'a> {
                     Err(e) => return Ok(Attempt::Stuck(e.to_string())),
                 };
                 let about = |o: &Obligation| matches!(o.to, To::Cut(_) | To::Far(_) | To::Nowhere);
-                let mut order: Vec<(usize, &Obligation)> =
-                    obligations.iter().enumerate().filter(|(_, o)| !matches!(o.to, To::Extra(_))).collect();
+                let mut order: Vec<(usize, &Obligation)> = obligations.iter().enumerate().collect();
                 order.retain(|(_, o)| !easy || about(o));
                 order.sort_by_key(|(_, o)| !about(o));
                 for (n, o) in order {
@@ -826,7 +851,7 @@ impl<'a> Search<'a> {
                 how: *how,
             };
             let ways = w.ways.iter().map(way).collect();
-            return self.finish(Proof { ways, ..proof });
+            return self.finish(Proof { ways, ..proof }, &w.states);
         }
         Ok(Attempt::Stuck("no invariant was found".into()))
     }
@@ -1100,7 +1125,7 @@ impl<'a> Search<'a> {
     }
 
     /// Everything was shown. Now the kernel makes the questions again, and only what it asks counts.
-    fn finish(&mut self, proof: Proof) -> Result<Attempt, Error> {
+    fn finish(&mut self, mut proof: Proof, states: &[Vec<Pair>]) -> Result<Attempt, Error> {
         let made = match certificate::questions(self.f, &proof, self.o.max_terms, self.bound) {
             Ok(m) => m,
             Err(e) => return Ok(Attempt::Stuck(e.to_string())),
@@ -1110,31 +1135,108 @@ impl<'a> Search<'a> {
                 return Ok(Attempt::Stuck(format!("not confirmed: {}", q.what)));
             }
         }
-        let mut open = BTreeSet::new();
-        for (c, q) in &made.extras {
-            if !open.contains(c) && self.ask(&q.text, u64::MAX)? != Sat::No {
-                open.insert(*c);
-            }
-        }
-        let mut questions = made.questions;
-        questions.extend(made.extras.into_iter().filter(|(c, _)| !open.contains(c)).map(|e| e.1));
-        let assumptions = with_open(made.assumptions, &open);
+        // This is a proof. What follows only decides what the result has to name.
+        let whole = self.clock;
+        let left = u64::try_from(whole.left().as_millis()).unwrap_or(u64::MAX);
+        self.clock = Clock::new(left.min(ALL_BESIDE_MS));
+        let beside = self.beside(&mut proof, &made, states);
+        self.clock = whole;
+        let Some((made, open)) = beside? else {
+            return Ok(Attempt::Stuck("not confirmed: what the result has to name".into()));
+        };
+        let assumptions = with_open(self.f[0].abi, made.assumptions.clone(), &open);
+        let (questions, merges) = made.close(&open);
         if self.bound.is_some() {
             // `bounded` says what was left out.
             return Ok(Attempt::Proven(Verdict::Bounded { limit: String::new(), why: String::new(), assumptions }));
         }
         let certificate = Certificate {
-            version: 1,
+            version: certificate::VERSION,
             original: self.f[0].to_string(),
             candidate: self.f[1].to_string(),
             proof,
             open,
             questions,
-            merges: made.merges,
+            merges,
             solver: self.o.solver.version()?,
             max_terms: self.o.max_terms,
         };
         Ok(Attempt::Proven(Verdict::Proven { assumptions, certificate: Box::new(certificate) }))
+    }
+
+    /// Asks what a proof can do without. Returns all questions and what was not shown, or nothing if the questions cannot be
+    /// made.
+    fn beside(
+        &mut self,
+        proof: &mut Proof,
+        alone: &Made,
+        states: &[Vec<Pair>],
+    ) -> Result<Option<(Made, BTreeSet<Claim>)>, Error> {
+        self.alike(proof, alone, states)?;
+        for again in [false, true] {
+            if again {
+                // The claims then rest on the proof alone, and that is shown.
+                proof.cuts.iter_mut().for_each(|c| c.same.clear());
+            }
+            let mut made = alone.clone();
+            let ok = certificate::beside(self.f, proof, self.o.max_terms, self.bound, &mut made).is_ok();
+            let mut same = made.questions[alone.questions.len()..].iter();
+            if !ok || !same.try_fold(true, |all, q| Ok(all && self.ask(&q.text, BESIDE_MS)? == Sat::No))? {
+                continue;
+            }
+            let mut open = BTreeSet::new();
+            for b in &made.extras {
+                let known = open.contains(&b.claim) || self.not_so.contains(&b.claim);
+                if known || self.ask(&b.question.text, BESIDE_MS)? != Sat::No {
+                    open.insert(b.claim);
+                }
+            }
+            return Ok(Some((made, open)));
+        }
+        Ok(None)
+    }
+
+    /// Finds registers that are the same on both sides at the cuts though the proof does not need it, see [`Cut::same`].
+    /// Without them, the result would have to name every register that a loop or a call leaves alone.
+    fn alike(&mut self, proof: &mut Proof, alone: &Made, states: &[Vec<Pair>]) -> Result<(), Error> {
+        if proof.cuts.len() == 1 {
+            return Ok(());
+        }
+        let writes = |f: &Function, l: Loc| {
+            let all = f.blocks.iter().flat_map(|b| &b.stmts);
+            all.into_iter().any(|s| matches!(s, Stmt::Set(m, _) | Stmt::Havoc(m) if *m == l))
+        };
+        let all = volatile(self.f[0].abi);
+        // For these no question is needed.
+        let idle: Vec<Loc> = all.iter().copied().filter(|l| !self.f.iter().any(|f| writes(f, *l))).collect();
+        for (cut, states) in proof.cuts.iter_mut().zip(states).skip(1) {
+            let named = |l: Loc| cut.relation.defs.iter().any(|d| d.item == Item::Loc(l));
+            let same = |l: Loc| {
+                let of = |s, sp| item(s, sp, Item::Loc(l));
+                idle.contains(&l) || states.iter().all(|(sp, a, b)| of(a, *sp) == of(b, *sp))
+            };
+            cut.same = all.iter().copied().filter(|l| !named(*l) && same(*l)).collect();
+        }
+        // What does not follow is taken away, and then the segments from there have to be looked at again.
+        let mut todo: BTreeSet<usize> = (0..proof.cuts.len()).collect();
+        while let Some(cut) = todo.pop_first() {
+            let asked = if self.alive()? {
+                certificate::alike(self.f, proof, self.o.max_terms, self.bound, alone, cut).ok()
+            } else {
+                None
+            };
+            let Some(asked) = asked else {
+                proof.cuts.iter_mut().for_each(|c| c.same.retain(|l| idle.contains(l)));
+                return Ok(());
+            };
+            for a in asked {
+                if self.ask(&a.question.text, FIRST_MS)? != Sat::No {
+                    proof.cuts[a.cut].same.retain(|l| *l != a.register);
+                    todo.insert(a.cut);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1490,7 +1592,7 @@ impl Work<'_> {
             cuts: (0..self.places.len())
                 .map(|p| {
                     let at = self.places[p].at;
-                    Cut { at, on: self.on.get(&at).copied(), relation: self.relation(p) }
+                    Cut { at, on: self.on.get(&at).copied(), relation: self.relation(p), same: vec![] }
                 })
                 .collect(),
             calls: self.calls.clone(),

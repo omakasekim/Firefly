@@ -7,7 +7,7 @@
 mod common;
 
 use common::mutate::{KEY, copies, hidden, mutant};
-use common::oracle::{Granted, differ, difference, longer, more_with};
+use common::oracle::{Granted, differ, difference, longer, more_with, unnamed};
 use common::random::Rng;
 use common::{ARRAY, f, options};
 use firefly_ir::{Function, text};
@@ -126,6 +126,9 @@ fn hunt(pairs: &[(&str, Function, Function)], n: u64, o: &Options, hide: bool) {
                 let named = assumptions.iter().any(|a| matches!(a, Assumption::MoreAccesses(_)));
                 if !named && let Some(d) = more_with(a, &g, &fixed, &mut r, 200, granted) {
                     panic!("{name}: the candidate uses more memory, and nobody says so:\n{d}\n{a}\n{g}");
+                }
+                if let Some(d) = unnamed(a, &g, &fixed, &mut r, 200, &assumptions) {
+                    panic!("{name}: nobody says that {d}\n{assumptions:?}\n{a}\n{g}");
                 }
                 let nodes = certificate.proof.covers.each_ref().map(|c| c.nodes.len());
                 if let Some(d) = longer([a, &g], nodes, &fixed, &mut r, 200, granted) {

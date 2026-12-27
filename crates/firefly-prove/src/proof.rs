@@ -314,6 +314,10 @@ pub struct Cut {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<[usize; 2]>,
     pub relation: Relation,
+    /// More registers that are the same on both sides. The proof does without this. Only what is said beside it rests on
+    /// that, and it is shown as well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same: Vec<Loc>,
 }
 
 impl Cut {

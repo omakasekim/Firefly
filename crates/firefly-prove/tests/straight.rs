@@ -145,7 +145,7 @@ fn what_a_return_shows() {
     let r = proven(&a, &with_ret("bb0:\n rax = 0\n xmm1 = 1\n cf = 1\n r10 = 5\n RET"));
     let Verdict::Proven { assumptions, .. } = r.verdict else { panic!() };
     let text = assumptions.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-    assert!(text.contains("does not use xmm1, cf after the return"), "{text}");
+    assert!(text.contains("does not use xmm1, r10, cf after the return"), "{text}");
 }
 
 #[test]

@@ -6,7 +6,7 @@
 mod common;
 
 use common::options;
-use common::oracle::{Granted, difference, longer, more};
+use common::oracle::{Granted, difference, longer, more, unnamed};
 use common::random::Rng;
 use firefly_ir::{Function, Loc, text};
 use firefly_prove::{Assumption, Options, Verdict, check};
@@ -49,6 +49,7 @@ fn decide(data: &'static str, open: &[usize], under: &[Under]) {
                 if !assumptions.iter().any(|a| matches!(a, Assumption::MoreAccesses(_))) {
                     assert_eq!(more(&f, g, &mut rng, 500), None, "{n} {says}");
                 }
+                assert_eq!(unnamed(&f, g, &[], &mut rng, 500, assumptions), None, "{n} {says}: {assumptions:?}");
             }
             Verdict::Refuted(c) => {
                 assert!(!right, "{n} {says}: {c:?}");

@@ -692,6 +692,11 @@ impl Terms {
         least.min(self.width(x).into())
     }
 
+    /// From here on nothing is concluded from the alignment of `sp`.
+    pub fn forget_alignment(&mut self) {
+        self.aligned = false;
+    }
+
     /// `sp + k` with only its lowest bits, or without them, if the alignment of `sp` tells what they are.
     fn align(&mut self, a: T, c: u128) -> Option<T> {
         let off = self.sp_offset(a)? as u64;

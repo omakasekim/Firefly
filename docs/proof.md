@@ -18,6 +18,9 @@ behaviour is
   registers that the convention preserves, and all memory outside of the frame;
 - at a trap, all memory outside of the frame. The registers at a trap are not compared.
 
+Two functions that are the same in this sense can still differ in something that somebody might look at. What the result
+names of that is in the section "What is beside the proof".
+
 `Stmt::Havoc` is any value. A function that has it has a set of behaviours for one entry state, and the claim is that
 the two sets are equal.
 
@@ -194,10 +197,46 @@ byte there, the original reads or writes it in the same segment, and what the ca
 Between the cuts there is no call, so nobody can see which of them comes first. The frame is there for every function,
 and so are bytes that the caller of the gate has given as constants.
 
-A proof does not fail if this cannot be shown. Then the result names the blocks of the candidate in `MoreAccesses`. That
-happens also if the original does make the access, but in another segment, for example once before a loop. Where the
-frame is private, there is mostly no proof at all: a pointer that the original does not use there is not known to lead
-outside of the frame.
+A proof does not fail if this cannot be shown, see the next section. Then the result names the blocks of the candidate
+in `MoreAccesses`. That happens also if the original does make the access, but in another segment, for example once
+before a loop. Where the frame is private, there is mostly no proof at all: a pointer that the original does not use
+there is not known to lead outside of the frame.
+
+## What is beside the proof
+
+Some differences are allowed, but not everybody may want to allow them. When a proof is complete, the kernel asks
+whether they are there, and what is not shown to be the same is named in the result. The answers cannot make a proof or
+lose one. A question gets two seconds at most, and all of them together ten, as far as the check still has time. What
+has no answer then is named as well. An answer may rest on what the proof assumes already, but the alignment of the
+stack is not assumed for its sake. All are put in normal form (see below), with one budget of steps for all of a
+segment.
+
+- **Registers at the return** (`NotCompared`). The convention lets a function leave `rcx`, `rsi`, `rdi`, `r8` to `r11`
+  and `xmm2` to `xmm15` as it likes (on Windows `rcx`, `r8` to `r11` and `xmm2` to `xmm5`). Each of these, each flag,
+  and each of `rdx`, `xmm0` and `xmm1` that is no output, is a question of its own, and those that may differ are named.
+- **Stores** (`OtherStores`). Only the memory at the next call and at the end counts for the proof. A candidate may
+  leave out a store that is overwritten later, add one, split one, or change their order, and another thread, a debugger
+  or a device could see that. The question is whether both sides store the same values with the same widths at the same
+  addresses outside of the frame, in the same order. In a segment each side has a list of stores in an order that fits
+  every way through it, each with its condition. The place of a store is the number of those before it that are done.
+  The two sequences are the same exactly if they are of the same length, and any two stores that are done at the same
+  place are the same. As both sides go from cut to cut together, this for each segment gives it for the whole run, also
+  for one that never ends. If more than 64 stores of a side are left after what both sides begin and end with in common,
+  nothing is asked, and the assumption is named.
+- **Traps** (`Traps`). What is in the registers and in the frame at a trap is never compared. Whether a run of the
+  original can come to a trap at all is asked, and only then the trap is named. Two numbers are no traps but marks of
+  the lifter: 254 stands behind a call that does not come back, so no run gets there, and of 255 the assumption
+  `NoHoles` speaks.
+- **Accesses** that only the candidate makes (`MoreAccesses`) and what is left in the function's own arguments
+  (`SpentArgs`), see above.
+
+A relation has only what the proof needs. A register that nobody reads after a cut is not in it, not even one that
+neither function touches, and at the return it would seem that it can differ. So a cut has a second list, of registers
+that are the same on both sides (`Cut::same`), and this is shown by an induction of its own: each segment is executed
+once more, now with one unknown for both sides in each register of the list, and at every cut where it leads the
+registers listed there have to be the same. The questions of the proof come from the execution without the list, so the
+proof does not rest on it. What is asked beside the proof does, and therefore the certificate has the questions about
+the list like those of the proof. A register of which the relation speaks must not be in the list.
 
 ## Constant memory
 
@@ -275,13 +314,16 @@ The proof says how each question is put, so the certificate has the questions th
 
 ## The certificate
 
-A certificate has both functions as text, the proof, and all questions as SMT-LIB files.
+A certificate has both functions as text, the proof, all questions as SMT-LIB files, and what was asked beside the proof
+and not shown (`open`), from which the assumptions follow. Its version is 2. Those of version 1 did not say all of that,
+and they are refused.
 
 - `recheck` asks a solver all questions. This needs no other part of Firefly: any solver that knows bit vectors, arrays
   and functions without a meaning (`QF_AUFBV`) can do it by hand, and it does not have to be the one that found the
   proof.
 - `verify` also makes the questions anew from the functions and the proof, and compares them with the stored ones.
-  Without this, one has to believe that the questions belong to the functions.
+  Without this, one has to believe that the questions belong to the functions. What `open` does not name has to be among
+  the questions, so a certificate cannot keep silent about something that may differ.
 
 ## How it is attacked
 
@@ -292,12 +334,15 @@ All of this runs with the tests. Where a variable is named, a larger number in i
   at random in one place. What the gate calls proven is run against the original by an interpreter that shares no code
   with the gate, with callees that change everything they may and leave the registers they have saved where a caller
   could read them. It also looks whether one side goes on for longer than the proof allows after the other has ended,
-  and it records which bytes each side uses and compares that with what the result says.
+  and it records which bytes each side uses, what each stores in which order, and what is in the registers at the end,
+  and compares that with what the result says.
 - **Forged proofs** (`tests/tampered.rs`, `FIREFLY_FORGERIES`). Proofs of right candidates are changed at random and
-  presented for wrong ones. The kernel must neither accept one nor fail with a panic.
+  presented for wrong ones. The kernel must neither accept one nor fail with a panic. Others are presented for a right
+  candidate that differs in a register, a store and before a trap, and none may hide that.
 - **Altered certificates.** A question that is missing, added or replaced, another function, something open that is not
   said: `verify` refuses each. A solver that says `unsat` to everything makes everything proven (`tests/holes.rs`), and
   `recheck` with another one finds it out.
+- **What is named** (`tests/named.rs`): each thing that a result may name beside the proof is once there and once not.
 - **Hard cases by hand** (the other files in `tests`): functions that differ for one input only, only in memory, only in
   whether they end, only in a flag, through two pointers to one place, through a frame whose address escapes, in the
   return address, in undefined values, in what a callee does with the stack, or in arguments that they have got there.
@@ -323,29 +368,25 @@ The result names each of these that it needs.
 | `DeadStack` | The original does not look at what a callee has left in its own part of the stack. No callee takes such bytes for its arguments, or bytes at or above `rsp` that neither function has written. |
 | `KeptArgs` | The callees that are named leave what they may have got as arguments on the stack as it was. |
 | `NoStackArgs` | The callees that are named take no arguments, or no more than the given number of bytes, from the stack, and write to no others. |
-| `NotCompared` | The caller does not use these registers after the return. They may differ. |
+| `NotCompared` | The caller does not use these registers and flags after the return. They may differ. Code by hand may use them, and so may a compiler that knows both the function and its caller. Name such a register as an output, and it is compared. |
 | `SpentArgs` | The caller does not use so many bytes of arguments, which it has put on the stack, after the return. They may differ. |
 | `Constants` | See above. |
 | `NoHoles` | No run comes to a `trap 255`, the place of an instruction that could not be lifted. It is named only if both functions have such a trap; otherwise it was shown that the one that has it never comes there. |
 | `Memory` | No access of the original to memory faults, and no other thread, signal handler or device changes memory. A candidate may leave out an access, or make it earlier. |
 | `MoreAccesses` | In the blocks that are named the candidate may use memory that the original does not use between the same cuts, and this does not fault. |
+| `OtherStores` | Nobody looks at memory while the function runs. Outside of the frame the candidate may leave out, add or move a store. |
+| `Traps` | The original may stop with one of the traps that are named, and nobody looks at the registers or at the frame then. An exception handler or a debugger does. |
 
 Always taken for granted, whatever the result says:
 
 - The lifted functions mean what the machine code does. That is a matter of `firefly-lift`.
-- The calling convention is the one that the function is marked with, and the caller relies on nothing else.
-  `firefly-lift` takes it from the format of the file. A function with another one (`ms_abi` in an ELF file, or one that
-  a compiler or a person made up) has other registers to preserve, and these are not compared.
-- After the return nobody looks at a register that is not compared. These are the ones that every callee may change and
-  that carry no result: on System V `rcx`, `rsi`, `rdi`, `r8` to `r11` and `xmm2` to `xmm15`. Code by hand may do so,
-  and so may a compiler that knows both the function and its caller. Then name the register as an output. Of `rdx`,
-  `xmm0`, `xmm1` and the flags the result says which differ; of these it does not.
-- Nobody but the callees looks at memory while the function runs. Between two calls a candidate may leave out a store
-  that is overwritten later, or make it at another time, and of a run that never ends only the calls count. Another
-  thread or a device can see such a difference.
+- The calling convention is the one that the function is marked with. `firefly-lift` takes it from the format of the
+  file. A function with another one (`ms_abi` in an ELF file, or one that a compiler or a person made up) has other
+  registers to preserve and other results. If they may differ, the result names them (`NotCompared`), and that is all.
+- Nobody looks at the registers while the function runs, or at its frame, then or later. No device cares whether
+  something is read less often or at another time.
 - A callee returns once, or it never comes back. `setjmp` and `vfork` return twice, and a function that calls them is
-  not covered. Neither are an exception that passes through the function, and somebody who walks the stack or looks at
-  registers meanwhile.
+  not covered. Neither are an exception that passes through the function, and somebody who walks the stack.
 - The bases of `fs` and `gs` do not change.
 - At most 1 MiB of stack is used by one frame.
 - Time, and everything a processor does that is not in the state (caches, flags of the floating-point unit), do not
@@ -386,3 +427,6 @@ each other and with numbers. It does not find
   different ways.
 
 Such candidates end as bounded or unknown.
+
+Of the registers that are named, some may be the same after all. The list of a cut is a guess from the runs too, and a
+register that one side still uses there and the other does not is not in it.

@@ -61,6 +61,8 @@ struct Used {
     above: u64,
     read: BTreeSet<u64>,
     written: BTreeSet<u64>,
+    /// Each store that is not into the frame alone: the address, the number of bytes and the value.
+    stores: Vec<(u64, u8, u128)>,
 }
 
 impl Used {
@@ -110,7 +112,11 @@ impl Used {
                     self.eval(whole, &mut s, addr);
                     self.eval(whole, &mut s, value);
                     let (a, v) = (s.eval(addr).1 as u64, s.eval(value).1);
-                    self.written.extend(self.bytes(a, *bytes));
+                    let outside: Vec<u64> = self.bytes(a, *bytes).collect();
+                    if !outside.is_empty() {
+                        self.stores.push((a, *bytes, v));
+                    }
+                    self.written.extend(outside);
                     s.store(a, *bytes, v);
                 }
                 Stmt::Havoc(l) => s.set(*l, 0),
@@ -221,7 +227,7 @@ fn steps(run: usize) -> usize {
 
 fn go<'a>(f: &'a Function, s: &mut State, granted: Granted, steps: usize) -> (End, Outside<'a>) {
     let above = above(f.abi) + u64::from(granted.own);
-    let used = Used { above, read: BTreeSet::new(), written: BTreeSet::new() };
+    let used = Used { above, read: BTreeSet::new(), written: BTreeSet::new(), stores: vec![] };
     let mut w = Outside { f, calls: vec![], granted, used, blocks: 0 };
     (run(f, s, &mut w, steps), w)
 }
@@ -320,6 +326,55 @@ pub fn more_with(
             if let Some(a) = read.or(y.written.difference(&x.written).next()) {
                 return Some(format!("{a:#x} is used by one only, with {:x?}", s.locs));
             }
+        }
+    }
+    None
+}
+
+/// What one of `n` inputs shows and the result of a proof should name, but does not: a register that differs at the return,
+/// a trap, or that the stores outside of the frame are not the same in the same order.
+pub fn unnamed(
+    a: &Function,
+    b: &Function,
+    fixed: &[(Loc, u128)],
+    r: &mut Rng,
+    n: usize,
+    assumptions: &[Assumption],
+) -> Option<String> {
+    let granted = Granted::by(assumptions);
+    let (mut regs, mut traps, mut stores) = (vec![], vec![], false);
+    for a in assumptions {
+        match a {
+            Assumption::NotCompared(l) => regs.extend(l),
+            Assumption::Traps(c) => traps.extend(c),
+            Assumption::OtherStores => stores = true,
+            _ => {}
+        }
+    }
+    let flags = firefly_ir::Flag::ALL.map(Loc::Flag);
+    let all: Vec<Loc> = (0..16).map(Loc::Reg).chain((0..16).map(Loc::Xmm)).chain(flags).collect();
+    for k in 0..n {
+        let start = input(fixed, r);
+        let [(x, xs, xw), (y, ys, yw)] = [a, b].map(|f| {
+            let mut s = start.clone();
+            let (end, w) = go(f, &mut s, granted, steps(k));
+            (end, s, w.used.stores)
+        });
+        let with = |s: String| Some(format!("{s}, with {:x?}", start.locs));
+        match (x, y) {
+            (End::Ret(_), End::Ret(_)) => {
+                let differs = |l: &&Loc| !regs.contains(*l) && xs.get(**l) != ys.get(**l);
+                if let Some(l) = all.iter().find(differs) {
+                    return with(format!("{l} is {:#x} and {:#x}", xs.get(*l), ys.get(*l)));
+                }
+            }
+            (End::Trap(firefly_prove::HOLE), _) | (_, End::Trap(firefly_prove::HOLE)) => continue,
+            (End::Trap(c), End::Trap(_)) if traps.contains(&c) || c == firefly_prove::GONE => {}
+            (End::Trap(c), End::Trap(_)) => return with(format!("trap {c}")),
+            _ => continue,
+        }
+        if !stores && xw != yw {
+            return with(format!("the stores are {xw:x?} and {yw:x?}"));
         }
     }
     None

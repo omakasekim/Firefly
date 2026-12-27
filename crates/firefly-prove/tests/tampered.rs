@@ -10,7 +10,7 @@ use common::oracle::difference;
 use common::random::Rng;
 use common::{ARRAY, f, options, proven};
 use firefly_ir::{Function, Loc};
-use firefly_prove::certificate::make;
+use firefly_prove::certificate::{Question, make};
 use firefly_prove::kernel::Claim;
 use firefly_prove::proof::{Call, Cut, Def, Edge, Item, Op, Proof, Side, Value};
 use firefly_prove::solver::Sat;
@@ -194,6 +194,12 @@ fn forge(j: &mut Json, r: &mut Rng) {
     }
 }
 
+/// The proof without what is only for the claims beside it.
+fn alone(mut p: Proof) -> Proof {
+    p.cuts.iter_mut().for_each(|c| c.same.clear());
+    p
+}
+
 /// How many questions have to be answered otherwise before the proof is accepted. `None` if it is refused at once.
 fn open(a: &Function, b: &Function, p: &Proof, solver: &Solver) -> Option<usize> {
     let made = make([a, b], p, 100_000).ok()?;
@@ -214,7 +220,7 @@ fn no_proof_of_a_wrong_candidate_is_accepted() {
     for (original, right, changes) in cases() {
         let (original, right) = (r(original), r(right));
         let a = f(&original);
-        let proof = serde_json::to_value(&certificate(&a, &f(&right)).proof).unwrap();
+        let proof = serde_json::to_value(alone(certificate(&a, &f(&right)).proof)).unwrap();
         for (from, to) in changes {
             assert!(right.contains(from), "{from}");
             let b = f(&right.replacen(from, to, 1));
@@ -250,6 +256,58 @@ fn no_proof_of_a_wrong_candidate_is_accepted() {
     assert!(near > 20, "{near}");
 }
 
+/// Both sides go through a loop and a call with another value in `r11`, and `xmm9` gets it in the loop. One stores once less.
+/// Whatever a proof says of the registers at the cuts, the result has to name all that.
+#[test]
+fn no_forged_proof_hides_what_differs() {
+    let a = "bb0:\n r11 = 1\n mem64[rsi] = 1\n mem64[rsi] = 2\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[3:0]) goto bb2 else bb3\nbb2:\n r8 = mem64[rsi + rcx * 8]\n xmm9 = zx128(r11)\n rax = rax + r8\n rcx = rcx + 1\n goto bb1\nbb3:\n if rax == 0 goto bb4 else bb5\nbb4:\n trap 3\nbb5:\n call 0x4000 then bb6\nbb6:\n RET";
+    let b = a.replace("r11 = 1\n mem64[rsi] = 1", "r11 = 2");
+    let (a, b) = (f(&r(a)), f(&r(&b)));
+    let good = certificate(&a, &b);
+    let few = [Loc::Reg(8), Loc::Xmm(8), Loc::Xmm(9), Loc::Reg(11)];
+    let hidden = [Claim::Same(few[2]), Claim::Same(few[3]), Claim::Trap(3), Claim::Stores];
+    assert!(
+        hidden.iter().all(|c| good.open.contains(c)) && !good.open.contains(&Claim::Same(few[0])),
+        "{:?}",
+        good.open
+    );
+    let solver = Solver { timeout_ms: 1000, ..Solver::default() };
+    let shown = |q: &Question| solver.check(&q.text).unwrap() == Sat::No;
+    let mut r1 = Rng(number("FIREFLY_SEED", 1));
+    let (mut refused, mut accepted) = (0, 0);
+    for k in 0..number("FIREFLY_FORGERIES", 400) / 8 {
+        let mut p = good.proof.clone();
+        for c in &mut p.cuts {
+            c.same.retain(|l| few.contains(l));
+            for l in few.iter().filter(|_| r1.below(8) == 0) {
+                if let Some(n) = c.same.iter().position(|x| x == l) {
+                    c.same.remove(n);
+                } else {
+                    c.same.push(*l);
+                }
+            }
+        }
+        if k % 2 == 1 {
+            let mut j = serde_json::to_value(&p).unwrap();
+            forge(&mut j, &mut r1);
+            let Ok(q) = serde_json::from_value(j) else { continue };
+            p = q;
+        }
+        let Ok(made) = make([&a, &b], &p, 100_000) else { continue };
+        if !made.questions.iter().rev().all(shown) {
+            refused += 1;
+            continue;
+        }
+        accepted += 1;
+        for c in &hidden {
+            let named = made.extras.iter().any(|e| e.claim == *c && !shown(&e.question));
+            assert!(named, "{c:?} is hidden by\n{}", serde_json::to_string_pretty(&p).unwrap());
+        }
+    }
+    println!("{refused} refused by a question, {accepted} accepted");
+    assert!(refused > 5 && accepted > 5, "{refused} {accepted}");
+}
+
 /// The candidate reads through a pointer that the original never uses, before it writes to its frame and after. A proof
 /// that says that the pointer does not lead into the frame has to show it.
 #[test]
@@ -260,7 +318,7 @@ fn a_pointer_that_nobody_used() {
     assert_eq!(open(&a, &f(&r(EACH)), &certificate.proof, &solver), Some(0));
     let same = r(EACH).replace("rsi + 8]", "rsi + 8] + mem64[r8] - mem64[r8]");
     let wrong = f(&same);
-    let mut p = certificate.proof.clone();
+    let mut p = alone(certificate.proof);
     // Nothing is said of the pointer, or something that is not so.
     assert!(open(&a, &wrong, &p, &solver).is_none_or(|n| n > 0));
     let cut = p.cuts.iter().position(|c| !c.relation.far.is_empty()).unwrap();
@@ -320,7 +378,7 @@ fn what_a_callee_leaves_behind_another_copy() {
         nodes[1].next = vec![Edge::Never];
     }
     p.cuts[1].on = Some([3, 3]);
-    p.cuts.push(Cut { at: [2, 2], on: None, relation });
+    p.cuts.push(Cut { at: [2, 2], on: None, relation, same: vec![] });
     // This is a proof, as long as nobody looks at what the callee has left.
     let of = |s: &str| f(s);
     assert_eq!(open(&of(&blind(&a)), &of(&blind(&b)), &p, &solver), Some(0));
@@ -353,7 +411,7 @@ fn altered_certificates() {
     refused("a register that was not compared", &|c| {
         c.open.insert(Claim::Same(Loc::Reg(9)));
     });
-    refused("another version", &|c| c.version = 2);
+    refused("another version", &|c| c.version = 1);
     refused("no covers", &|c| c.proof.covers[0].nodes.clear());
     refused("no cuts", &|c| c.proof.cuts.clear());
     refused("an edge into nothing", &|c| {
