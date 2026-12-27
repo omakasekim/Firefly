@@ -56,7 +56,7 @@ pub struct Made {
 pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, Refusal> {
     check_shape(f, proof)?;
     let mut made = Made { questions: vec![], extras: vec![], assumptions: vec![], merges: vec![] };
-    let (mut frame, mut aligned) = (false, false);
+    let (mut frame, mut aligned, mut constants) = (false, false, BTreeSet::new());
     for cut in 0..proof.cuts.len() {
         let mut k = Kernel::new(f, proof, max_terms);
         let obligations = k.obligations(cut)?;
@@ -85,12 +85,17 @@ pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, 
         }
         frame |= !k.assumed.is_empty();
         aligned |= k.t.used_alignment;
+        constants.append(&mut k.constants);
     }
     if frame {
         made.assumptions.push(Assumption::PrivateFrame);
     }
     if aligned {
         made.assumptions.push(Assumption::AlignedStack);
+    }
+    if !constants.is_empty() {
+        let of = |k: &usize| proof.constants.get(*k).map(|c| (c.addr, c.bytes.len()));
+        made.assumptions.push(Assumption::Constants(constants.iter().filter_map(of).collect()));
     }
     if !proof.calls.is_empty() {
         made.assumptions.push(Assumption::Callees);

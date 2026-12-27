@@ -16,13 +16,28 @@ use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
 use crate::guess::{Place, Sample, sort};
 use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, targets};
-use crate::proof::{Cover, Cut, Edge, Item, Memory, Proof, Side, Site, Value};
+use crate::proof::{Cover, Cut, Edge, Item, Memory, Pointer, Proof, Side, Site, Value};
 use crate::solver::{Clock, Sat, Solver};
 use crate::term::{Node, T};
 use crate::{Assumption, Counterexample, Error, Input, Options, StackArgs, Tested, Verdict};
 
+/// So many blocks are run by the first test, more or less.
+const BLOCKS: u64 = 1_000_000;
+/// Runs with more steps than this do not help to find where the loops meet, if there are others.
+const LONG: usize = 1200;
+/// So many inputs show where two loops are alike, for so many pairs of nodes.
+const LIKE: usize = 12;
+/// So many choices of meeting points are tried: the two at which most is the same, and between them the simplest.
+const CHOICES: usize = 4;
+const PAIRS: usize = 40;
+
 pub fn eyes(original: &Function, o: &Options) -> Eyes {
-    Eyes { abi: original.abi, outputs: o.outputs.clone(), callee_args: o.callee_args.clone() }
+    Eyes {
+        abi: original.abi,
+        outputs: o.outputs.clone(),
+        callee_args: o.callee_args.clone(),
+        constants: o.constants.clone(),
+    }
 }
 
 pub struct Search<'a> {
@@ -182,11 +197,14 @@ impl<'a> Search<'a> {
     pub fn test(&mut self) -> Result<Option<Counterexample>, Error> {
         let words = concrete::dictionary(self.f);
         let mut ways: HashSet<[Vec<usize>; 2]> = HashSet::new();
+        let mut blocks = 0u64;
         for n in 0..self.o.runs {
-            if !self.alive()? {
+            // Long loops cost much and show little that is new.
+            if !self.alive()? || (blocks > BLOCKS && n >= 64) {
                 break;
             }
             let mut input = concrete::input(self.o.seed, n.into(), &words, self.o.aligned_stack);
+            input.constants.clone_from(&self.o.constants);
             let skipped = self.tested.skipped;
             if let Some(c) = self.try_input(&input) {
                 return Ok(Some(*c));
@@ -196,7 +214,8 @@ impl<'a> Search<'a> {
             }
             let mut seen = [BTreeSet::new(), BTreeSet::new()];
             let [x, y] = &mut seen;
-            let watch = |s: &mut BTreeSet<usize>, b| {
+            let mut watch = |s: &mut BTreeSet<usize>, b| {
+                blocks += 1;
                 s.insert(b);
                 true
             };
@@ -223,40 +242,53 @@ impl<'a> Search<'a> {
             return Ok(Verdict::Unknown { why: "the functions are too large".into() });
         };
         let facts = [a, b];
-        let mut plans = vec![[facts[0].plain.clone(), facts[1].plain.clone()]];
-        for n in 0..facts[0].finer.len().max(facts[1].finer.len()) {
-            let of = |f: &Facts| f.finer.get(n).or(f.finer.last()).unwrap_or(&f.plain).clone();
-            let plan = [of(&facts[0]), of(&facts[1])];
-            if !plans.contains(&plan) {
-                plans.push(plan);
-            }
-        }
+        // The simplest pairs of covers first.
+        let all = |f: &Facts| std::iter::once(&f.plain).chain(&f.finer).cloned().collect::<Vec<_>>();
+        let (of0, of1) = (all(&facts[0]), all(&facts[1]));
+        let mut order: Vec<[usize; 2]> = (0..of0.len()).flat_map(|n| (0..of1.len()).map(move |m| [n, m])).collect();
+        order.sort_by_key(|[n, m]| (n.max(m).to_owned(), n.abs_diff(*m), n + m));
+        let plans: Vec<[Cover; 2]> = order.iter().map(|[n, m]| [of0[*n].clone(), of1[*m].clone()]).collect();
         let mut models = vec![Memory::Split, Memory::Private, Memory::Flat];
         if !self.o.private_frame {
             models = vec![Memory::Flat];
         }
         let mut why = String::new();
-        for covers in &plans {
-            let mut first = true;
-            for memory in models.iter().copied() {
-                match self.attempt(&facts, covers, memory)? {
-                    Attempt::Proven(v) => return Ok(v),
-                    Attempt::Refuted(c) => return Ok(Verdict::Refuted(c)),
-                    Attempt::Frame(w) => {
-                        if first {
-                            why = w;
-                        }
-                    }
-                    Attempt::Stuck(w) => {
-                        why = w;
-                        break;
-                    }
-                }
-                first = false;
-            }
-            if self.clock.over() {
+        'plans: for covers in &plans {
+            if !self.alive()? {
                 why = format!("out of time; last: {why}");
                 break;
+            }
+            let meetings = match self.align(covers, &facts) {
+                Ok(m) => m,
+                Err(e) => {
+                    if why.is_empty() {
+                        why = e;
+                    }
+                    continue;
+                }
+            };
+            for meeting in &meetings {
+                let mut first = true;
+                for memory in models.iter().copied() {
+                    match self.attempt(&facts, covers, meeting, memory)? {
+                        Attempt::Proven(v) => return Ok(v),
+                        Attempt::Refuted(c) => return Ok(Verdict::Refuted(c)),
+                        Attempt::Frame(w) => {
+                            if first {
+                                why = w;
+                            }
+                        }
+                        Attempt::Stuck(w) => {
+                            why = w;
+                            break;
+                        }
+                    }
+                    first = false;
+                }
+                if self.clock.over() {
+                    why = format!("out of time; last: {why}");
+                    break 'plans;
+                }
             }
         }
         if let Some(w) = &self.witness {
@@ -305,15 +337,18 @@ impl<'a> Search<'a> {
         out
     }
 
-    /// Chooses the points at which the sides meet.
-    fn align(&self, covers: &[Cover; 2]) -> Result<Meeting, String> {
+    /// Points at which the sides meet, the best choice first.
+    fn align(&self, covers: &[Cover; 2], facts: &[Facts; 2]) -> Result<Vec<Meeting>, String> {
         let next = [successors(&covers[0]), successors(&covers[1])];
-        let traces: Vec<[Vec<usize>; 2]> = self
+        let mut traces: Vec<[Vec<usize>; 2]> = self
             .inputs
             .iter()
             .take(TRACES * 2)
             .map(|i| self.trace(covers, i, None).map(|t| t.into_iter().map(|x| x.0).collect()))
             .collect();
+        traces.sort_by_key(|t| t[0].len() + t[1].len());
+        let short = traces.partition_point(|t| t[0].len() + t[1].len() <= LONG);
+        traces.truncate(short.max(8));
         let is_call = |s: usize, n: usize| {
             let b = &self.f[s].blocks[covers[s].nodes[n].block];
             matches!(b.term, Some(firefly_ir::Term::Call(..)))
@@ -347,67 +382,89 @@ impl<'a> Search<'a> {
             }
             m
         };
-        let mut chosen: BTreeSet<[usize; 2]> = BTreeSet::new();
-        loop {
-            let (in0, heads0) = cyclic(&next[0], &cuts[0]);
-            let (in1, heads1) = cyclic(&next[1], &cuts[1]);
-            if in0.is_empty() && in1.is_empty() {
-                break;
-            }
-            if in0.is_empty() || in1.is_empty() {
-                let who = if in0.is_empty() { "the candidate" } else { "the original" };
-                return Err(format!("{who} has a loop that the other side has not"));
-            }
-            let (c0, c1) = (count(0, &in0), count(1, &in1));
-            let mut by: HashMap<&Vec<u32>, Vec<usize>> = HashMap::new();
-            for (n, v) in &c1 {
-                by.entry(v).or_default().push(*n);
-            }
-            let mut pairs = vec![];
-            for (a, v) in &c0 {
-                let visited = v.iter().any(|x| *x > 0);
-                for b in by.get(v).into_iter().flatten() {
-                    let kind = |s: usize, n: usize| next[s][n].len();
-                    let score = 8 * i32::from(visited)
-                        + 4 * i32::from(heads0.contains(a))
-                        + 4 * i32::from(heads1.contains(b))
-                        + i32::from(kind(0, *a) == kind(1, *b));
-                    pairs.push((-score, *a, *b));
+        // The states at the nodes inside of loops, to see where the sides have the same values.
+        let mut seen: Vec<(u64, [Trace; 2])> = vec![];
+        let start = cuts;
+        let mut out: Vec<Meeting> = vec![];
+        for choice in 0..CHOICES {
+            let mut cuts = start.clone();
+            let mut chosen: BTreeSet<[usize; 2]> = BTreeSet::new();
+            loop {
+                let (in0, heads0) = cyclic(&next[0], &cuts[0]);
+                let (in1, heads1) = cyclic(&next[1], &cuts[1]);
+                if in0.is_empty() && in1.is_empty() {
+                    break;
+                }
+                if in0.is_empty() || in1.is_empty() {
+                    let who = if in0.is_empty() { "the candidate" } else { "the original" };
+                    return Err(format!("{who} has a loop that the other side has not"));
+                }
+                let (c0, c1) = (count(0, &in0), count(1, &in1));
+                let mut by: HashMap<&Vec<u32>, Vec<usize>> = HashMap::new();
+                for (n, v) in &c1 {
+                    by.entry(v).or_default().push(*n);
+                }
+                let mut pairs = vec![];
+                for (a, v) in &c0 {
+                    let visited = v.iter().any(|x| *x > 0);
+                    for b in by.get(v).into_iter().flatten() {
+                        let kind = |s: usize, n: usize| next[s][n].len();
+                        let score = 8 * i32::from(visited)
+                            + 4 * i32::from(heads0.contains(a))
+                            + 4 * i32::from(heads1.contains(b))
+                            + i32::from(kind(0, *a) == kind(1, *b));
+                        pairs.push((-score, *a, *b));
+                    }
+                }
+                pairs.sort_unstable();
+                let fits = |a: usize, b: usize| {
+                    let with = [(0, a), (1, b)].map(|(s, n)| {
+                        let mut c = cuts[s].clone();
+                        c.insert(n);
+                        c
+                    });
+                    traces.iter().all(|t| {
+                        let of = |s: usize| t[s].iter().copied().filter(|n| with[s].contains(n)).collect::<Vec<_>>();
+                        let (x, y) = (of(0), of(1));
+                        x.len() == y.len() && x.iter().zip(&y).all(|(x, y)| (*x == a) == (*y == b))
+                    })
+                };
+                if seen.is_empty() {
+                    let keep = [in0.clone(), in1.clone()];
+                    seen =
+                        self.inputs.iter().take(LIKE).map(|i| (i.sp(), self.trace(covers, i, Some(&keep)))).collect();
+                }
+                let good: Vec<_> = pairs.iter().take(2000).filter(|(_, a, b)| fits(*a, *b)).take(PAIRS).collect();
+                let mut good: Vec<(i32, usize, usize)> = good.into_iter().copied().collect();
+                if choice != 1 {
+                    // The sort is stable, so the simple score decides between equals.
+                    good.sort_by_key(|(_, a, b)| std::cmp::Reverse(alike(&seen, covers, facts, [*a, *b])));
+                }
+                match good.get(choice / 2).or(good.first()) {
+                    Some((_, a, b)) => {
+                        cuts[0].insert(*a);
+                        cuts[1].insert(*b);
+                        chosen.insert([*a, *b]);
+                    }
+                    None => return Err("the loops of the two functions do not run in step".into()),
                 }
             }
-            pairs.sort_unstable();
-            let fits = |a: usize, b: usize| {
-                let with = [(0, a), (1, b)].map(|(s, n)| {
-                    let mut c = cuts[s].clone();
-                    c.insert(n);
-                    c
-                });
-                traces.iter().all(|t| {
-                    let of = |s: usize| t[s].iter().copied().filter(|n| with[s].contains(n)).collect::<Vec<_>>();
-                    let (x, y) = (of(0), of(1));
-                    x.len() == y.len() && x.iter().zip(&y).all(|(x, y)| (*x == a) == (*y == b))
-                })
-            };
-            match pairs.iter().take(2000).find(|(_, a, b)| fits(*a, *b)) {
-                Some((_, a, b)) => {
-                    cuts[0].insert(*a);
-                    cuts[1].insert(*b);
-                    chosen.insert([*a, *b]);
+            let mut meet: BTreeSet<[usize; 2]> = chosen;
+            for t in &traces {
+                let of = |s: usize| t[s].iter().skip(1).copied().filter(|n| cuts[s].contains(n)).collect::<Vec<_>>();
+                let (x, y) = (of(0), of(1));
+                if x.len() != y.len() {
+                    return Err("the two functions do not go the same way through their loops and calls".into());
                 }
-                None => return Err("the loops of the two functions do not run in step".into()),
+                meet.extend(x.into_iter().zip(y).map(|(a, b)| [a, b]));
+            }
+            meet.remove(&[0, 0]);
+            let m = Meeting { cuts: meet.into_iter().collect(), calls: calls.iter().copied().collect() };
+            if !out.contains(&m) {
+                out.push(m);
             }
         }
-        let mut meet: BTreeSet<[usize; 2]> = chosen;
-        for t in &traces {
-            let of = |s: usize| t[s].iter().skip(1).copied().filter(|n| cuts[s].contains(n)).collect::<Vec<_>>();
-            let (x, y) = (of(0), of(1));
-            if x.len() != y.len() {
-                return Err("the two functions do not go the same way through their loops and calls".into());
-            }
-            meet.extend(x.into_iter().zip(y).map(|(a, b)| [a, b]));
-        }
-        meet.remove(&[0, 0]);
-        Ok(Meeting { cuts: meet.into_iter().collect(), calls: calls.into_iter().collect() })
+        Ok(out)
     }
 
     /// Undefined values that are used afterwards, paired in the order of the nodes.
@@ -429,11 +486,13 @@ impl<'a> Search<'a> {
         sites[0].iter().flat_map(|(l, a)| a.iter().copied().zip(sites[1].get(l).cloned().unwrap_or_default())).collect()
     }
 
-    fn attempt(&mut self, facts: &[Facts; 2], covers: &[Cover; 2], memory: Memory) -> Result<Attempt, Error> {
-        let meeting = match self.align(covers) {
-            Ok(m) => m,
-            Err(e) => return Ok(Attempt::Stuck(e)),
-        };
+    fn attempt(
+        &mut self,
+        facts: &[Facts; 2],
+        covers: &[Cover; 2],
+        meeting: &Meeting,
+        memory: Memory,
+    ) -> Result<Attempt, Error> {
         let mut w = Work {
             facts,
             compared: Side::BOTH.iter().flat_map(|s| facts[*s as usize].compared.iter().map(|i| (*s, *i))).collect(),
@@ -447,8 +506,8 @@ impl<'a> Search<'a> {
             normal: BTreeSet::new(),
             states: vec![vec![]],
         };
-        for at in meeting.cuts {
-            w.add_place(at);
+        for at in &meeting.cuts {
+            w.add_place(*at);
         }
         let keep = [0, 1].map(|s: usize| w.places[1..].iter().map(|p| p.at[s]).collect::<BTreeSet<_>>());
         if w.places.len() > 1 {
@@ -466,6 +525,7 @@ impl<'a> Search<'a> {
         }
         for p in 1..w.places.len() {
             w.open_differing(p);
+            w.loaded(p);
             w.sample(p);
         }
         self.weaken(w)
@@ -521,7 +581,9 @@ impl<'a> Search<'a> {
                         Step::Holds => {}
                         Step::Weaker => changed = true,
                         Step::Refuted(c) => return Ok(Attempt::Refuted(c)),
-                        Step::Stuck(s) => return Ok(Attempt::Stuck(s)),
+                        Step::Stuck(s) => {
+                            return Ok(Attempt::Stuck(s));
+                        }
                     }
                 }
                 if changed {
@@ -701,6 +763,7 @@ impl<'a> Search<'a> {
         for seed in 1..4 {
             let input = Input {
                 regs: inputs.iter().map(|(l, t)| concrete::Val { loc: *l, value: value(*t) }).collect(),
+                constants: self.o.constants.clone(),
                 memory: memory.iter().map(|(a, b)| (*a, *b)).collect(),
                 fill: seed,
                 seed,
@@ -752,6 +815,33 @@ impl<'a> Search<'a> {
     }
 }
 
+/// How many values of the original at one node are also held by the candidate at the other, whenever they meet there.
+fn alike(seen: &[(u64, [Trace; 2])], covers: &[Cover; 2], facts: &[Facts; 2], at: [usize; 2]) -> usize {
+    let items = [0, 1].map(|s: usize| {
+        let live = &facts[s].live[covers[s].nodes[at[s]].block];
+        live.iter().copied().filter(|i| i.width() >= 8).collect::<Vec<Item>>()
+    });
+    let mut columns = items.each_ref().map(|i| vec![Vec::<u128>::new(); i.len()]);
+    for (sp, t) in seen {
+        let states = |s: usize| t[s].iter().filter(move |x| x.0 == at[s]).map(|x| &x.1);
+        for (a, b) in states(0).zip(states(1)) {
+            for (s, state) in [a, b].into_iter().enumerate() {
+                for (i, c) in items[s].iter().zip(&mut columns[s]) {
+                    c.push(item(state, *sp, *i));
+                }
+            }
+        }
+    }
+    let same = |(i, x): (&Item, &Vec<u128>)| {
+        x.iter().any(|v| *v != x[0])
+            && items[1].iter().zip(&columns[1]).any(|(j, y)| {
+                let m = firefly_ir::mask(i.width().min(j.width()));
+                x.iter().zip(y).all(|(x, y)| x & m == y & m)
+            })
+    };
+    items[0].iter().zip(&columns[0]).filter(|x| same(*x)).count()
+}
+
 enum Step {
     Holds,
     Weaker,
@@ -759,6 +849,7 @@ enum Step {
     Stuck(String),
 }
 
+#[derive(PartialEq, Eq)]
 struct Meeting {
     cuts: Vec<[usize; 2]>,
     calls: Vec<[usize; 2]>,
@@ -786,6 +877,7 @@ fn item(s: &State, sp: u64, i: Item) -> u128 {
     match i {
         Item::Loc(l) => s.get(l),
         Item::Slot(off, n) => s.load(sp.wrapping_add(off as u64), n),
+        Item::At(p, off, n) => s.load((item(s, sp, p.item()) as u64).wrapping_add(i64::from(off) as u64), n),
     }
 }
 
@@ -861,6 +953,55 @@ impl Work<'_> {
         sort(&mut items);
         self.places.push(Place { at, items, ..Place::default() });
         self.states.push(vec![]);
+    }
+
+    /// Lists places in memory whose contents a side holds in a register or in its frame.
+    fn loaded(&mut self, p: usize) {
+        let states = &self.states[p];
+        if states.len() < 3 {
+            return;
+        }
+        let place = &self.places[p];
+        let of = |(sp, a, b): &(u64, State, State), (s, i): (Side, Item)| {
+            item(if s == Side::Original { a } else { b }, *sp, i)
+        };
+        let shapes: BTreeSet<(u8, i32)> = self.facts.iter().flat_map(|f| f.loads.iter().copied()).collect();
+        let pointers: Vec<(Side, Pointer)> = place
+            .items
+            .iter()
+            .filter(|(s, i)| i.width() == 64 && states.iter().any(|x| of(x, (*s, *i)) != of(&states[0], (*s, *i))))
+            .filter_map(|(s, i)| match i {
+                Item::Loc(l) => Some((*s, Pointer::Loc(*l))),
+                Item::Slot(off, 8) => Some((*s, Pointer::Slot(*off))),
+                _ => None,
+            })
+            .collect();
+        let mut found: Vec<(Side, Item)> = vec![];
+        for x in place.items.iter().filter(|x| x.1.width() >= 8) {
+            let values: Vec<u128> = states.iter().map(|s| of(s, *x)).collect();
+            if values.iter().all(|v| *v == values[0]) {
+                continue;
+            }
+            let hit = pointers.iter().flat_map(|p| shapes.iter().map(move |s| (p, s))).find(|((s, p), (n, off))| {
+                let at = Item::At(*p, *off, *n);
+                // An address that is held is not what stands there.
+                n * 8 <= x.1.width()
+                    && states.iter().zip(&values).all(|(st, v)| {
+                        let m = of(st, (*s, at));
+                        let w = x.1.width();
+                        *v == m || *v == firefly_ir::eval::signed(n * 8, m) as u128 & firefly_ir::mask(w)
+                    })
+            });
+            if let Some(((s, p), (n, off))) = hit {
+                let at = (*s, Item::At(*p, *off, *n));
+                if !found.contains(&at) && found.len() < 12 {
+                    found.push(at);
+                }
+            }
+        }
+        let place = &mut self.places[p];
+        place.items.extend(found);
+        sort(&mut place.items);
     }
 
     /// Lists the pieces of the frame in which the runs differ.
@@ -940,6 +1081,7 @@ impl Work<'_> {
             calls: self.calls.clone(),
             havoc: self.havoc.clone(),
             outputs,
+            constants: o.constants.clone(),
             normal: self.normal.iter().copied().collect(),
             written: self.written.clone(),
         }

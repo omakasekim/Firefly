@@ -1,4 +1,5 @@
-//! `gate ORIGINAL CANDIDATE [MILLISECONDS]`: compares two functions in the text form.
+//! `gate ORIGINAL CANDIDATE [MILLISECONDS [IMAGE..]]`: compares two functions in the text form. Read-only data that they
+//! name is taken from the images.
 
 use std::process::ExitCode;
 
@@ -19,7 +20,23 @@ fn main() -> ExitCode {
         if let Some(ms) = rest.first() {
             o.total_ms = ms.parse().map_err(|e| format!("{ms}: {e}"))?;
         }
-        let r = check(&read(a)?, &read(b)?, &o).map_err(|e| e.to_string())?;
+        let (a, b) = (read(a)?, read(b)?);
+        for path in rest.iter().skip(1) {
+            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let image = firefly_lift::Image::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
+            for addr in firefly_prove::concrete::bases([&a, &b]) {
+                let size = [512, 256, 128, 64, 32, 16].into_iter().find_map(|n| image.constant(addr, n));
+                if let Some(bytes) = size
+                    && !o.constants.iter().any(|c| c.holds(addr))
+                {
+                    o.constants.push(firefly_prove::Constant { addr, bytes });
+                }
+            }
+        }
+        if std::env::var_os("GATE_RAX_ONLY").is_some() {
+            o.outputs.clear();
+        }
+        let r = check(&a, &b, &o).map_err(|e| e.to_string())?;
         eprintln!("{:?}, {} questions, {} ms", r.tested, r.questions, r.ms);
         Ok(r.verdict)
     };

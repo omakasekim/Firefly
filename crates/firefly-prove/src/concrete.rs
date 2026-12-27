@@ -10,7 +10,7 @@ use firefly_ir::{Abi, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, eval, mas
 use serde::{Deserialize, Serialize};
 
 use crate::kernel::{arguments, dead_above, home, results};
-use crate::proof::{STACK, hex};
+use crate::proof::{Constant, STACK, hex};
 
 /// The value of a register, a flag or an undefined value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -37,6 +37,9 @@ pub struct Input {
     /// What is not listed is 0.
     pub regs: Vec<Val>,
     pub memory: Vec<(u64, u8)>,
+    /// Memory that never changes.
+    #[serde(default)]
+    pub constants: Vec<Constant>,
     /// Makes the other bytes of memory: see [`State::fill`].
     pub fill: u64,
     /// The callees, in the order of the calls. If there are more calls, `seed` makes up what they do.
@@ -46,9 +49,16 @@ pub struct Input {
     pub undefined: [Option<Vec<Val>>; 2],
 }
 
+fn put(constants: &[Constant], s: &mut State) {
+    for c in constants {
+        s.mem.extend(c.bytes.iter().enumerate().map(|(k, b)| (c.addr.wrapping_add(k as u64), *b)));
+    }
+}
+
 impl Input {
     pub fn state(&self) -> State {
         let mut s = State { fill: self.fill, mem: self.memory.iter().copied().collect(), ..State::default() };
+        put(&self.constants, &mut s);
         for v in &self.regs {
             s.set(v.loc, v.value);
         }
@@ -206,6 +216,7 @@ impl<W: FnMut(usize, &State) -> bool> World for Outside<'_, W> {
             s.fill = f;
         }
         s.mem.extend(e.bytes.iter().copied());
+        put(&self.input.constants, s);
         true
     }
 }
@@ -254,6 +265,8 @@ pub struct Eyes {
     pub outputs: Vec<Loc>,
     /// Bytes on the stack that a callee certainly takes, by its address.
     pub callee_args: BTreeMap<u64, u32>,
+    /// Memory that never changes. A run of the original that writes other bytes there does not count.
+    pub constants: Vec<Constant>,
 }
 
 fn memory(a: &State, b: &State, hidden: impl Fn(u64) -> bool) -> Option<String> {
@@ -269,6 +282,13 @@ fn loc(l: Loc, a: &State, b: &State) -> Option<String> {
 
 /// The first difference that somebody outside can see, if there certainly is one.
 pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
+    let kept = |s: &State| {
+        let same = |c: &Constant| (0..).zip(&c.bytes).all(|(k, b)| s.byte(c.addr.wrapping_add(k)) == *b);
+        eyes.constants.iter().all(same)
+    };
+    if !a.calls.iter().map(|e| &e.state).chain([&a.state]).all(kept) {
+        return None;
+    }
     let low = sp.wrapping_sub(STACK);
     for (n, (x, y)) in a.calls.iter().zip(&b.calls).enumerate() {
         let n = n + 1;
@@ -462,7 +482,7 @@ pub enum Differ {
 }
 
 /// More runs than this to try out undefined values are not made.
-const CHOICES: usize = 2048;
+const CHOICES: usize = 512;
 
 /// Runs both sides on an input and compares.
 pub fn compare(f: [&Function; 2], eyes: &Eyes, input: &Input, steps: usize) -> Differ {
@@ -543,15 +563,13 @@ fn choices(f: &Function, side: usize, input: &mut Input, steps: usize) -> Option
     ok.then_some(out)
 }
 
-/// Numbers that the functions compare with or compute with, and their neighbours.
-pub fn dictionary(f: [&Function; 2]) -> Vec<u128> {
+/// Every number in the functions, with its width.
+fn numbers(f: [&Function; 2]) -> BTreeSet<(u8, u128)> {
     let mut out = BTreeSet::new();
     let mut see = |e: &Expr| {
         e.visit(&mut |e| {
             if let Expr::Const(w, v) = e {
-                for d in [v.wrapping_sub(1), *v, v.wrapping_add(1), v.wrapping_neg(), !v] {
-                    out.insert(d & mask(*w));
-                }
+                out.insert((*w, *v));
             }
         });
     };
@@ -577,7 +595,22 @@ pub fn dictionary(f: [&Function; 2]) -> Vec<u128> {
             }
         }
     }
-    out.into_iter().take(4096).collect()
+    out
+}
+
+/// Numbers that the functions compare with or compute with, and their neighbours.
+pub fn dictionary(f: [&Function; 2]) -> Vec<u128> {
+    let near =
+        |(w, v): (u8, u128)| [v.wrapping_sub(1), v, v.wrapping_add(1), v.wrapping_neg(), !v].map(|d| d & mask(w));
+    let all: BTreeSet<u128> = numbers(f).into_iter().flat_map(near).collect();
+    all.into_iter().take(4096).collect()
+}
+
+/// Numbers that may be addresses of data: what a caller of the gate could look up for [`crate::Options::constants`].
+pub fn bases(f: [&Function; 2]) -> Vec<u64> {
+    let mut out: Vec<u64> = numbers(f).into_iter().filter_map(|(_, v)| u64::try_from(v).ok()).collect();
+    out.retain(|v| (0x100..1 << 48).contains(v));
+    out
 }
 
 struct Dice(u64);
@@ -641,7 +674,7 @@ pub fn input(seed: u64, n: u64, words: &[u128], aligned: bool) -> Input {
         regs.push(Val { loc: l, value });
     }
     let (fill, seed) = (d.next(), d.next());
-    Input { regs, memory: memory.into_iter().collect(), fill, calls: vec![], seed, undefined: [None, None] }
+    Input { regs, memory: memory.into_iter().collect(), fill, seed, ..Input::default() }
 }
 
 fn some_byte(d: &mut Dice, words: &[u128]) -> u8 {

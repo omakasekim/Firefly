@@ -40,7 +40,7 @@ fn bin(op: Op, a: Value, b: Value) -> Value {
 /// Orders the items so that a definition can point backwards: wide ones first, the original's first, registers
 /// before the frame.
 pub fn sort(items: &mut [(Side, Item)]) {
-    items.sort_by_key(|(s, i)| (u8::MAX - i.width(), *s, matches!(i, Item::Slot(..)), *i));
+    items.sort_by_key(|(s, i)| (u8::MAX - i.width(), *s, !matches!(i, Item::Loc(..)), *i));
 }
 
 impl Place {
@@ -215,14 +215,20 @@ impl Place {
         }
         for n in &live {
             let w = self.items[*n].1.width();
-            if matches!(w, 64 | 128) {
-                let half = w / 2;
+            for half in [8, 16, 32, 64].into_iter().filter(|h| *h < w) {
                 let low = || Box::new(Value::Extract(half - 1, 0, Box::new(item(*n))));
                 let all = |f: &dyn Fn(u128) -> bool| self.samples.iter().all(|s| f(s.values[*n]));
-                if all(&|x| x >> half == 0) {
+                let unsigned = all(&|x| x >> half == 0);
+                let signed = all(&|x| eval::signed(half, x & mask(half)) as u128 & mask(w) == x);
+                if unsigned {
                     push(Fact(CmpOp::Eq, item(*n), Value::Zext(w, low())));
-                } else if all(&|x| eval::signed(half, x & mask(half)) as u128 & mask(w) == x) {
+                }
+                // Both together say that the number is not negative.
+                if signed {
                     push(Fact(CmpOp::Eq, item(*n), Value::Sext(w, low())));
+                }
+                if unsigned || signed {
+                    break;
                 }
             }
         }
@@ -247,6 +253,10 @@ impl Place {
             }
             for k in numbers.iter().filter(|k| **k <= mask(w)).take(24) {
                 let k = *k;
+                // The ends of the ranges say nothing: every number is on the same side of them.
+                if k == mask(w) || k == 1 << (w - 1) || k == mask(w) >> 1 {
+                    continue;
+                }
                 let holds = |op: CmpOp, flip: bool| {
                     self.samples.iter().all(|s| {
                         let (x, y) = if flip { (k, s.values[*a]) } else { (s.values[*a], k) };

@@ -265,6 +265,11 @@ impl Terms {
                 _ => {}
             }
         }
+        if matches!(op, UDiv | URem | SDiv | SRem)
+            && let Some(t) = self.narrow_division(op, a, b)
+        {
+            return t;
+        }
         match op {
             // The constants of a sum are moved out, so that an address is a base and an offset.
             Add => {
@@ -334,6 +339,51 @@ impl Terms {
             _ => {}
         }
         self.push(Node::Bin(op, a, b), w, self.either(&[a, b]))
+    }
+
+    /// A division of extended values as an extended division, with the cases in which that is not the same. A
+    /// processor divides twice as many bits as the program asked for, and a solver cannot see through that.
+    fn narrow_division(&mut self, op: BinOp, a: T, b: T) -> Option<T> {
+        use BinOp::*;
+        let w = self.width(a);
+        let signed = matches!(op, SDiv | SRem);
+        // How many bits an operand really has.
+        let from = |t: &Terms, x: T| match t.node(x) {
+            Node::Zext(_, y) if !signed => Some(t.width(y)),
+            Node::Sext(_, y) if signed => Some(t.width(y)),
+            // Not negative, so one more bit makes it a signed number.
+            Node::Zext(_, y) if t.width(y) + 1 < w => Some(t.width(y) + 1),
+            Node::Const(_, v) if !signed => Some((128 - v.leading_zeros()).max(1) as u8),
+            Node::Const(_, v) => {
+                let v = eval::signed(w, v);
+                let used = 129 - if v < 0 { v.leading_ones() } else { v.leading_zeros() };
+                Some(used.min(w.into()) as u8)
+            }
+            _ => None,
+        };
+        let n = from(self, a)?.max(from(self, b)?).max(2);
+        if n >= w || (self.as_int(a).is_some() && self.as_int(b).is_some()) {
+            return None;
+        }
+        let (x, y) = (self.extract(n - 1, 0, a), self.extract(n - 1, 0, b));
+        let r = self.bin(op, x, y);
+        let r = if signed { self.sext(w, r) } else { self.zext(w, r) };
+        // By zero: all ones, which has more ones in the wider form. The signed division of the smallest number by
+        // -1 does not fit into the narrower form. The remainders are the same in every case.
+        let (odd, value) = match op {
+            UDiv => {
+                let zero = self.int(n, 0);
+                (self.eq(y, zero), mask(w))
+            }
+            SDiv => {
+                let (min, minus) = (self.int(n, 1 << (n - 1)), self.int(n, mask(n)));
+                let (p, q) = (self.eq(x, min), self.eq(y, minus));
+                (self.and(p, q), 1 << (n - 1))
+            }
+            _ => return Some(r),
+        };
+        let value = self.int(w, value);
+        Some(self.ite(odd, value, r))
     }
 
     /// `sp + k` with only its lowest bits, or without them, if the alignment of `sp` tells what they are.
@@ -418,6 +468,12 @@ impl Terms {
                 _ => {}
             }
         } else if w != MEM {
+            if let (Node::Ite(p, x, y), Node::Ite(q, u, v)) = (self.node(a), self.node(b))
+                && p == q
+            {
+                let (x, y) = (self.eq(x, u), self.eq(y, v));
+                return self.ite(p, x, y);
+            }
             let ((x, c), (y, d)) = (self.split(a), self.split(b));
             if x == y {
                 return self.bool(c == d);
@@ -478,6 +534,10 @@ impl Terms {
         match self.node(a) {
             Node::Const(_, v) => self.int(w, v),
             Node::Zext(_, x) => self.zext(w, x),
+            Node::Ite(c, x, y) if self.width(a) > 1 && (self.as_int(x).is_some() || self.as_int(y).is_some()) => {
+                let (x, y) = (self.zext(w, x), self.zext(w, y));
+                self.ite(c, x, y)
+            }
             _ => self.push(Node::Zext(w, a), w, self.tainted(a)),
         }
     }
@@ -525,7 +585,7 @@ impl Terms {
                 let x = self.extract(n - 1, lo, x);
                 return self.zext(to, x);
             }
-            Node::Ite(c, x, y) if self.as_int(x).is_some() && self.as_int(y).is_some() => {
+            Node::Ite(c, x, y) if self.as_int(x).is_some() || self.as_int(y).is_some() => {
                 let (x, y) = (self.extract(hi, lo, x), self.extract(hi, lo, y));
                 return self.ite(c, x, y);
             }
@@ -563,6 +623,19 @@ impl Terms {
                 }
             }
             _ => {}
+        }
+        // Upper bits that repeat the sign: what a processor makes before a signed division.
+        if let Node::Extract(h, l, x) = na
+            && l == wb
+            && self.extract(l - 1, 0, x) == b
+        {
+            return self.extract(h, 0, x);
+        }
+        if let Node::Bin(BinOp::AShr, x, k) = na
+            && x == b
+            && self.as_int(k).is_some_and(|k| k + 1 >= wb.into())
+        {
+            return self.sext(w, b);
         }
         // Concatenations hang to the right, so that bytes that belong together meet.
         if let Node::Concat(p, q) = na {

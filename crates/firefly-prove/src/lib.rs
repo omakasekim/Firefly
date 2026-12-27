@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 pub use certificate::Certificate;
 pub use concrete::{Input, Stop, Val};
+pub use proof::Constant;
 pub use solver::Solver;
 
 /// Why there is no verdict at all.
@@ -86,6 +87,8 @@ pub struct Options {
     pub stack_args: StackArgs,
     /// Callees that are known: how many bytes of arguments they take from the stack.
     pub callee_args: BTreeMap<u64, u32>,
+    /// Memory that never changes, with its bytes: jump tables and other read-only data. A proof that uses it says so.
+    pub constants: Vec<Constant>,
     /// How many times a loop runs in the bounded check that comes after a failed proof.
     pub unroll: u32,
     /// Formulas with more nodes are given up.
@@ -107,6 +110,7 @@ impl Default for Options {
             aligned_stack: true,
             stack_args: StackArgs::Compare,
             callee_args: BTreeMap::new(),
+            constants: vec![],
             unroll: 4,
             max_terms: 400_000,
             cancel: None,
@@ -133,6 +137,8 @@ pub enum Assumption {
     NoStackArgs(Vec<String>),
     /// The caller does not look at these registers after the return. The functions may differ in them.
     NotCompared(Vec<Loc>),
+    /// This memory (address and size) always holds the bytes that were given.
+    Constants(Vec<(u64, usize)>),
     /// Both functions have places that the lifter could not model (trap 255). Nothing is said of a run that reaches
     /// one.
     NoHoles,
@@ -158,6 +164,10 @@ impl fmt::Display for Assumption {
                 write!(f, "no arguments on the stack are taken by {}, although they differ there", c.join(", "))
             }
             Assumption::NotCompared(l) => write!(f, "the caller does not use {} after the return", list(l)),
+            Assumption::Constants(c) => {
+                let c: Vec<String> = c.iter().map(|(a, n)| format!("{a:#x} ({n} bytes)")).collect();
+                write!(f, "read-only memory has the bytes of the file at {}", c.join(", "))
+            }
             Assumption::NoHoles => f.write_str("no run reaches a place that the lifter could not model (trap 255)"),
             Assumption::Memory => f.write_str("no access to memory faults, and nothing else writes to it meanwhile"),
         }

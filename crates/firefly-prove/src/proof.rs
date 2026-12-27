@@ -15,13 +15,33 @@ pub enum Item {
     Loc(Loc),
     /// So many bytes of the frame, at this distance from the stack pointer at the entry.
     Slot(i64, u8),
+    /// So many bytes of memory at a pointer plus an offset. This is no place of its own: it says something about the
+    /// memory that both sides have.
+    At(Pointer, i32, u8),
+}
+
+/// Where a pointer is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Pointer {
+    Loc(Loc),
+    /// 8 bytes of the frame.
+    Slot(i64),
+}
+
+impl Pointer {
+    pub fn item(self) -> Item {
+        match self {
+            Pointer::Loc(l) => Item::Loc(l),
+            Pointer::Slot(off) => Item::Slot(off, 8),
+        }
+    }
 }
 
 impl Item {
     pub fn width(self) -> Width {
         match self {
             Item::Loc(l) => l.width(),
-            Item::Slot(_, n) => n * 8,
+            Item::Slot(_, n) | Item::At(_, _, n) => n * 8,
         }
     }
 }
@@ -32,6 +52,7 @@ impl fmt::Display for Item {
             Item::Loc(l) => write!(f, "{l}"),
             Item::Slot(off, n) if *off < 0 => write!(f, "mem{}[sp - {:#x}]", u16::from(*n) * 8, off.unsigned_abs()),
             Item::Slot(off, n) => write!(f, "mem{}[sp + {off:#x}]", u16::from(*n) * 8),
+            Item::At(p, off, n) => write!(f, "mem{}[{} + {off}]", u16::from(*n) * 8, p.item()),
         }
     }
 }
@@ -226,6 +247,19 @@ pub struct Cut {
 /// The place of a havoc statement: node of the cover, index of the statement.
 pub type Site = (usize, usize);
 
+/// Memory that always holds the same bytes, such as the jump tables of a program.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Constant {
+    pub addr: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl Constant {
+    pub fn holds(&self, a: u64) -> bool {
+        a.wrapping_sub(self.addr) < self.bytes.len() as u64
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proof {
     pub memory: Memory,
@@ -243,6 +277,8 @@ pub struct Proof {
     pub outputs: Vec<Loc>,
     /// Questions for which the solver needs the normal form of [`crate::mba`]: number of the cut and of the question.
     pub normal: Vec<(usize, usize)>,
+    /// Assumed to be in memory whenever it is read.
+    pub constants: Vec<Constant>,
     /// Bytes of the frame that a side writes at constant distances.
     pub written: [Vec<(i64, u8)>; 2],
 }

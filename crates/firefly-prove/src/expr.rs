@@ -209,6 +209,16 @@ mod tests {
         assert_eq!(same("(rax * rax) & 3 != 2:64", "1", 1), Answer::Same);
         assert_eq!(same("7 * rcx * rcx - 1 == rax * rax", "0", 1), Answer::Same);
         assert_eq!(same("mem32[rax + 4]", "mem64[rax][63:32]", 32), Answer::Same);
+        // The fault condition of a division, unsigned and signed.
+        let q = "cat(0:32, rax[31:0]) /u zx64(rcx[31:0])";
+        let ok = format!("({q}) == zx64(({q})[31:0])");
+        assert_eq!(same(&ok, "rcx[31:0] != 0", 1), Answer::Same);
+        let q = "cat((sx64(rax[31:0]))[63:32], rax[31:0]) /s sx64(rcx[31:0])";
+        let ok = format!("(rcx[31:0] != 0) & (({q}) == sx64(({q})[31:0]))");
+        assert_eq!(
+            same(&ok, "(rcx[31:0] != 0) & ~((rax[31:0] == 0x80000000) & (rcx[31:0] == 0xffffffff))", 1),
+            Answer::Same
+        );
         let Answer::Different(v) = same("rax + 5", "rax | 5", 64) else { panic!() };
         let mut st = State::default();
         v.iter().for_each(|v| st.set(v.loc, v.value));

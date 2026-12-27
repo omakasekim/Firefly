@@ -167,6 +167,8 @@ pub struct Kernel<'a> {
     written: [BTreeSet<i64>; 2],
     cuts: [BTreeSet<usize>; 2],
     normal: Normal,
+    /// Which of [`Proof::constants`] were used.
+    pub constants: BTreeSet<usize>,
 }
 
 const WINDOW: i64 = STACK as i64;
@@ -282,7 +284,7 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
                     match e {
                         Edge::Never => break,
                         Edge::To(m) if ok(m) => break,
-                        Edge::By(i, cases, rest) if cases.iter().all(|c| ok(&c.to)) => {
+                        Edge::By(i, cases, rest) if !matches!(i, Item::At(..)) && cases.iter().all(|c| ok(&c.to)) => {
                             check_item(*i)?;
                             e = rest;
                         }
@@ -291,6 +293,9 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
                 }
             }
         }
+    }
+    if p.constants.iter().any(|c| c.bytes.is_empty() || c.bytes.len() > 1 << 16) {
+        return bad("constant memory is empty or too large".into());
     }
     if p.cuts.first().is_none_or(|c| c.at != [0, 0]) {
         return bad("the first cut is not the entry".into());
@@ -332,6 +337,12 @@ fn check_item(i: Item) -> Result<(), Refusal> {
     match i {
         Item::Slot(off, n) if !matches!(n, 1..=16) || !in_frame(off) || off + i64::from(n) > 0 => {
             Err(Refusal::Shape(format!("{i} is not in the frame")))
+        }
+        Item::At(p, _, n) => {
+            if !matches!(n, 1 | 2 | 4 | 8 | 16) || p.item().width() != 64 {
+                return Err(Refusal::Shape(format!("{i} is not a place in memory")));
+            }
+            check_item(p.item())
         }
         _ => Ok(()),
     }
@@ -394,6 +405,7 @@ impl<'a> Kernel<'a> {
             written,
             cuts,
             normal: Normal::new(),
+            constants: BTreeSet::new(),
         };
         for (a, b) in &proof.havoc {
             let w = site(f[0], proof, 0, *a).unwrap_or(1);
@@ -449,6 +461,7 @@ impl<'a> Kernel<'a> {
             State { locs, slots: BTreeMap::new(), mem, frame_tainted: r.frame_tainted[i(s)], lost: None }
         });
         let mut known: HashMap<(Side, Item), T> = HashMap::new();
+        let mut places = vec![];
         for d in &r.defs {
             let v = match &d.is {
                 Some(v) => self.value(v, &known),
@@ -467,7 +480,15 @@ impl<'a> Kernel<'a> {
                     st.frame_tainted |= self.t.tainted(v);
                     self.put_slot(st, off, n, v);
                 }
+                Item::At(..) => places.push((d.side, d.item, v)),
             }
+        }
+        // Only now memory and the pointers are complete. For a place without a definition the variable is new, so
+        // this only gives it its meaning; a definition was shown on the way here.
+        let mut given: Vec<T> = vec![];
+        for (side, item, v) in places {
+            let is = self.item(side, &states[i(side)], item);
+            given.push(self.t.eq(v, is));
         }
         let facts = r
             .facts
@@ -476,8 +497,9 @@ impl<'a> Kernel<'a> {
                 let (a, b) = (self.value(&f.1, &known), self.value(&f.2, &known));
                 self.t.cmp(f.0, a, b)
             })
-            .collect();
-        (states, facts)
+            .collect::<Vec<T>>();
+        given.extend(facts);
+        (states, given)
     }
 
     /// Writes bytes of the frame, whatever the memory model.
@@ -564,6 +586,11 @@ impl<'a> Kernel<'a> {
                 let a = self.t.add_int(sp, off as u64 as u128);
                 self.t.load(st.mem, a, n, st.frame_tainted)
             }
+            Item::At(p, off, n) => {
+                let a = self.item(side, st, p.item());
+                let a = self.t.add_int(a, i64::from(off) as u64 as u128);
+                self.t.load(st.mem, a, n, st.frame_tainted)
+            }
         }
     }
 
@@ -636,6 +663,47 @@ impl<'a> Kernel<'a> {
     }
 
     fn load(&mut self, side: Side, st: &State, a: T, n: u8, guard: T) -> Result<T, Refusal> {
+        let v = self.load_any(side, st, a, n, guard)?;
+        // An address that is a constant in read-only memory plus something is one of a table. If it stays in the
+        // table, what is loaded is known.
+        let (base, at) = self.t.split(a);
+        let at = at as u64;
+        let proof = self.proof;
+        let Some((k, c)) = proof.constants.iter().enumerate().find(|c| c.1.holds(at)) else { return Ok(v) };
+        if self.t.tainted(a) || self.t.is_false(guard) {
+            return Ok(v);
+        }
+        if self.constants.insert(k) {
+            // What never changes is not on the stack.
+            let ends = [c.addr, c.addr.wrapping_add(c.bytes.len() as u64 - 1)];
+            for e in ends {
+                let e = self.t.int(64, e.into());
+                let sp = self.t.sp();
+                let d = self.t.bin(BinOp::Sub, e, sp);
+                let d = self.t.add_int(d, STACK.into());
+                let size = self.t.int(64, STACK.into());
+                let out = self.t.cmp(CmpOp::Ule, size, d);
+                self.assumed.push(out);
+            }
+        }
+        let word = |o: usize| {
+            let b = c.bytes.get(o..o + usize::from(n))?;
+            Some(b.iter().rev().fold(0u128, |v, b| v << 8 | u128::from(*b)))
+        };
+        if base.is_none() {
+            return Ok(word((at - c.addr) as usize).map_or(v, |w| self.t.int(n * 8, w)));
+        }
+        let mut r = v;
+        for o in 0..c.bytes.len() {
+            let Some(w) = word(o) else { break };
+            let place = self.t.int(64, c.addr.wrapping_add(o as u64).into());
+            let (is, w) = (self.t.eq(a, place), self.t.int(n * 8, w));
+            r = self.t.ite(is, w, r);
+        }
+        Ok(r)
+    }
+
+    fn load_any(&mut self, side: Side, st: &State, a: T, n: u8, guard: T) -> Result<T, Refusal> {
         if self.t.is_false(guard) {
             // Not executed.
             return Ok(self.t.int(n * 8, 0));
@@ -819,6 +887,8 @@ impl<'a> Kernel<'a> {
                                     st.locs.insert(l, k);
                                 }
                                 Item::Slot(off, n) => self.put_slot(&mut st, off, n, k),
+                                // `check_shape` has refused it.
+                                Item::At(..) => {}
                             }
                             out.push((Some(c.to), g, st));
                         }

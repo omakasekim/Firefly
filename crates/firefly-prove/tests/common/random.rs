@@ -65,7 +65,23 @@ impl Rng {
         }
         let d = deep - 1;
         let any = self.width();
-        match self.below(12) {
+        match self.below(13) {
+            // A division of extended values, as processors make it.
+            12 if any < w => {
+                use BinOp::*;
+                let op = self.one(&[UDiv, URem, SDiv, SRem]);
+                let mut side = || {
+                    let a = if self.below(4) == 0 {
+                        Expr::Const(any, self.number(any))
+                    } else {
+                        self.expr(any, d.min(1), memory)
+                    };
+                    if self.below(2) == 0 { Expr::zext(w, a) } else { Expr::sext(w, a) }
+                };
+                let e = Expr::bin(op, side(), side());
+                let low = Expr::extract(any - 1, 0, e.clone());
+                if w > 1 && self.below(3) == 0 { Expr::zext(w, low) } else { e }
+            }
             0 => Expr::Const(w, self.number(w)),
             1 => Expr::un(self.one(&[UnOp::Not, UnOp::Neg]), self.expr(w, d, memory)),
             2 if w == 1 => {

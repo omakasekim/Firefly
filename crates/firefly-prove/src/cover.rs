@@ -92,6 +92,7 @@ impl Env {
         match i {
             Item::Loc(l) => self.locs.get(&l).cloned().unwrap_or(Known::Any),
             Item::Slot(off, n) => self.load(off, n),
+            Item::At(..) => Known::Any,
         }
     }
 
@@ -99,6 +100,7 @@ impl Env {
         match i {
             Item::Loc(l) => self.set(l, v),
             Item::Slot(off, n) => self.store(off, n, v),
+            Item::At(..) => {}
         }
     }
 
@@ -504,6 +506,8 @@ pub struct Facts {
     /// Items that are compared somewhere, and the numbers they are compared with.
     pub compared: BTreeSet<Item>,
     pub numbers: BTreeSet<u128>,
+    /// The sizes of loads, and the constant offsets in their addresses.
+    pub loads: BTreeSet<(u8, i32)>,
 }
 
 const NODES: usize = 3000;
@@ -514,6 +518,10 @@ pub fn facts(f: &Function) -> Option<Facts> {
     let (plain, envs) = explore(f, &[], NODES.max(f.blocks.len() * 2 + 2))?;
     let next = successors(&plain);
     let (inside, _) = cyclic(&next, &BTreeSet::new());
+    let mut before: Vec<Vec<usize>> = vec![vec![]; next.len()];
+    for (n, to) in next.iter().enumerate() {
+        to.iter().for_each(|t| before[*t].push(n));
+    }
     // What decides a branch inside of a loop, directly or through copies in earlier blocks of the loop.
     let mut deciding: BTreeSet<Item> = BTreeSet::new();
     let mut state: BTreeSet<Item> = BTreeSet::new();
@@ -526,7 +534,29 @@ pub fn facts(f: &Function) -> Option<Facts> {
             Term::Switch(c, ..) => c,
             _ => continue,
         };
-        let items = sources(f, b, env, cond);
+        // A flag may have been set in an earlier block.
+        let mut items = BTreeSet::new();
+        let mut seen: BTreeSet<(usize, Item)> = BTreeSet::new();
+        let mut from: BTreeSet<usize> = [b].into();
+        let mut work: Vec<(usize, Item)> = sources(f, b, env, cond).into_iter().map(|i| (n, i)).collect();
+        while let Some((at, i)) = work.pop() {
+            if !seen.insert((at, i)) || seen.len() > 200 {
+                continue;
+            }
+            if i.width() > 1 {
+                items.insert(i);
+            }
+            match i {
+                Item::Loc(l) if l.width() == 1 || matches!(l, Loc::Tmp(..)) => {
+                    for p in &before[at] {
+                        from.insert(plain.nodes[*p].block);
+                        let more = sources(f, plain.nodes[*p].block, &envs[*p], &Expr::Loc(l));
+                        work.extend(more.into_iter().map(|i| (*p, i)));
+                    }
+                }
+                _ => {}
+            }
+        }
         compared.extend(items.iter().copied());
         if inside.contains(&n) {
             for i in items {
@@ -548,7 +578,7 @@ pub fn facts(f: &Function) -> Option<Facts> {
             });
         };
         see(cond);
-        for s in &f.blocks[b].stmts {
+        for s in from.iter().flat_map(|b| &f.blocks[*b].stmts) {
             if let Stmt::Set(_, e) = s {
                 see(e);
             }
@@ -556,6 +586,7 @@ pub fn facts(f: &Function) -> Option<Facts> {
     }
     deciding.retain(|i| i.width() > 1);
     let mut finer: Vec<Cover> = vec![];
+    let single = deciding.clone();
     for keys in [state, deciding] {
         let keys: Vec<Item> = keys.into_iter().collect();
         if keys.is_empty() || keys.len() > 24 {
@@ -568,8 +599,49 @@ pub fn facts(f: &Function) -> Option<Facts> {
             finer.push(c);
         }
     }
+    // A counter with a bound next to one without: only the first can be told apart.
+    let mut keys: Vec<Item> = vec![];
+    let mut best: Option<Cover> = None;
+    for i in single.into_iter().take(24) {
+        keys.push(i);
+        match explore(f, &keys, COPIES) {
+            Some((c, _)) if c != plain => best = Some(c),
+            _ => {
+                keys.pop();
+            }
+        }
+    }
+    finer.extend(best.filter(|c| !finer.contains(c)));
     let (live, written, pieces) = liveness(f, &plain, &envs);
-    Some(Facts { plain, finer, live, written, pieces, compared, numbers })
+    let loads = loads(f);
+    Some(Facts { plain, finer, live, written, pieces, compared, numbers, loads })
+}
+
+fn loads(f: &Function) -> BTreeSet<(u8, i32)> {
+    let mut out = BTreeSet::new();
+    let mut see = |e: &Expr| {
+        e.visit(&mut |e| {
+            if let Expr::Load(n, a) = e {
+                let off = match &**a {
+                    Expr::Bin(BinOp::Add, _, b) => match &**b {
+                        Expr::Const(_, v) => i32::try_from(*v as u64 as i64).unwrap_or(0),
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                // A pointer is often one element before or after the one that was loaded.
+                for d in [0, 1, -1, i32::from(*n), -i32::from(*n)] {
+                    out.insert((*n, off.saturating_add(d)));
+                }
+            }
+        });
+    };
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        if let Stmt::Set(_, e) | Stmt::Store { value: e, .. } = s {
+            see(e);
+        }
+    }
+    out
 }
 
 /// The accesses of an expression to constant places of the frame, and the locations in it.
@@ -724,7 +796,7 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env]) -> Frame {
         .flat_map(|(o, n)| pieces(*o, *n))
         .filter_map(|i| match i {
             Item::Slot(o, n) => Some((o, n)),
-            Item::Loc(_) => None,
+            Item::Loc(_) | Item::At(..) => None,
         })
         .collect();
     (live, written.into_iter().filter(|(o, _)| frame(*o)).collect(), all)
