@@ -22,7 +22,7 @@ pub use emit::{common_dominator, dominators};
 use firefly_ir::{Expr, Flag, Function, Loc, Seg, Stmt, Term, UnOp};
 use graph::{Graph, V};
 pub use ssa::order;
-pub use tidy::{live_temporaries, loops, put};
+pub use tidy::{live_temporaries, loops, put, reads, sweep};
 
 /// Answers whether a condition is the same in every state. It may say that it does not know.
 pub trait Oracle {

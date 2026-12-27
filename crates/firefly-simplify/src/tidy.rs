@@ -40,6 +40,8 @@ pub fn tidy(f: &mut Function) {
     skip_empty(f);
     join(f);
     loops_end(f);
+    leave(f);
+    coalesce(f);
     skip_empty(f);
     join(f);
     arrange(f);
@@ -100,7 +102,8 @@ fn join(f: &mut Function) {
 }
 
 /// Puts the assignments on the way back of a loop before the test, if the test can be made on the new values
-/// and the other way does not need the old ones: `t = t + 1; if t < n goto loop`.
+/// and the other way does not need the old ones: `t = t + 1; if t < n goto loop`. Nothing is read from memory
+/// earlier than the original does: the test may be there to keep it from an address that is not valid.
 fn loops_end(f: &mut Function) {
     let entries = entries(f);
     let live = live_temporaries(f);
@@ -116,7 +119,7 @@ fn loops_end(f: &mut Function) {
             for s in &block.stmts {
                 match s {
                     // Each on the old values, so that they mean the same in the test.
-                    Stmt::Set(l @ Loc::Tmp(..), e) if !live[other].contains(l) && !reads_any(e, &sets) => {
+                    Stmt::Set(l @ Loc::Tmp(..), e) if !live[other].contains(l) && !reads_any(e, &sets) && !loads(e) => {
                         sets.push((*l, e.clone()));
                     }
                     _ => break,
@@ -133,6 +136,127 @@ fn loops_end(f: &mut Function) {
             }
         }
     }
+}
+
+/// What a loop sets in every round and only what follows the loop reads is set on the way out.
+fn leave(f: &mut Function) {
+    let loops = loops(f);
+    let live = live_temporaries(f);
+    for b in 0..loops.len() {
+        let Some(Term::If(c, x, y)) = f.blocks[b].term.clone() else { continue };
+        for (out, other) in [(x, y), (y, x)] {
+            // Not the same when a loop is left for the head of another one: that is outside too.
+            if out == other || out >= loops.len() || loops[b].is_subset(&loops[out]) {
+                continue;
+            }
+            let mut stay: Vec<Stmt> = Vec::new();
+            let mut go: Vec<Stmt> = Vec::new();
+            for s in std::mem::take(&mut f.blocks[b].stmts).into_iter().rev() {
+                let free = match &s {
+                    Stmt::Set(l @ Loc::Tmp(..), e) => {
+                        !live[other].contains(l)
+                            && !reads(&c, *l)
+                            && stay.iter().all(|t| {
+                                let clash = match t {
+                                    Stmt::Set(m, _) | Stmt::Havoc(m) => m == l || reads(e, *m),
+                                    Stmt::Store { .. } => loads(e),
+                                };
+                                !clash && read_by(t).iter().all(|r| !reads(r, *l))
+                            })
+                    }
+                    _ => false,
+                };
+                if free { go.push(s) } else { stay.push(s) }
+            }
+            stay.reverse();
+            go.reverse();
+            f.blocks[b].stmts = stay;
+            if go.is_empty() {
+                continue;
+            }
+            let new = f.blocks.len();
+            f.blocks.push(firefly_ir::Block { addr: None, stmts: go, term: Some(Term::Goto(out)) });
+            if let Some(Term::If(_, p, q)) = &mut f.blocks[b].term {
+                *(if *p == out { p } else { q }) = new;
+            }
+        }
+    }
+}
+
+/// Two temporaries of which one is copied to the other become one, if they never hold different values that are
+/// both still needed.
+fn coalesce(f: &mut Function) {
+    let live = live_temporaries(f);
+    // More than this is no function that anybody reads.
+    if live.iter().map(HashSet::len).sum::<usize>() > 200_000 {
+        return;
+    }
+    let mut apart: HashMap<Loc, HashSet<Loc>> = HashMap::new();
+    let mut copies: Vec<(Loc, Loc)> = Vec::new();
+    for b in &f.blocks {
+        let mut now: HashSet<Loc> = b.term.iter().flat_map(Term::targets).flat_map(|t| live[t].clone()).collect();
+        let add = |e: &Expr, now: &mut HashSet<Loc>| {
+            e.visit(&mut |e| {
+                if let Expr::Loc(l @ Loc::Tmp(..)) = e {
+                    now.insert(*l);
+                }
+            });
+        };
+        if let Some(e) = b.term.as_ref().and_then(read_at_end) {
+            add(e, &mut now);
+        }
+        for s in b.stmts.iter().rev() {
+            if let Stmt::Set(l @ Loc::Tmp(..), _) | Stmt::Havoc(l @ Loc::Tmp(..)) = s {
+                let from = match s {
+                    Stmt::Set(_, Expr::Loc(from @ Loc::Tmp(..))) => Some(*from),
+                    _ => None,
+                };
+                copies.extend(from.map(|from| (*l, from)));
+                now.remove(l);
+                for other in now.iter().filter(|o| Some(**o) != from) {
+                    apart.entry(*l).or_default().insert(*other);
+                    apart.entry(*other).or_default().insert(*l);
+                }
+            }
+            read_by(s).into_iter().for_each(|e| add(e, &mut now));
+        }
+    }
+    // One that is read before it is set holds 0, and has to keep that to itself.
+    let zero = live.first().cloned().unwrap_or_default();
+    let mut to: HashMap<Loc, Loc> = HashMap::new();
+    let find = |to: &HashMap<Loc, Loc>, mut l: Loc| {
+        while let Some(n) = to.get(&l) {
+            l = *n;
+        }
+        l
+    };
+    for (a, b) in copies {
+        let (a, b) = (find(&to, a), find(&to, b));
+        if a == b || zero.contains(&a) || zero.contains(&b) || apart.get(&a).is_some_and(|x| x.contains(&b)) {
+            continue;
+        }
+        for n in apart.remove(&a).unwrap_or_default() {
+            if let Some(x) = apart.get_mut(&n) {
+                x.remove(&a);
+                x.insert(b);
+            }
+            apart.entry(b).or_default().insert(n);
+        }
+        to.insert(a, b);
+    }
+    if to.is_empty() {
+        return;
+    }
+    rename_all(f, &mut |l| find(&to, l));
+    for b in &mut f.blocks {
+        b.stmts.retain(|s| !matches!(s, Stmt::Set(l, Expr::Loc(m)) if l == m));
+    }
+}
+
+fn loads(e: &Expr) -> bool {
+    let mut yes = false;
+    e.visit(&mut |e| yes |= matches!(e, Expr::Load(..)));
+    yes
 }
 
 fn reads_any(e: &Expr, sets: &[(Loc, Expr)]) -> bool {
@@ -213,6 +337,83 @@ pub fn live_temporaries(f: &Function) -> Vec<HashSet<Loc>> {
     live
 }
 
+/// Leaves out what is set and never read, and nothing else. `None`: there is no such thing.
+pub fn sweep(f: &Function) -> Option<Function> {
+    let mut g = f.clone();
+    let volatile = |l: &Loc| match l {
+        Loc::Reg(r) => ![0, 2].contains(r) && !f.abi.preserved().contains(r) && *r != firefly_ir::RSP,
+        Loc::Xmm(n) => *n != 0 && (f.abi == firefly_ir::Abi::SysV || !(6..16).contains(n)),
+        Loc::Flag(_) | Loc::Tmp(..) => true,
+        Loc::Base(_) => false,
+    };
+    // Named by what is not needed: all of the machine counts unless it is known not to.
+    let mut set: HashSet<Loc> = HashSet::new();
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        if let Stmt::Set(l, _) | Stmt::Havoc(l) = s {
+            set.insert(*l);
+        }
+    }
+    let after = |b: &firefly_ir::Block, live: &[HashSet<Loc>]| -> HashSet<Loc> {
+        let mut now: HashSet<Loc> = match &b.term {
+            Some(Term::Ret(_)) => set.iter().filter(|l| !volatile(l)).copied().collect(),
+            // A callee may read any register, and what it leaves alone may be read after it.
+            Some(Term::Call(..)) => set.iter().filter(|l| matches!(l, Loc::Reg(_) | Loc::Xmm(_))).copied().collect(),
+            _ => HashSet::new(),
+        };
+        now.extend(b.term.iter().flat_map(Term::targets).flat_map(|t| live[t].iter().copied()));
+        now
+    };
+    let add = |e: &Expr, now: &mut HashSet<Loc>| {
+        e.visit(&mut |e| {
+            if let Expr::Loc(l) = e {
+                now.insert(*l);
+            }
+        });
+    };
+    // Goes backward through a block. A statement that is not needed reads nothing.
+    let back = |b: &firefly_ir::Block, live: &[HashSet<Loc>], keep: &mut dyn FnMut(usize, bool)| {
+        let mut now = after(b, live);
+        if let Some(e) = b.term.as_ref().and_then(read_at_end) {
+            add(e, &mut now);
+        }
+        for (n, s) in b.stmts.iter().enumerate().rev() {
+            if let Stmt::Set(l, _) | Stmt::Havoc(l) = s {
+                let needed = now.remove(l);
+                keep(n, needed);
+                if !needed {
+                    continue;
+                }
+            }
+            read_by(s).into_iter().for_each(|e| add(e, &mut now));
+        }
+        now
+    };
+    let mut live: Vec<HashSet<Loc>> = vec![HashSet::new(); f.blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..f.blocks.len()).rev() {
+            let now = back(&f.blocks[b], &live, &mut |_, _| {});
+            if now != live[b] {
+                live[b] = now;
+                changed = true;
+            }
+        }
+    }
+    let mut any = false;
+    for (b, new) in g.blocks.iter_mut().enumerate() {
+        let mut keep = vec![true; new.stmts.len()];
+        back(&f.blocks[b], &live, &mut |n, needed| keep[n] = needed);
+        any |= keep.contains(&false);
+        let mut k = keep.into_iter();
+        new.stmts.retain(|_| k.next() == Some(true));
+    }
+    any.then(|| {
+        number(&mut g);
+        g
+    })
+}
+
 /// For each block the first blocks of the loops it lies in.
 pub fn loops(f: &Function) -> Vec<HashSet<usize>> {
     let n = f.blocks.len();
@@ -270,22 +471,26 @@ fn number(f: &mut Function) {
         }
         l => l,
     };
+    rename_all(f, &mut name);
+}
+
+fn rename_all(f: &mut Function, name: &mut impl FnMut(Loc) -> Loc) {
     for b in &mut f.blocks {
         for s in &mut b.stmts {
             match s {
                 Stmt::Set(l, e) => {
-                    *e = rename(e, &mut name);
+                    *e = rename(e, name);
                     *l = name(*l);
                 }
                 Stmt::Store { addr, value, .. } => {
-                    *addr = rename(addr, &mut name);
-                    *value = rename(value, &mut name);
+                    *addr = rename(addr, name);
+                    *value = rename(value, name);
                 }
                 Stmt::Havoc(l) => *l = name(*l),
             }
         }
         if let Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e)) = &mut b.term {
-            *e = rename(e, &mut name);
+            *e = rename(e, name);
         }
     }
 }

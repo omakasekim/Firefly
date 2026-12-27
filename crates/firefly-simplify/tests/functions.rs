@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use firefly_ir::interp::{End, State, World, mix, run};
 use firefly_ir::text::parse;
 use firefly_ir::{Abi, Function, Loc, RSP};
-use firefly_simplify::{Nobody, Options, Outcome, Pattern, simplify, size};
+use firefly_simplify::{Nobody, Options, Outcome, Pattern, simplify, size, sweep};
 
 /// What a caller and the functions called can see.
 #[derive(Debug, PartialEq, Eq)]
@@ -333,6 +333,9 @@ fn random_functions() {
         let mut f = function(&m.function());
         // rbp keeps the rsp of the entry; the test gives it that value.
         f.blocks[0].stmts.insert(0, firefly_ir::Stmt::Set(Loc::Reg(5), firefly_ir::Expr::reg(RSP)));
+        if let Some(g) = sweep(&f) {
+            same(&f, &g);
+        }
         let options = Options { keep_stack_arguments: n % 2 == 0, ..Options::default() };
         let Some(o) = simplify(&f, &options, &mut Nobody) else { continue };
         same(&f, &o.function);
@@ -375,4 +378,16 @@ fn the_way_to_a_branch_is_told() {
     assert!(s.0.contains(&("rdi <u 5".into(), "rdi + rsi * rdi != 0x4d".into())), "{:?}", s.0);
     assert!(o.patterns.contains(&Pattern::OpaquePredicate));
     assert_eq!(size(&o.function).blocks, 1);
+}
+
+#[test]
+fn a_test_before_a_load_stays_before_it() {
+    let f = function(
+        "bb0: t0:32 = 0xffffffff if rdi <u 6 goto bb1 else bb2
+         bb1: t0:32 = mem32[(rdi << 2) + 0x890] goto bb2
+         bb2: rax = zx64(t0:32) rsp = rsp + 8 ret mem64[rsp - 8]",
+    );
+    let g = simplify(&f, &Options::default(), &mut Nobody).map_or(f, |o| o.function);
+    let first = g.blocks[0].stmts.iter().map(ToString::to_string).collect::<String>();
+    assert!(!first.contains("mem32"), "{g}");
 }

@@ -1,8 +1,8 @@
 //! A function as C-like text, for reading. It is not meant for a compiler: `u32` and `i32` are numbers of 32 bits
 //! without and with a sign, and arithmetic wraps around.
 //!
-//! The text is made from the checked form of a function and shows all it does, but for the bookkeeping of the
-//! stack pointer. It has no part in any check.
+//! The text is made from the checked form of a function and shows all it does. Only the changes of the stack
+//! pointer are left out where nothing is read or written by way of it. It has no part in any check.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
@@ -99,8 +99,12 @@ struct Writer<'a> {
     done: HashSet<usize>,
     labels: BTreeSet<usize>,
     arguments: usize,
+    /// Whether something is read or written by way of rsp, so that its changes matter.
+    stack: bool,
 }
 
+/// How a line begins behind which control does not go on.
+const LEAVES: [&str; 5] = ["return", "break;", "continue;", "goto ", "__builtin_trap"];
 const MARK: &str = "\u{1}";
 
 /// The function as text.
@@ -140,6 +144,7 @@ pub fn pseudo_c(f: &Function, names: &Names) -> String {
         done: HashSet::new(),
         labels: BTreeSet::new(),
         arguments: arguments(f),
+        stack: uses_stack(f),
     };
     let mut head = w.head();
     w.tree(0, None);
@@ -370,7 +375,14 @@ impl Writer<'_> {
                 let two = self.aside(|w| w.way(b, *y, next));
                 self.indent -= 1;
                 let empty = |t: &str| t.lines().all(|l| l.trim_start().starts_with(MARK));
-                let (one, two, not) = if empty(&one) { (two, one, true) } else { (one, two, false) };
+                let leaves = |t: &str| {
+                    let mut l = t.lines().filter(|l| !l.trim_start().starts_with(MARK));
+                    let first = l.next().unwrap_or("").trim_start();
+                    l.next().is_none() && LEAVES.iter().any(|x| first.starts_with(x))
+                };
+                // A way that only leaves comes first: the other one needs no indentation then.
+                let turn = empty(&one) || (!empty(&two) && leaves(&two) && !leaves(&one));
+                let (one, two, not) = if turn { (two, one, true) } else { (one, two, false) };
                 if empty(&one) {
                     return;
                 }
@@ -382,8 +394,7 @@ impl Writer<'_> {
                     return;
                 }
                 let last = one.lines().last().unwrap_or("").trim();
-                let leaves = ["return", "break;", "continue;", "goto ", "__builtin_trap"];
-                if leaves.iter().any(|l| last.starts_with(l)) {
+                if LEAVES.iter().any(|l| last.starts_with(l)) {
                     self.line("}");
                     // One step to the left: it is no branch any more.
                     for l in two.lines() {
@@ -422,12 +433,8 @@ impl Writer<'_> {
             }
             Some(Term::Ret(e)) => {
                 self.odd_return(b, e);
-                let value = f.blocks[b].stmts.iter().rev().find_map(|s| match s {
-                    Stmt::Set(Loc::Reg(0), e) => Some(e),
-                    _ => None,
-                });
-                let text = match value {
-                    Some(e) => format!("return {};", self.expr(e, 0)),
+                let text = match self.at_end(b, 0) {
+                    Some((_, e)) => format!("return {};", self.expr(e, 0)),
                     None if self.returns_value() => "return rax;".into(),
                     None => "return;".into(),
                 };
@@ -456,8 +463,7 @@ impl Writer<'_> {
         let text = self.aside(|w| w.way(b, t, None));
         self.out += &text;
         let last = text.lines().last().unwrap_or("").trim().to_owned();
-        let leaves = ["return", "break;", "continue;", "goto ", "__builtin_trap"];
-        if next.is_some() && !leaves.iter().any(|l| last.starts_with(l)) {
+        if next.is_some() && !LEAVES.iter().any(|l| last.starts_with(l)) {
             self.line("break;");
         }
         self.indent -= 1;
@@ -470,17 +476,20 @@ impl Writer<'_> {
         let block = &f.blocks[b];
         let ret = matches!(block.term, Some(Term::Ret(_)));
         let call = matches!(block.term, Some(Term::Call(..)));
-        for s in &block.stmts {
+        for (n, s) in block.stmts.iter().enumerate() {
             match s {
-                Stmt::Set(Loc::Reg(RSP), e) if is_stack(e) => {}
+                Stmt::Set(Loc::Reg(RSP), e) if is_stack(e) && !self.stack => {}
                 // Written at the return, or as arguments.
-                Stmt::Set(Loc::Reg(0), _) if ret => {}
-                Stmt::Set(l @ Loc::Reg(r), e) if ret => {
+                Stmt::Set(Loc::Reg(0), _) if ret && self.at_end(b, 0).is_some_and(|x| x.0 == n) => {}
+                Stmt::Set(l @ Loc::Reg(r), e) if ret && self.at_end(b, *r).is_some_and(|x| x.0 == n) => {
                     let e = self.expr(e, 0);
                     let what = if *r == 2 { "left in" } else { "changed for the caller:" };
                     self.line(&format!("/* {what} {l} = {e} */"));
                 }
-                Stmt::Set(Loc::Reg(r), _) if call && self.f.abi.args().contains(r) => {}
+                Stmt::Set(Loc::Reg(r), _)
+                    if call
+                        && self.f.abi.args().iter().take(self.given(b)).any(|a| a == r)
+                        && self.at_end(b, *r).is_some_and(|x| x.0 == n) => {}
                 Stmt::Set(l, e) => {
                     let (l, e) = (self.loc(*l), self.expr(e, 0));
                     self.line(&format!("{l} = {e};"));
@@ -495,6 +504,36 @@ impl Writer<'_> {
                 }
             }
         }
+    }
+
+    /// The last value that a block gives a register, if it can as well be written where the block ends: nothing
+    /// in between reads the register or changes what the value is made of.
+    fn at_end(&self, b: usize, r: u8) -> Option<(usize, &Expr)> {
+        let stmts = &self.f.blocks[b].stmts;
+        let l = Loc::Reg(r);
+        let n = stmts.iter().rposition(|s| matches!(s, Stmt::Set(m, _) | Stmt::Havoc(m) if *m == l))?;
+        let Stmt::Set(_, e) = &stmts[n] else { return None };
+        let reads = firefly_simplify::reads;
+        let mut loads = false;
+        e.visit(&mut |e| loads |= matches!(e, Expr::Load(..)));
+        let free = |s: &Stmt| match s {
+            Stmt::Set(m, x) => !reads(e, *m) && !reads(x, l),
+            Stmt::Havoc(m) => !reads(e, *m),
+            Stmt::Store { addr, value, .. } => !loads && !reads(addr, l) && !reads(value, l),
+        };
+        stmts[n + 1..].iter().all(free).then_some((n, e))
+    }
+
+    /// How many arguments the call at the end of a block is shown with.
+    fn given(&self, b: usize) -> usize {
+        let block = &self.f.blocks[b];
+        let callee = match &block.term {
+            Some(Term::Call(Expr::Const(_, a), _)) => self.names.functions.get(&(*a as u64)),
+            _ => None,
+        };
+        let set = |r: &u8| block.stmts.iter().any(|s| matches!(s, Stmt::Set(Loc::Reg(x), _) if x == r));
+        let args = self.f.abi.args();
+        callee.and_then(|c| c.arguments).unwrap_or_else(|| args.iter().rposition(set).map_or(0, |i| i + 1))
     }
 
     /// A return that does not go to where the function was called from.
@@ -517,18 +556,13 @@ impl Writer<'_> {
         let f = self.f;
         let args = f.abi.args();
         let callee = if let Expr::Const(_, a) = target { self.names.functions.get(&(*a as u64)) } else { None };
-        let set = |r: u8| {
-            f.blocks[b].stmts.iter().rev().find_map(|s| match s {
-                Stmt::Set(Loc::Reg(x), e) if *x == r => Some(e),
-                _ => None,
-            })
-        };
-        let last = args.iter().rposition(|r| set(*r).is_some()).map_or(0, |i| i + 1);
-        let n = callee.and_then(|c| c.arguments).unwrap_or(last);
         let given: Vec<String> = args
             .iter()
-            .take(n)
-            .map(|r| set(*r).map_or_else(|| REGS[usize::from(*r)].into(), |e| self.expr(e, 0)))
+            .take(self.given(b))
+            .map(|r| match self.at_end(b, *r) {
+                Some((_, e)) => self.expr(e, 0),
+                None => REGS[usize::from(*r)].into(),
+            })
             .collect();
         let name = match (callee, target) {
             (Some(c), _) => c.name.clone(),
@@ -647,6 +681,17 @@ fn number(c: u128) -> String {
     if c < 10 { c.to_string() } else { format!("{c:#x}") }
 }
 
+/// Whether rsp is used for more than to come back from the function.
+fn uses_stack(f: &Function) -> bool {
+    let rsp = |e: &Expr| firefly_simplify::reads(e, Loc::Reg(RSP));
+    f.blocks.iter().flat_map(|b| &b.stmts).any(|s| match s {
+        Stmt::Set(Loc::Reg(RSP), e) => !is_stack(e),
+        Stmt::Set(_, e) => rsp(e),
+        Stmt::Store { addr, value, .. } => rsp(addr) || rsp(value),
+        Stmt::Havoc(_) => false,
+    })
+}
+
 /// `rsp` and a constant.
 fn is_stack(e: &Expr) -> bool {
     match e {
@@ -725,6 +770,17 @@ mod tests {
 }
 "
         );
+    }
+
+    /// What is written at the end of a block has to mean the same there.
+    #[test]
+    fn values_are_not_moved_past_what_changes_them() {
+        let text = c("bb0: rax = rbx rbx = mem64[rsp] rsp = rsp + 8 ret mem64[rsp - 8]");
+        assert!(text.contains("rax = rbx;") && text.contains("return rax;"), "{text}");
+        let text = c(&format!("bb0: rdi = rbx rbx = 5 rsi = 1 call 0x2000 then bb1 bb1: {RET}"));
+        assert!(text.contains("rdi = rbx;") && text.contains("sub_2000(rdi, 1)"), "{text}");
+        let text = c(&format!("bb0: rax = 1 rcx = rax rax = 2 mem8[rcx] = 0 {RET}"));
+        assert!(text.contains("rax = 1;") && text.contains("return 2;"), "{text}");
     }
 
     #[test]

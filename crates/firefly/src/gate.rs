@@ -98,6 +98,15 @@ fn has_calls(f: &Function) -> bool {
     f.blocks.iter().any(|b| matches!(b.term, Some(Term::Call(..))))
 }
 
+/// Whether every callee is known to take nothing from the stack.
+fn no_stack_arguments(f: &Function, s: &Settings) -> bool {
+    f.blocks.iter().all(|b| match &b.term {
+        Some(Term::Call(firefly_ir::Expr::Const(_, a), _)) => s.callee_args.get(&(*a as u64)) == Some(&0),
+        Some(Term::Call(..)) => false,
+        _ => true,
+    })
+}
+
 fn known_callees(f: &Function, s: &Settings) -> bool {
     f.blocks.iter().any(|b| match &b.term {
         Some(Term::Call(firefly_ir::Expr::Const(_, a), _)) => s.callee_args.contains_key(&(*a as u64)),
@@ -171,10 +180,10 @@ fn once(a: &Function, b: &Function, strict: Strict, ms: u64, s: &Settings) -> Re
         Verdict::Refuted(c) => {
             j.refuted = Some(c);
         }
-        Verdict::Bounded { limit, why } => {
+        Verdict::Bounded { limit, why, assumptions } => {
             j.level = Some(Level::Bounded);
             j.limit = Some(format!("{limit}; no proof for all: {why}"));
-            j.assumptions = made;
+            j.assumptions = assumptions.iter().map(ToString::to_string).chain(made).collect();
         }
         Verdict::Unknown { why } => {
             // Runs that all took too long say nothing.
@@ -262,7 +271,7 @@ pub fn builtin(original: &Function, s: &Settings) -> Result<Option<Built>, Error
     let time = Budget(Instant::now(), s.total_ms);
     let solver = Solver { timeout_ms: s.solver.timeout_ms.min(2000), ..s.solver.clone() };
     let mut oracle = Z3::new(solver, s.total_ms / 4);
-    let base = simple::Options::default();
+    let base = simple::Options { keep_stack_arguments: !no_stack_arguments(original, s), ..Default::default() };
     let one = simple::Options { returns_rdx: false, returns_xmm0: false, ..base.clone() };
     let steps = [
         (base, Strict::Full),
@@ -297,6 +306,19 @@ pub fn builtin(original: &Function, s: &Settings) -> Result<Option<Built>, Error
         }
         if done {
             break;
+        }
+    }
+    // What nobody reads can be left out nearly always, and that alone makes a function much shorter.
+    if best.as_ref().is_none_or(|b| b.judged.level != Some(Level::Proven))
+        && let Some(f) = simple::sweep(original)
+    {
+        let j = once(original, &f, Strict::Full, time.left().max(5000), s)?;
+        if j.level == Some(Level::Proven) {
+            // The simpler form that has no proof is not lost sight of: its reason goes along.
+            let why = best.and_then(|b| b.judged.limit);
+            let limit = why.map(|w| format!("a much simpler form was made too, but has no proof: {w}"));
+            let patterns = vec![simple::Pattern::DeadCode.name().to_string()];
+            return Ok(Some(Built { judged: Judged { limit, ..j }, patterns }));
         }
     }
     Ok(best)
