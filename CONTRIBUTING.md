@@ -8,7 +8,8 @@ cargo test --workspace         # starts Z3
 scripts/gate.sh                # all that has to be right before a release
 ```
 
-`scripts/gate.sh --help` lists its parts, and `--only` runs some of them. CI runs the same script.
+`scripts/gate.sh --help` lists its parts, and `--only` runs some of them. CI runs the same script, and looks at the licences and
+known holes of all dependencies (`cargo deny --all-features check`).
 
 ## Rules
 

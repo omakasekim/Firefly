@@ -49,7 +49,7 @@ cp corpus/bin/mba.elf "$to/corpus/bin/"
 chmod 755 "$to/firefly" "$to/install.sh"
 mkdir -p "$out"
 # Without the name of who packed it.
-if tar --version 2>/dev/null | grep -q GNU; then
+if [[ $(tar --version 2>/dev/null) == *GNU* ]]; then
     owner=(--owner=0 --group=0 --numeric-owner)
 else
     owner=(--uid 0 --gid 0 --uname "" --gname "" --no-xattrs --no-mac-metadata)
