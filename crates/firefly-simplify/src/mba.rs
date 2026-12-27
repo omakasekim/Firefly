@@ -790,53 +790,33 @@ fn two_factors(s: &Sum, w: Width) -> Vec<(Sum, Sum, Sum)> {
 /// `a < b` does not.
 fn compare_signs(g: &mut Graph, v: V) -> V {
     let mut best = v;
-    let found = {
+    let (f, atoms) = {
         let mut r = Reader::new(g, 1);
         let Some(b) = r.bits(v) else { return v };
         let [(_, f)] = b.as_slice() else { return v };
-        let f = *f;
-        let mut found = Vec::new();
-        for (i, d) in r.atoms.clone().into_iter().enumerate() {
-            let Node::Extract(hi, lo, sub) = r.g.node(d) else { continue };
-            if hi != lo || hi + 1 != r.g.width(sub) {
-                continue;
-            }
-            let sides = match r.g.node(sub) {
-                Node::Bin(BinOp::Sub, a, b) => (a, Side::Value(b)),
-                Node::Bin(BinOp::Add, a, c) => match r.g.as_const(c) {
-                    Some(c) => (a, Side::Minus(c)),
-                    None => continue,
-                },
-                _ => continue,
-            };
-            found.push((i, f, hi, sides, r.atoms.clone()));
-        }
-        found
+        (*f, r.atoms)
     };
-    for (i, f, top, (a, b), atoms) in found {
-        let w = top + 1;
-        let b = match b {
-            Side::Value(b) => b,
-            Side::Minus(c) => g.int(w, c.wrapping_neg()),
-        };
+    for Difference { sign: i, turned, a, b } in differences(g, &atoms) {
+        let top = g.width(a) - 1;
         // What `a - 1` can overflow at is known as a value and not by signs.
-        let least = (g.as_const(b) == Some(1)).then(|| g.int(w, 1 << top));
+        let least = (g.as_const(b) == Some(1)).then(|| g.int(top + 1, 1 << top));
         let least = least.map(|k| g.cmp(CmpOp::Eq, a, k)).and_then(|e| atoms.iter().position(|v| *v == e));
         let (x, y) = (g.extract(top, top, a), g.extract(top, top, b));
         // The signs as functions of the atoms there are; new atoms may come behind.
         let mut r = Reader::new(g, 1);
-        r.atoms = atoms;
+        r.atoms.clone_from(&atoms);
         let (Some(x), Some(y)) = (r.bits(x), r.bits(y)) else { continue };
         let ([(_, x)], [(_, y)]) = (x.as_slice(), y.as_slice()) else { continue };
         let (x, y) = (*x, *y);
         let mut atoms = r.atoms;
         let d = TABLE[i];
+        let sign = if turned { !d } else { d };
         let f = least.map_or(f, |e| {
             let (yes, no) = (f & TABLE[e], f & !TABLE[e]);
-            let is = x & !d;
+            let is = x & !sign;
             ((yes | yes >> (1 << e)) & is) | ((no | no << (1 << e)) & !is)
         });
-        let less = d ^ ((x ^ y) & (x ^ d));
+        let less = sign ^ ((x ^ y) & (x ^ sign));
         // Rows in which d is 0 and 1, side by side in the rows where it is 0.
         let step = 1 << i;
         let at = |t: u64| (t & !d, (t & d) >> step);
@@ -863,9 +843,58 @@ fn compare_signs(g: &mut Graph, v: V) -> V {
     best
 }
 
-enum Side {
-    Value(V),
-    Minus(u128),
+/// One of the atoms is the sign of `a - b`, or the opposite of it.
+struct Difference {
+    sign: usize,
+    turned: bool,
+    a: V,
+    b: V,
+}
+
+fn differences(g: &mut Graph, atoms: &[V]) -> Vec<Difference> {
+    let mut out = Vec::new();
+    let signs: Vec<(usize, V)> = atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match g.node(*s) {
+            Node::Extract(hi, lo, v) if hi == lo && hi + 1 == g.width(v) => Some((i, v)),
+            _ => None,
+        })
+        .collect();
+    for (sign, v) in &signs {
+        let (a, b) = match g.node(*v) {
+            Node::Bin(BinOp::Sub, a, b) => (a, b),
+            Node::Bin(BinOp::Add, a, c) => match g.as_const(c) {
+                Some(c) => (a, g.int(g.width(a), c.wrapping_neg())),
+                None => continue,
+            },
+            _ => continue,
+        };
+        out.push(Difference { sign: *sign, turned: false, a, b });
+    }
+    // Where a or b is a sum itself, their difference is written in another way: then two of the signs tell what a and b
+    // are, or the sign of the difference and one of the signs.
+    for (p, a) in &signs {
+        for (q, b) in &signs {
+            if q == p || g.width(*b) != g.width(*a) {
+                continue;
+            }
+            let top = g.width(*a) - 1;
+            let sub = g.bin(BinOp::Sub, *a, *b);
+            if g.as_const(sub).is_some() {
+                out.push(Difference { sign: *q, turned: false, a: *a, b: sub });
+                continue;
+            }
+            let sign = g.extract(top, top, sub);
+            let not = g.not(sign);
+            if let Some(i) = atoms.iter().position(|v| *v == sign || *v == not)
+                && ![*p, *q].contains(&i)
+            {
+                out.push(Difference { sign: i, turned: atoms[i] == not, a: *a, b: *b });
+            }
+        }
+    }
+    out
 }
 
 /// A shorter form of `v`, or `v`.
@@ -1042,6 +1071,13 @@ mod tests {
             ("((rdi - rsi)[63:63] ^ ((rdi ^ rsi) & (rdi ^ (rdi - rsi)))[63:63])", 1, "rdi <s rsi"),
             ("~((t0:32 - 5)[31:31] ^ ((t0:32 ^ 5) & (t0:32 ^ (t0:32 - 5)))[31:31]) & (t0:32 != 5)", 1, "5 <s t0:32"),
             ("(rdi != 1) & ~((rdi == 0x8000000000000000) ^ (rdi - 1)[63:63])", 1, "1 <s rdi"),
+            // The same where one side is a sum, so that the difference is written in another way.
+            (
+                "((rdi + 1 - rsi) ^ ((rdi + 1 ^ rsi) & (rdi + 1 ^ (rdi + 1 - rsi))))[63:63] | (rsi == rdi + 1)",
+                1,
+                "rdi + 1 <=s rsi",
+            ),
+            ("((rdi - 4) ^ ((rdi + 1 ^ 5) & (rdi + 1 ^ (rdi - 4))))[63:63]", 1, "rdi + 1 <s 5"),
             ("zx8(rdi <u 4) | zx8(rsi <u rdx) == 0", 1, "(3 <u rdi) & (rdx <=u rsi)"),
             ("(rdi - 1 <u 3) | (rdi == 4)", 1, "rdi - 1 <u 4"),
             ("(2 <u rdi - 1) & (rdi != 4)", 1, "3 <u rdi - 1"),

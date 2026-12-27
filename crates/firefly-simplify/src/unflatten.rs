@@ -25,10 +25,10 @@ pub struct Unflattened {
 pub fn unflatten(f: &Function, options: &Options) -> Option<Unflattened> {
     let before = size(f);
     let weight = |f: &Function| size(f).nodes + 4 * f.blocks.len();
-    let mut last = BTreeSet::new();
-    for own_arithmetic in [false, true] {
-        let vars = states(f, own_arithmetic);
-        if vars.is_empty() || vars == last {
+    let mut tried: Vec<BTreeSet<Loc>> = Vec::new();
+    for kind in [Kind::Constants, Kind::Flags, Kind::Arithmetic] {
+        let vars = states(f, kind);
+        if vars.is_empty() || tried.contains(&vars) {
             continue;
         }
         let limit = 64 + 4 * before.blocks;
@@ -38,9 +38,21 @@ pub fn unflatten(f: &Function, options: &Options) -> Option<Unflattened> {
         {
             return Some(Unflattened { function: g.0, dispatcher: tested(f, &vars) >= 3 });
         }
-        last = vars;
+        tried.push(vars);
     }
     None
+}
+
+/// Which variables are followed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Those that are set to nothing but constants.
+    Constants,
+    /// Those that are set to a constant somewhere and never depend on themselves: what `a && b` leaves behind. The
+    /// counter of a loop is none of them; following it would take every round apart.
+    Flags,
+    /// All that are set to a constant somewhere: a state can be computed from the one before.
+    Arithmetic,
 }
 
 /// With how many constants the variables are compared.
@@ -72,8 +84,8 @@ fn constants(e: &Expr) -> bool {
     }
 }
 
-/// Variables that decide branches and are set to constants. Unless `own_arithmetic`, to nothing else.
-fn states(f: &Function, own_arithmetic: bool) -> BTreeSet<Loc> {
+/// Variables of this kind that decide branches.
+fn states(f: &Function, kind: Kind) -> BTreeSet<Loc> {
     let mut set: HashMap<Loc, Vec<&Expr>> = HashMap::new();
     let mut lost = HashSet::new();
     for s in f.blocks.iter().flat_map(|b| &b.stmts) {
@@ -104,11 +116,15 @@ fn states(f: &Function, own_arithmetic: bool) -> BTreeSet<Loc> {
     }
     let mut out: BTreeSet<Loc> =
         decide.into_iter().filter(|l| set.contains_key(l) && !lost.contains(l) && *l != Loc::Reg(4)).collect();
+    if kind == Kind::Flags {
+        let circular = circular(&set);
+        out.retain(|l| !circular.contains(l));
+    }
     loop {
         let good = |l: &Loc| {
             let all = &set[l];
             let simple = |e: &Expr| constants(e) || matches!(e, Expr::Loc(m) if out.contains(m));
-            if own_arithmetic { all.iter().any(|e| simple(e)) } else { all.iter().all(|e| simple(e)) }
+            if kind == Kind::Constants { all.iter().all(|e| simple(e)) } else { all.iter().any(|e| simple(e)) }
         };
         let next: BTreeSet<Loc> = out.iter().copied().filter(good).collect();
         if next == out {
@@ -118,6 +134,56 @@ fn states(f: &Function, own_arithmetic: bool) -> BTreeSet<Loc> {
         }
         out = next;
     }
+}
+
+/// The variables whose new value is made from an older one of them, directly or by way of others.
+fn circular(set: &HashMap<Loc, Vec<&Expr>>) -> HashSet<Loc> {
+    let all: Vec<Loc> = set.keys().copied().collect();
+    let number: HashMap<Loc, usize> = all.iter().enumerate().map(|(n, l)| (*l, n)).collect();
+    let (mut from, mut to) = (vec![Vec::new(); all.len()], vec![Vec::new(); all.len()]);
+    for (n, l) in all.iter().enumerate() {
+        for e in &set[l] {
+            e.visit(&mut |e| {
+                if let Expr::Loc(m) = e
+                    && let Some(m) = number.get(m)
+                {
+                    from[n].push(*m);
+                    to[*m].push(n);
+                }
+            });
+        }
+    }
+    // One walk along the arrows gives the order for one against them, which stays inside of a circle.
+    let mut order = Vec::new();
+    let mut seen = vec![false; all.len()];
+    for start in 0..all.len() {
+        let mut path = vec![(start, 0)];
+        while let Some((n, next)) = path.pop() {
+            if next == 0 && std::mem::replace(&mut seen[n], true) {
+                continue;
+            }
+            match from[n].get(next) {
+                Some(m) => path.extend([(n, next + 1), (*m, 0)]),
+                None => order.push(n),
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    let mut seen = vec![false; all.len()];
+    for start in order.into_iter().rev() {
+        let mut circle = Vec::new();
+        let mut work = vec![start];
+        while let Some(n) = work.pop() {
+            if !std::mem::replace(&mut seen[n], true) {
+                circle.push(n);
+                work.extend(&to[n]);
+            }
+        }
+        if circle.len() > 1 || circle.first().is_some_and(|n| from[*n].contains(n)) {
+            out.extend(circle.into_iter().map(|n| all[n]));
+        }
+    }
+    out
 }
 
 /// The expression with what is known put in, and computed where nothing else is left.

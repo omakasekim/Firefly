@@ -385,6 +385,11 @@ impl Graph {
                     let (x, y) = (self.bin(op, a, x), self.bin(op, a, y));
                     return self.ite(c, x, y);
                 }
+                (Some((c, x, y)), Some((d, p, q))) if c == d || self.not(c) == d => {
+                    let (p, q) = if c == d { (p, q) } else { (q, p) };
+                    let (x, y) = (self.bin(op, x, p), self.bin(op, y, q));
+                    return self.ite(c, x, y);
+                }
                 _ => {}
             }
             // A mask made of a condition.
@@ -699,15 +704,17 @@ impl Graph {
             return Some(if op == BinOp::Or { self.cmp(x.0, p, n) } else { self.cmp(x.0, n, p) });
         }
         for (x, y) in [(x, y), (y, x)] {
-            if (x.1, x.2) != (y.1, y.2) && (x.1, x.2) != (y.2, y.1) {
-                continue;
-            }
-            match (op, x.0, y.0) {
-                (BinOp::Or, CmpOp::Ult, CmpOp::Eq) => return Some(self.cmp(CmpOp::Ule, x.1, x.2)),
-                (BinOp::Or, CmpOp::Slt, CmpOp::Eq) => return Some(self.cmp(CmpOp::Sle, x.1, x.2)),
-                (BinOp::And, CmpOp::Ule, CmpOp::Ne) => return Some(self.cmp(CmpOp::Ult, x.1, x.2)),
-                (BinOp::And, CmpOp::Sle, CmpOp::Ne) => return Some(self.cmp(CmpOp::Slt, x.1, x.2)),
-                _ => {}
+            let whole = match (op, x.0, y.0) {
+                (BinOp::Or, CmpOp::Ult, CmpOp::Eq) => CmpOp::Ule,
+                (BinOp::Or, CmpOp::Slt, CmpOp::Eq) => CmpOp::Sle,
+                (BinOp::And, CmpOp::Ule, CmpOp::Ne) => CmpOp::Ult,
+                (BinOp::And, CmpOp::Sle, CmpOp::Ne) => CmpOp::Slt,
+                _ => continue,
+            };
+            // Whether two sums are equal can be written without either of them.
+            let same = self.cmp(y.0, x.1, x.2);
+            if (x.1, x.2) == (y.1, y.2) || self.node(same) == Node::Cmp(y.0, y.1, y.2) {
+                return Some(self.cmp(whole, x.1, x.2));
             }
         }
         None

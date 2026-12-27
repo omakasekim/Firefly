@@ -175,6 +175,56 @@ fn an_opaque_predicate() {
     assert!(o.patterns.contains(&Pattern::OpaquePredicate));
 }
 
+/// `x + x * 4` for a condition `x`, as compilers write 5 or 0, and the same with the opposite condition.
+#[test]
+fn one_condition_is_one_choice() {
+    for (sum, want) in [
+        ("zx64(rdi == 0) + ite(rdi == 0, 4, 0)", "ite(rdi == 0, 5, 0)"),
+        ("zx64(rdi != 0) + ite(rdi == 0, 4, 0)", "ite(rdi == 0, 4, 1)"),
+        ("sx64(rdi == 0) ^ zx64(rdi == 0)", "ite(rdi == 0, 0xfffffffffffffffe, 0)"),
+    ] {
+        let o = done(&format!("bb0: rax = {sum} rsp = rsp + 8 ret mem64[rsp - 8]"));
+        assert!(text(&o).contains(want), "{sum}: {}", text(&o));
+    }
+}
+
+/// `while (j >= 0 && v[j] > x)` as compilers write it that do not optimize: what is left of `&&` is kept in memory
+/// and tested in the next block. The load stays behind its test, and the counters are left alone.
+#[test]
+fn a_condition_that_was_stored() {
+    let o = done(&format!(
+        "bb0: {PROLOGUE}
+           mem32[rbp - 8] = rsi[31:0]
+           goto bb1
+         bb1:
+           mem8[rbp - 1] = 0
+           if mem32[rbp - 8] <s 0 goto bb3 else bb2
+         bb2:
+           rax = sx64(mem32[rbp - 8])
+           mem8[rbp - 1] = zx8(rdx[31:0] <s mem32[rdi + rax * 4])
+           goto bb3
+         bb3:
+           rax = zx64(mem8[rbp - 1])
+           if rax[0:0] goto bb4 else bb5
+         bb4:
+           rax = sx64(mem32[rbp - 8])
+           rcx = zx64(mem32[rdi + rax * 4])
+           mem32[rdi + rax * 4 + 4] = rcx[31:0]
+           mem32[rbp - 8] = mem32[rbp - 8] - 1
+           goto bb1
+         bb5:
+           rax = zx64(mem32[rbp - 8])
+           rcx = 0
+           {EPILOGUE}"
+    ));
+    let text = text(&o);
+    // One test of the counter, and then one of what is loaded; nothing else decides.
+    let tests: Vec<&str> = text.lines().filter(|l| l.contains("if ")).collect();
+    assert_eq!(tests.len(), 2, "{text}");
+    let load = text.find("= mem32[").unwrap();
+    assert!(text.find("if ").unwrap() < load && text.matches("mem32[").count() == 2, "{text}");
+}
+
 /// int f(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }
 fn flattened() -> String {
     format!(
