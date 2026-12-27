@@ -376,16 +376,23 @@ fn rename(e: &Expr, f: &mut impl FnMut(&Loc) -> Loc) -> Expr {
     }
 }
 
-/// Instructions that are lifted, by their mnemonics, for the documentation and for tests.
-pub fn lift_one(image: &Image, addr: u64) -> Result<Vec<Block>, Refusal> {
+/// One instruction for itself.
+pub struct One {
+    /// Block 0 is its beginning. Where control goes is told by the address that is "returned" to.
+    pub blocks: Vec<Block>,
+    /// What must be true before it.
+    pub needs: Vec<Expr>,
+}
+
+/// Lifts the instruction at an address without its function; `down` is the direction flag, and the auxiliary carry
+/// flag is `t0:1`. For the tests that compare the lifter with a processor.
+#[doc(hidden)]
+pub fn lift_one(image: &Image, addr: u64, down: bool) -> Result<One, Refusal> {
     let refuse = |instruction: String, reason: String| Refusal { addr, instruction, reason };
     let i = explore::decode(image, addr).map_err(|e| refuse(String::new(), e))?;
     let mut tmp = 0;
-    let ctx = insn::Ctx { df: Some(false), af: true };
+    let ctx = insn::Ctx { df: Some(down), af: true };
     let l = insn::lift(&i, ctx, &mut tmp).map_err(|e| refuse(print(&i), e))?;
-    if let Some(n) = l.needs.first() {
-        return Err(refuse(print(&i), format!("{}, which one instruction alone does not tell", n.what)));
-    }
     let count = l.parts.len();
     let mut ends: BTreeSet<u64> = BTreeSet::new();
     let to = |t: &insn::To, ends: &mut BTreeSet<u64>| {
@@ -418,11 +425,10 @@ pub fn lift_one(image: &Image, addr: u64) -> Result<Vec<Block>, Refusal> {
         };
         blocks.push(Block { addr: Some(addr), stmts: p.stmts.clone(), term: Some(term) });
     }
-    // Where control goes is told by the address that is "returned" to.
     for a in ends {
         blocks.push(Block { addr: Some(a), stmts: vec![], term: Some(Term::Ret(Expr::int(64, a.into()))) });
     }
-    Ok(blocks)
+    Ok(One { blocks, needs: l.needs.into_iter().map(|n| n.cond).collect() })
 }
 
 #[cfg(test)]
