@@ -64,6 +64,19 @@ pub struct Terms {
     pub used_alignment: bool,
 }
 
+/// So many terms are few.
+const FEW: usize = 500;
+/// A goal is split into no more cases than this, and after so many conditions.
+const CASES: usize = 32;
+const DEEP: usize = 12;
+
+/// What is known of some terms: a number, or a set of numbers.
+#[derive(Clone, Default)]
+struct Known {
+    values: HashMap<T, T>,
+    sets: HashMap<T, Set>,
+}
+
 impl Terms {
     pub fn new(aligned: bool) -> Terms {
         let mut t = Terms {
@@ -382,11 +395,11 @@ impl Terms {
         None
     }
 
-    /// An equation with a concatenation, without the pieces that both sides have in common.
+    /// An equation with a concatenation or an extension, without the pieces that both sides have in common.
     fn pieces(&mut self, a: T, b: T) -> Option<T> {
         let (mut left, other) = match (self.node(a), self.node(b)) {
-            (Node::Concat(..), _) => (Some(a), b),
-            (_, Node::Concat(..)) => (Some(b), a),
+            (Node::Concat(..) | Node::Zext(..), _) => (Some(a), b),
+            (_, Node::Concat(..) | Node::Zext(..)) => (Some(b), a),
             _ => return None,
         };
         // The slices that are not decided, from the top.
@@ -397,6 +410,7 @@ impl Terms {
             let p;
             (p, left) = match self.node(x) {
                 Node::Concat(p, q) => (p, Some(q)),
+                Node::Zext(w, q) => (self.int(w - self.width(q), 0), Some(q)),
                 _ => (x, None),
             };
             let lo = hi - self.width(p);
@@ -836,6 +850,7 @@ impl Terms {
     }
 
     pub fn zext(&mut self, w: Width, a: T) -> T {
+        debug_assert!(w >= self.width(a), "{w} bits are fewer than {}", self.width(a));
         if w == self.width(a) {
             return a;
         }
@@ -852,6 +867,7 @@ impl Terms {
 
     pub fn sext(&mut self, w: Width, a: T) -> T {
         let from = self.width(a);
+        debug_assert!(w >= from, "{w} bits are fewer than {from}");
         if w == from {
             return a;
         }
@@ -1047,6 +1063,27 @@ impl Terms {
 
     /// All terms in these, children first.
     pub fn reachable(&self, roots: &[T]) -> Vec<T> {
+        // Often this is a small part of very many terms.
+        self.reachable_few(roots).unwrap_or_else(|| self.reachable_many(roots))
+    }
+
+    fn reachable_few(&self, roots: &[T]) -> Option<Vec<T>> {
+        let mut todo: BTreeSet<T> = roots.iter().copied().collect();
+        let mut out = vec![];
+        // A child has a smaller number than its parent, so nothing comes twice.
+        while let Some(t) = todo.pop_last() {
+            if out.len() == FEW {
+                return None;
+            }
+            out.push(t);
+            let (c, n) = self.children(t);
+            todo.extend(&c[..n]);
+        }
+        out.reverse();
+        Some(out)
+    }
+
+    fn reachable_many(&self, roots: &[T]) -> Vec<T> {
         let Some(top) = roots.iter().max() else { return vec![] };
         let mut seen = vec![false; *top as usize + 1];
         for r in roots {
@@ -1101,16 +1138,127 @@ impl Terms {
                 }
             }
             *given = left;
-            if by.len() == before {
+            let news = self.use_known(given, &mut []);
+            if by.len() == before && !news {
                 break;
             }
         }
         let mut memo = HashMap::new();
-        for g in given.iter_mut().chain(rest) {
+        for g in given.iter_mut().chain(rest.iter_mut()) {
             *g = self.put(*g, &by, &mut memo);
         }
-        given.retain(|g| !self.is_true(*g));
+        self.use_known(given, rest);
         !by.is_empty()
+    }
+
+    /// Uses what the conditions say of a term in those that come after it and in `rest`: that it is true or false, or
+    /// that it is one of some numbers. Conditions on smaller terms come first. Each is replaced by one that says the
+    /// same where those before it hold, so all of them together say what they said, and where they hold, nothing in
+    /// `rest` has another value than before. Returns whether a condition has changed.
+    pub fn use_known(&mut self, given: &mut Vec<T>, rest: &mut [T]) -> bool {
+        given.sort_by_key(|g| self.told(*g).0);
+        given.dedup();
+        let mut known = Known::default();
+        let mut news = false;
+        for g in given.iter_mut() {
+            let old = std::mem::replace(g, self.learn(*g, &mut known));
+            news |= old != *g;
+        }
+        given.retain(|g| !self.is_true(*g));
+        let mut memo = HashMap::new();
+        for r in rest {
+            *r = self.put_known(*r, &known, &mut memo);
+        }
+        news
+    }
+
+    /// What a condition says is true or false.
+    fn told(&self, g: T) -> (T, bool) {
+        if let Node::Un(UnOp::Not, c) = self.node(g) { (c, false) } else { (g, true) }
+    }
+
+    /// Adds a condition to what is known. Returns one that says the same where all is so that was known before.
+    fn learn(&mut self, g: T, known: &mut Known) -> T {
+        let g = self.put_known(g, known, &mut HashMap::new());
+        let (c, yes) = self.told(g);
+        if self.as_int(c).is_some() {
+            return g;
+        }
+        let yes = self.bool(yes);
+        known.values.insert(c, yes);
+        if let Some((x, set)) = self.range(g, 3) {
+            let set = known.sets.get(&x).map_or(set.clone(), |s| s.and(&set));
+            if let Some((v, _)) = set.arc().filter(|(lo, hi)| lo == hi) {
+                let v = self.int(self.width(x), v);
+                known.values.insert(x, v);
+            }
+            known.sets.insert(x, set);
+        }
+        g
+    }
+
+    /// A goal as several smaller ones. Where ways have joined, a value is a choice between those that it had on each way,
+    /// and both sides may tell their ways by different conditions. Here each way gets a goal of its own: if the conditions
+    /// are so, what is left of the goal holds. Each comes with what says that they are not so. Where `given` holds, the
+    /// goal holds exactly if for each of these pairs one of the two does.
+    pub fn cases(&mut self, given: &[T], goal: T) -> Vec<(T, T)> {
+        let mut known = Known::default();
+        for g in given {
+            self.learn(*g, &mut known);
+        }
+        let mut out = vec![];
+        let goal = self.put_known(goal, &known, &mut HashMap::new());
+        let mut todo = vec![(known, self.bool(false), goal, 0)];
+        while let Some((known, other, goal, deep)) = todo.pop() {
+            let few = deep < DEEP && todo.len() + out.len() < CASES;
+            let Some(c) = self.decides(goal).filter(|_| few) else {
+                if !self.is_true(goal) {
+                    out.push((other, goal));
+                }
+                continue;
+            };
+            for way in [self.not(c), c] {
+                let mut known = known.clone();
+                let way = self.learn(way, &mut known);
+                if self.as_int(way) == Some(0) {
+                    // Nobody goes this way.
+                    continue;
+                }
+                let not = self.not(way);
+                let other = self.or(other, not);
+                let left = self.put_known(goal, &known, &mut HashMap::new());
+                todo.push((known, other, left, deep + 1));
+            }
+        }
+        out
+    }
+
+    /// The condition of the outermost choice in a term.
+    fn decides(&self, t: T) -> Option<T> {
+        let choice = |t: T| if let Node::Ite(c, ..) = self.node(t) { Some(c) } else { None };
+        self.reachable(&[t]).into_iter().rev().find_map(choice)
+    }
+
+    fn put_known(&mut self, t: T, known: &Known, memo: &mut HashMap<T, T>) -> T {
+        for x in self.reachable(&[t]) {
+            if memo.contains_key(&x) {
+                continue;
+            }
+            let y = self.replace_children(x, memo);
+            let mut r = known.values.get(&x).or_else(|| known.values.get(&y)).copied();
+            if r.is_none()
+                && self.width(y) == 1
+                && let Some((x, holds)) = self.range(y, 3)
+                && let Some(all) = known.sets.get(&x)
+            {
+                let both = all.and(&holds);
+                if both.is_empty() || both == *all {
+                    r = Some(self.bool(!both.is_empty()));
+                }
+            }
+            memo.insert(x, r.unwrap_or(y));
+        }
+        memo[&t]
     }
 
     /// A term with others in the place of unknowns. What an unknown stands for has none that was replaced before it, so
@@ -1207,6 +1355,17 @@ impl Terms {
 
     /// Declares the variables of the terms and defines each term, in SMT-LIB. Afterwards `n5` is term 5.
     pub fn smt(&self, roots: &[T], out: &mut String) {
+        self.write(roots, out, false);
+    }
+
+    /// The same with functions of which nothing is known in the place of products and quotients, see
+    /// [`crate::proof::How`]. Returns whether there are any.
+    pub fn smt_apart(&self, roots: &[T], out: &mut String) -> bool {
+        self.write(roots, out, true)
+    }
+
+    fn write(&self, roots: &[T], out: &mut String, apart: bool) -> bool {
+        let mut unknown: BTreeSet<String> = BTreeSet::new();
         for t in self.reachable(roots) {
             let n = |t: T| self.smt_name(t);
             let body = match self.node(t) {
@@ -1232,7 +1391,17 @@ impl Terms {
                         BinOp::LShr => "bvlshr",
                         BinOp::AShr => "bvashr",
                     };
-                    format!("({o} {} {})", n(a), n(b))
+                    if apart && self.is_hard(t) {
+                        let (f, sort) = (format!("|any {o} {}|", self.width(t)), self.sort(t));
+                        if !unknown.contains(&f) {
+                            let _ = writeln!(out, "(declare-fun {f} ({sort} {sort}) {sort})");
+                        }
+                        let body = format!("({f} {} {})", n(a), n(b));
+                        unknown.insert(f);
+                        body
+                    } else {
+                        format!("({o} {} {})", n(a), n(b))
+                    }
                 }
                 Node::Cmp(o, a, b) => {
                     let (o, not) = match o {
@@ -1255,6 +1424,17 @@ impl Terms {
                 Node::Store(m, a, v) => format!("(store {} {} {})", n(m), n(a), n(v)),
             };
             let _ = writeln!(out, "(define-fun n{t} () {} {body})", self.sort(t));
+        }
+        !unknown.is_empty()
+    }
+
+    /// A product, a quotient or a remainder that is more than a shift or a mask.
+    fn is_hard(&self, t: T) -> bool {
+        let shift = |t: T| self.as_int(t).is_some_and(u128::is_power_of_two);
+        match self.node(t) {
+            Node::Bin(BinOp::Mul, a, b) => !shift(a) && !shift(b),
+            Node::Bin(BinOp::UDiv | BinOp::URem | BinOp::SDiv | BinOp::SRem, _, b) => !shift(b),
+            _ => false,
         }
     }
 
@@ -1305,5 +1485,36 @@ impl Terms {
             vals.insert(t, r);
         }
         roots.iter().map(|r| vals.get(r).copied().unwrap_or(0)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use firefly_ir::interp::mix;
+
+    use super::*;
+
+    #[test]
+    fn a_few_terms_of_many() {
+        let mut t = Terms::new(false);
+        let mut all = vec![t.var(8, "a", false), t.var(8, "b", false)];
+        let ops = [BinOp::Add, BinOp::Xor, BinOp::Mul, BinOp::And];
+        for k in 0..3000u64 {
+            // Mostly from the last ones, so that some have very many terms in them.
+            let pick =
+                |r: u64| all[all.len() - 1 - (r as usize % all.len().min(if r.is_multiple_of(5) { 3000 } else { 9 }))];
+            let (x, y) = (pick(mix(k)), pick(mix(k ^ 1 << 40)));
+            all.push(t.bin(ops[k as usize % 4], x, y));
+        }
+        let (mut few, mut many) = (0, 0);
+        for k in 0..400usize {
+            let roots = [all[mix(k as u64) as usize % all.len()], all[k % 40]];
+            let expected = t.reachable_many(&roots);
+            assert_eq!(t.reachable(&roots), expected);
+            assert_eq!(t.reachable_few(&roots).is_some(), expected.len() <= FEW);
+            *if expected.len() <= FEW { &mut few } else { &mut many } += 1;
+        }
+        assert!(few > 20 && many > 20, "{few} {many}");
+        assert!(t.reachable(&[]).is_empty());
     }
 }

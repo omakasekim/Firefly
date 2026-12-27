@@ -8,10 +8,12 @@
 //! [`Verdict::Proven`] is said only if the solver refuted every question. A question that runs out of time, or a
 //! check of some iterations only, gives [`Verdict::Bounded`] or [`Verdict::Unknown`].
 
+pub mod align;
 pub mod bounded;
 pub mod certificate;
 pub mod concrete;
 pub mod cover;
+mod explain;
 pub mod expr;
 pub mod guess;
 pub mod kernel;
@@ -243,7 +245,7 @@ pub struct Counterexample {
 impl Counterexample {
     /// Runs both functions on the input again. Returns the first difference.
     pub fn replay(&self, original: &Function, candidate: &Function, options: &Options) -> Option<String> {
-        match concrete::compare([original, candidate], &search::eyes(original, options), &self.input, options.steps) {
+        match concrete::compare([original, candidate], &search::view(original, options), &self.input, options.steps) {
             concrete::Differ::Yes(d) => Some(d.3),
             _ => None,
         }

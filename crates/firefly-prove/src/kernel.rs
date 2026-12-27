@@ -238,6 +238,8 @@ const LONGEST: usize = 40;
 const RETURN: i64 = 8;
 /// A proof may claim no more bytes of arguments on the stack than this.
 pub const MOST_ARGS: u32 = 4096;
+/// What has to be shown of each side where a cover says that an edge is never taken.
+pub const TARGETS: &str = "does not leave the known targets";
 
 /// Where the frame of a function ends, counted from the stack pointer at the entry. The return address belongs to it, on
 /// Windows the 32 bytes above it, and so many bytes of its arguments as are given.
@@ -382,6 +384,12 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
     for c in &p.cuts {
         if !pairs.insert(c.at) || c.at[0] >= p.covers[0].nodes.len() || c.at[1] >= p.covers[1].nodes.len() {
             return bad("a cut is there twice or nowhere".into());
+        }
+        // A side is in a block and not in a copy of it, so it may go on in any of them.
+        let block = |s: usize, n: usize| p.covers[s].nodes.get(n).map(|n| n.block);
+        let copies = |s: usize, on: [usize; 2]| on[s] != 0 && block(s, on[s]) == block(s, c.at[s]);
+        if c.on.is_some_and(|on| c.at == [0, 0] || !copies(0, on) || !copies(1, on)) {
+            return bad("a side does not go on where it is".into());
         }
         check_relation(&c.relation, end)?;
     }
@@ -574,6 +582,9 @@ impl<'a> Kernel<'a> {
             let mut before = vec![vec![]; nodes.len()];
             for (n, node) in nodes.iter().enumerate() {
                 node.next.iter().for_each(|e| targets(e, &mut |t| before[t].push(n)));
+            }
+            for c in &proof.cuts {
+                before[c.start()[s]].push(c.at[s]);
             }
             let mut from = BTreeSet::new();
             let mut todo = vec![proof.cuts[cut].at[s]];
@@ -1919,11 +1930,12 @@ impl<'a> Kernel<'a> {
         }
         let yes = self.t.bool(true);
         let [a, b] = states;
-        let ends = [self.run(Side::Original, from.at[0], a, yes)?, self.run(Side::Candidate, from.at[1], b, yes)?];
+        let start = from.start();
+        let ends = [self.run(Side::Original, start[0], a, yes)?, self.run(Side::Candidate, start[1], b, yes)?];
         let mut out = vec![];
         for (s, ends) in Side::BOTH.iter().zip(&ends) {
             for e in ends.iter().filter(|e| matches!(e.stop, Stop::Never)) {
-                let what = format!("{} does not leave the known targets", side_name(*s));
+                let what = format!("{} {TARGETS}", side_name(*s));
                 out.push(self.nowhere(what, vec![e.guard], vec![]));
             }
         }
@@ -2122,9 +2134,24 @@ impl<'a> Kernel<'a> {
             roots = self.near(&roots, goals);
         }
         let mut rest: Vec<T> = goals.iter().map(|g| g.term).chain(extra.also.iter().copied()).collect();
+        self.normal.begin();
         let solved = how.normal && self.t.solve(&mut roots, &mut rest);
+        let mut split = false;
+        if how.parts {
+            let also = rest.split_off(goals.len());
+            let mut all = vec![];
+            for g in &rest {
+                for (other, goal) in self.t.cases(&roots, *g) {
+                    let goal = self.normal.addresses(&mut self.t, goal);
+                    all.push(self.t.or(other, goal));
+                }
+            }
+            split = all != rest;
+            rest = all;
+            rest.extend(also);
+        }
         let given = roots.len();
-        let all = given + goals.len();
+        let all = roots.len() + rest.len() - extra.also.len();
         roots.extend(rest);
         let mut merges = vec![];
         if how.normal {
@@ -2132,8 +2159,13 @@ impl<'a> Kernel<'a> {
             (roots, merges) = form.shrink(&mut self.t, &roots);
             self.normal = form;
         }
-        let mut s = String::from("(set-logic QF_ABV)\n");
-        self.t.smt(&roots, &mut s);
+        let mut s = String::from(if how.apart { "(set-logic QF_AUFBV)\n" } else { "(set-logic QF_ABV)\n" });
+        let apart = if how.apart {
+            self.t.smt_apart(&roots, &mut s)
+        } else {
+            self.t.smt(&roots, &mut s);
+            false
+        };
         for g in &roots[..given] {
             let _ = writeln!(s, "(assert (= {} #b1))", self.t.smt_ref(*g));
         }
@@ -2142,7 +2174,7 @@ impl<'a> Kernel<'a> {
             let _ = write!(s, " (= {} #b0)", self.t.smt_ref(*g));
         }
         s.push_str("))\n(check-sat)\n");
-        Asked { text: s, also: roots.split_off(all), solved, merges }
+        Asked { text: s, also: roots.split_off(all), solved, apart, split, merges }
     }
 
     pub fn relation(&self, cut: usize) -> &Relation {
@@ -2236,6 +2268,10 @@ pub struct Asked {
     pub also: Vec<T>,
     /// Whether a variable was replaced by what a condition says that it is.
     pub solved: bool,
+    /// Whether a function of which nothing is known stands for something.
+    pub apart: bool,
+    /// Whether a goal was taken apart.
+    pub split: bool,
     pub merges: Vec<Merge>,
 }
 

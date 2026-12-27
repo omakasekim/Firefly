@@ -52,6 +52,7 @@ struct Outside<'a> {
     calls: Vec<Vec<u128>>,
     granted: Granted,
     used: Used,
+    blocks: usize,
 }
 
 /// The bytes outside of the frame that were read, and those that were written.
@@ -68,38 +69,46 @@ impl Used {
         (0..n).map(move |k| a.wrapping_add(k.into())).filter(move |a| !stack.contains(a))
     }
 
-    fn eval(&mut self, s: &State, e: &Expr) {
+    /// Takes the bytes that an expression reads from `whole`, unless the block has changed them before.
+    fn eval(&mut self, whole: &State, s: &mut State, e: &Expr) {
         match e {
             Expr::Load(n, a) => {
-                self.eval(s, a);
-                self.read.extend(self.bytes(s.eval(a).1 as u64, *n));
+                self.eval(whole, s, a);
+                let at = s.eval(a).1 as u64;
+                for a in (0..*n).map(|k| at.wrapping_add(k.into())) {
+                    if let Some(b) = whole.mem.get(&a) {
+                        s.mem.entry(a).or_insert(*b);
+                    }
+                }
+                self.read.extend(self.bytes(at, *n));
             }
             // The other arm is not executed.
             Expr::Ite(c, a, b) => {
-                self.eval(s, c);
-                self.eval(s, if s.eval(c).1 == 1 { a } else { b });
+                self.eval(whole, s, c);
+                self.eval(whole, s, if s.eval(c).1 == 1 { a } else { b });
             }
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::Concat(a, b) => {
-                self.eval(s, a);
-                self.eval(s, b);
+                self.eval(whole, s, a);
+                self.eval(whole, s, b);
             }
-            Expr::Un(_, a) | Expr::Zext(_, a) | Expr::Sext(_, a) | Expr::Extract(_, _, a) => self.eval(s, a),
+            Expr::Un(_, a) | Expr::Zext(_, a) | Expr::Sext(_, a) | Expr::Extract(_, _, a) => self.eval(whole, s, a),
             Expr::Const(..) | Expr::Loc(_) => {}
         }
     }
 
-    /// Goes through a block once more to see where it leads. The value of a `havoc` is 0 as below.
-    fn block(&mut self, f: &Function, at: usize, s: &State) {
-        let mut s = s.clone();
+    /// Goes through a block once more to see where it leads. The value of a `havoc` is 0 as below. All of the memory
+    /// would be too much to copy for each block.
+    fn block(&mut self, f: &Function, at: usize, whole: &State) {
+        let mut s = State { locs: whole.locs.clone(), mem: BTreeMap::new(), fill: whole.fill };
         for stmt in &f.blocks[at].stmts {
             match stmt {
                 Stmt::Set(l, e) => {
-                    self.eval(&s, e);
+                    self.eval(whole, &mut s, e);
                     s.set(*l, s.eval(e).1);
                 }
                 Stmt::Store { bytes, addr, value } => {
-                    self.eval(&s, addr);
-                    self.eval(&s, value);
+                    self.eval(whole, &mut s, addr);
+                    self.eval(whole, &mut s, value);
                     let (a, v) = (s.eval(addr).1 as u64, s.eval(value).1);
                     self.written.extend(self.bytes(a, *bytes));
                     s.store(a, *bytes, v);
@@ -108,7 +117,7 @@ impl Used {
             }
         }
         if let Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e)) = &f.blocks[at].term {
-            self.eval(&s, e);
+            self.eval(whole, &mut s, e);
         }
     }
 }
@@ -143,6 +152,7 @@ fn digest(v: &[u128], m: &BTreeMap<u64, u8>) -> u64 {
 impl World for Outside<'_> {
     fn block(&mut self, at: usize, s: &State) -> bool {
         self.used.block(self.f, at, s);
+        self.blocks += 1;
         true
     }
 
@@ -158,14 +168,16 @@ impl World for Outside<'_> {
         let mut given = vec![u128::from(target)];
         given.extend(args.iter().chain(&[0, 10]).map(|r| s.get(Loc::Reg(*r))));
         given.extend((0..if windows { 4 } else { 8 }).map(|r| s.get(Loc::Xmm(r))));
+        // The stack pointer of a changed candidate can be anything.
         let rsp = s.get(Loc::Reg(4)) as u64;
+        let own = rsp.wrapping_add(home);
         // An argument on the stack, if there is a place for it below the return address or that is off the stack.
         let given_none = self.granted.dead || self.granted.none;
-        let place = (!given_none && (rsp + home + 8 <= SP || rsp >= SP + 8)).then_some(rsp + home);
+        let place = (!given_none && (own.wrapping_add(8) <= SP || rsp >= SP + 8)).then_some(own);
         given.extend(place.map(|a| s.load(a, 8)));
         // What it can reach in the frame of its caller.
         let locals: Vec<u64> =
-            args.iter().map(|r| s.get(Loc::Reg(*r)) as u64).filter(|a| (rsp + home..SP - 8).contains(a)).collect();
+            args.iter().map(|r| s.get(Loc::Reg(*r)) as u64).filter(|a| (own..SP - 8).contains(a)).collect();
         given.extend(locals.iter().map(|a| s.load(*a, 8)));
         let h = digest(&given, &outer(s, abi, self.granted.own));
         given.push(h.into());
@@ -192,7 +204,7 @@ impl World for Outside<'_> {
         }
         s.store(DATA + (h & 0x1f8), 8, mix(h).into());
         for k in 1..=64 + home / 8 {
-            let a = rsp + home - 8 * k;
+            let a = own.wrapping_sub(8 * k);
             s.store(a, 8, mix(a ^ n ^ if self.granted.dead { 0 } else { saved }).into());
         }
         self.calls.len() < 60
@@ -201,12 +213,22 @@ impl World for Outside<'_> {
 
 type Seen = (End, Vec<Vec<u128>>, Vec<u128>, BTreeMap<u64, u8>);
 
-fn see(f: &Function, start: &State, results: &[Loc], granted: Granted) -> Option<(Seen, Used)> {
-    let mut s = start.clone();
+/// So many blocks are run at most. For many inputs a loop goes on nearly for ever, so only some of the runs may take so
+/// long.
+fn steps(run: usize) -> usize {
+    if run.is_multiple_of(8) { 3000 } else { 400 }
+}
+
+fn go<'a>(f: &'a Function, s: &mut State, granted: Granted, steps: usize) -> (End, Outside<'a>) {
     let above = above(f.abi) + u64::from(granted.own);
-    let mut w =
-        Outside { f, calls: vec![], granted, used: Used { above, read: BTreeSet::new(), written: BTreeSet::new() } };
-    let end = run(f, &mut s, &mut w, 3000);
+    let used = Used { above, read: BTreeSet::new(), written: BTreeSet::new() };
+    let mut w = Outside { f, calls: vec![], granted, used, blocks: 0 };
+    (run(f, s, &mut w, steps), w)
+}
+
+fn see(f: &Function, start: &State, results: &[Loc], granted: Granted, steps: usize) -> Option<(Seen, Used)> {
+    let mut s = start.clone();
+    let (end, w) = go(f, &mut s, granted, steps);
     let regs: Vec<u128> = match end {
         // rax, what a callee preserves, rsp among it, and the results.
         End::Ret(_) => [Loc::Reg(0)].iter().chain(&kept(f.abi)).chain(results).map(|l| s.get(*l)).collect(),
@@ -239,13 +261,38 @@ pub fn differ(
     n: usize,
     granted: Granted,
 ) -> Option<String> {
-    for _ in 0..n {
+    for k in 0..n {
         let s = input(fixed, r);
+        let see = |f: &Function| see(f, &s, results, granted, steps(k));
         // A side that does not end in time is no witness.
-        if let (Some((x, _)), Some((y, _))) = (see(a, &s, results, granted), see(b, &s, results, granted))
+        if let (Some((x, _)), Some((y, _))) = (see(a), see(b))
             && x != y
         {
             return Some(format!("{:x?}\n{:x?}\n{:x?}", s.locs, (&x.0, &x.1, &x.2), (&y.0, &y.1, &y.2)));
+        }
+    }
+    None
+}
+
+/// An input for which one side ends and the other one goes on for longer than a proof allows. Both sides come to their
+/// cuts together, and between two of them a side passes no node of its cover twice; `nodes` says how many there are.
+pub fn longer(
+    f: [&Function; 2],
+    nodes: [usize; 2],
+    fixed: &[(Loc, u128)],
+    r: &mut Rng,
+    n: usize,
+    granted: Granted,
+) -> Option<String> {
+    for k in 0..n {
+        let s = input(fixed, r);
+        let runs = f.map(|f| go(f, &mut s.clone(), granted, steps(k)));
+        for (side, other) in [(0, 1), (1, 0)] {
+            let ends = |s: usize| matches!(runs[s].0, End::Ret(_) | End::Trap(_));
+            let took = runs[side].1.blocks;
+            if ends(side) && !ends(other) && (took + 1) * nodes[other] < steps(k) {
+                return Some(format!("{took} blocks against more than {}, with {:x?}", runs[other].1.blocks, s.locs));
+            }
         }
     }
     None
@@ -265,9 +312,10 @@ pub fn more_with(
     n: usize,
     granted: Granted,
 ) -> Option<String> {
-    for _ in 0..n {
+    for k in 0..n {
         let s = input(fixed, r);
-        if let (Some((_, x)), Some((_, y))) = (see(a, &s, &[], granted), see(b, &s, &[], granted)) {
+        let see = |f: &Function| see(f, &s, &[], granted, steps(k));
+        if let (Some((_, x)), Some((_, y))) = (see(a), see(b)) {
             let read = y.read.iter().find(|a| !x.read.contains(a) && !x.written.contains(a));
             if let Some(a) = read.or(y.written.difference(&x.written).next()) {
                 return Some(format!("{a:#x} is used by one only, with {:x?}", s.locs));

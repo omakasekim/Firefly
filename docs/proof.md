@@ -7,8 +7,8 @@ looks for proofs and counterexamples; an error there loses a proof but cannot ma
 
 ## The claim
 
-For every state at the entry for which the assumptions hold, the original and the candidate have the same behaviours.
-A behaviour is
+For every state at the entry for which the assumptions hold, the original and the candidate have the same behaviours. A
+behaviour is
 
 - the sequence of calls: the address that is called, the registers that can carry arguments (the integer and vector
   arguments of the calling convention, and all of `rax` and `r10`), the arguments on the stack, and all memory outside
@@ -22,32 +22,37 @@ A behaviour is
 the two sets are equal.
 
 **The frame** is the memory from 1 MiB below the stack pointer at the entry (`sp`) up to the end of the return address,
-which stands at `sp`. On Windows the 32 bytes above it belong to the frame too: a caller leaves them to the function, and
-compilers save registers there. When the function ends, the frame is dead, and what is left there is not compared.
+which stands at `sp`. On Windows the 32 bytes above it belong to the frame too: a caller leaves them to the function,
+and compilers save registers there. When the function ends, the frame is dead, and what is left there is not compared.
 
-**The function's own arguments on the stack** come next. The calling convention gives them to the function, and compilers
-use them like local variables. But this is not taken for granted without a word: see below.
+**The function's own arguments on the stack** come next. The calling convention gives them to the function, and
+compilers use them like local variables. But this is not taken for granted without a word: see below.
 
 ## What a proof consists of
 
-1. **Two covers.** The nodes of a cover are copies of the blocks of a function; node 0 is the entry. For every way out of
-   a block, an edge says which copy comes next: always the same one, or one that depends on the value of a register or
-   of a place in the frame, or "never". Copies are how a flattened dispatcher becomes a loop again.
+1. **Two covers.** The nodes of a cover are copies of the blocks of a function; node 0 is the entry. For every way out
+   of a block, an edge says which copy comes next: always the same one, or one that depends on the value of a register
+   or of a place in the frame, or "never". Copies are how a flattened dispatcher becomes a loop again.
 2. **Cuts**: pairs of nodes, one of each side, each with a relation between the two states: definitions of places by
    others, comparisons, and addresses that are not in the frame. The first cut is the entry, whose relation says that
-   both states are equal.
+   both states are equal. A cut may name other copies of the same two blocks from which both sides go on (`Cut::on`).
 3. **Pairs of calls** and **pairs of `Havoc` statements** that belong together.
 4. **The memory model** (below), and which questions are asked in normal form.
 
-`check_shape` refuses a proof unless every edge leads to a copy of the right block, node 0 is never a target, every
-cycle of each cover passes a cut, every definition of a relation refers to earlier ones only, and no `Havoc` is paired
-twice.
+`check_shape` refuses a proof unless every edge leads to a copy of the right block, node 0 is never a target, a cut goes
+on in copies of its own blocks, every definition of a relation refers to earlier ones only, and no `Havoc` is paired
+twice. A cycle that passes no cut is refused while the questions are made.
 
 ## Why it suffices
 
 **Covers.** By induction over the steps of a run, a run of the function is a run through the cover: the edge that is
 taken leads to a copy of the block that the function goes to. An edge "never", also as the rest of an edge with cases,
 is a question of its own: it must be impossible from every cut.
+
+**Another copy.** Which copy of a block a run is in, is a matter of names: the state does not have it, and what the
+function does next does not depend on it. So a run through the cover may change to another copy of the block at any
+time. A cut makes use of this where one loop goes with two loops of the other side: with the first one it does four
+rounds for each round, and with the second one it goes one by one.
 
 **Segments.** From each cut both sides are executed symbolically up to the next cut, call, return or trap. There is no
 cycle without a cut, so a segment is a finite graph without cycles; where ways join, the states are merged with
@@ -61,7 +66,7 @@ with it. The answer to all has to be `unsat`.
 **Induction.** Let the relation of a cut hold. The guards of the ends of one side cover all cases, so exactly one end of
 each side happens. The questions show that they fit, that everything observable there is equal, and that the relation of
 the next cut holds. So by induction over the cuts and calls that are passed, both runs make the same calls and end in
-the same way.
+the same way. A relation may also be plainly false. The questions then show that no way leads to that cut.
 
 **Termination.** Both sides go from cut to cut together. If one passes infinitely many, so does the other, and between
 two cuts there is no cycle. So one ends exactly if the other does.
@@ -82,10 +87,10 @@ preserves (on Windows `xmm6` to `xmm15` are among them), and `rsp`, keep their v
 **What a callee leaves.** A callee saves registers on its part of the stack, and those need not be the same on both
 sides. In `Split` every byte there is an unknown of each side of its own, as said above. In the other two models the
 frame is part of one memory that both sides share, so there it needs more care. The proof names for each call an offset
-that the callee's part does not reach beyond (`Call::dead`), and the kernel refuses a proof with a call for which that is
-not so. Before a cut, the calls count from which the cut can be reached in both covers. A byte below the largest of their
-offsets that neither side writes at a constant distance is, when it is read at a constant distance, a new unknown for
-each read.
+that the callee's part does not reach beyond (`Call::dead`), and the kernel refuses a proof with a call for which that
+is not so. Before a cut, the calls count from which the cut can be reached in both covers, also by way of cuts that go
+on in another copy. A byte below the largest of their offsets that neither side writes at a constant distance is, when
+it is read at a constant distance, a new unknown for each read.
 
 What an address leads to that is not at a constant distance is not known, so it could be such a byte. Then the encoding
 gives both sides the same byte, and the result names `DeadStack`: what the original does, does not depend on these
@@ -123,9 +128,9 @@ be there, and may write there. If the byte was the same on both sides before the
 afterwards, and otherwise one for each. So what a function has read there before the call is not known to be there after
 it.
 
-If the frames have different sizes, the byte at one distance from `rsp` can lie in the frame of the original, while in the
-candidate it is the return address or something above it. A callee that changes its argument would change something else
-there. So such a byte counts as different if one side has written it, whatever it holds.
+If the frames have different sizes, the byte at one distance from `rsp` can lie in the frame of the original, while in
+the candidate it is the return address or something above it. A callee that changes its argument would change something
+else there. So such a byte counts as different if one side has written it, whatever it holds.
 
 ## The arguments of the function itself
 
@@ -139,8 +144,8 @@ distance. Two things are named in the result then, each only if it is needed:
 
 - `OwnArgs`: the original has got these arguments, and no address from elsewhere leads there, nor does a callee look at
   them.
-- `SpentArgs`: the caller does not look at them after the return. Whether the bytes are the same at the end of both sides
-  is a question of its own, and only if it has no answer is this taken for granted.
+- `SpentArgs`: the caller does not look at them after the return. Whether the bytes are the same at the end of both
+  sides is a question of its own, and only if it has no answer is this taken for granted.
 
 What the original does not use itself is never taken for one of its arguments. A candidate that writes there is wrong.
 
@@ -186,8 +191,8 @@ loads a value before the test whether the pointer is null is wrong for a null po
 
 So in each segment every access of the candidate is compared with those of the original: whenever the candidate reads a
 byte there, the original reads or writes it in the same segment, and what the candidate writes, the original writes.
-Between the cuts there is no call, so nobody can see which of them comes first. The frame is there for every function, and
-so are bytes that the caller of the gate has given as constants.
+Between the cuts there is no call, so nobody can see which of them comes first. The frame is there for every function,
+and so are bytes that the caller of the gate has given as constants.
 
 A proof does not fail if this cannot be shown. Then the result names the blocks of the candidate in `MoreAccesses`. That
 happens also if the original does make the access, but in another segment, for example once before a loop. Where the
@@ -206,18 +211,22 @@ that, a candidate could write to the table, read the old value according to the 
 Solvers fail on equations such as `(x ^ y) + 2 * (x & y) = x + y` as soon as products are mixed in. `mba.rs` writes a
 term as a polynomial modulo 2^w whose variables are conjunctions of bits:
 
-- A function of bits of `n` terms is a sum of the 2^n conjunctions with whole coefficients, because at each bit it is
-  a function of `n` bits, and a sum over the bits with the weights 2^k keeps equations between them.
+- A function of bits of `n` terms is a sum of the 2^n conjunctions with whole coefficients, because at each bit it is a
+  function of `n` bits, and a sum over the bits with the weights 2^k keeps equations between them.
 - Sums, products by constants and products of polynomials modulo 2^w are those of the ring.
-- Shifts by constants, slices, extensions and concatenations are rewritten only where the identity holds for all
-  values; the tests compare each of them with the interpreter on random values.
-
+- Shifts by constants, slices, extensions and concatenations are rewritten only where the identity holds for all values;
+  the tests compare each of them with the interpreter on random values.
 - Compilers divide by a constant `d` with a product and a shift. If `x < 2^n` and `0 <= m * d - 2^s <= 2^(s - n)`, then
-  `x * m / 2^s = x / d + x * (m * d - 2^s) / (d * 2^s)`, and the second part is below `1 / d`. So the whole parts are the
-  same, and both are written as one division of `n` bits. The condition is checked with exact numbers; the product must
-  fit its width. The tests try every factor up to 256 and every shift for all numbers of 6 bits.
-- The bits of a sum up to bit `h` depend only on the bits up to `h` of what is added, so a slice of a sum is first cut off
-  above.
+  `x * m / 2^s = x / d + x * (m * d - 2^s) / (d * 2^s)`, and the second part is below `1 / d`. So the whole parts are
+  the same, and both are written as one division of `n` bits. The condition is checked with exact numbers; the product
+  must fit its width. The tests try every factor up to 256 and every shift for all numbers of 6 bits.
+- A remainder is `a - (a / b) * b`, also for `b = 0`, where `a` is left and the quotient does not matter. This lies
+  between 0 and `a`, so it is the same in more bits.
+- The bits of a sum up to bit `h` depend only on the bits up to `h` of what is added, so a slice of a sum is first cut
+  off above.
+- `a = b` holds exactly if `a - b` is zero, so an equation is written as that difference, with what is subtracted on the
+  other side. If the difference is a remainder, it is zero in more bits exactly if it is zero in as many as the division
+  has.
 
 Two terms with the same polynomial are equal. In a question that is asked in this form, equal terms are replaced by one.
 This is a step that no solver has confirmed, so the certificate lists every equation used (`merges`), and
@@ -243,19 +252,34 @@ A question counts as answered only if the first line of the output is exactly `u
 find the relations. At the end the kernel makes all questions from the finished proof again, and each has to be
 answered.
 
-A hard question may be put in another way: each goal alone, in normal form, or without some of the conditions. To leave
-a condition out is always allowed, as what follows from less follows from more. Before the normal form is made, a
-condition `x = t` with an unknown `x` that does not occur in `t` is used up: `t` takes the place of `x` everywhere.
-Values that violate a goal before do so afterwards, and values that do so afterwards do so before if `x` gets the value
-of `t`. If the condition speaks of some bits of `x` only, the others become new unknowns. The proof says how each
-question is put, so the certificate has the questions that were really answered.
+A hard question may be put in another way: each goal alone, in normal form, without some of the conditions, or with
+functions of which nothing is known in the place of products, quotients and remainders. To leave a condition out is
+always allowed, as what follows from less follows from more. And what holds whatever a function computes holds for the
+product too, as long as each operation in each width has a function of its own. Such a question is easy where both sides
+come to the same products on different ways, which is hard to see with the products themselves. Before the normal form
+is made, a condition `x = t` with an unknown `x` that does not occur in `t` is used up: `t` takes the place of `x`
+everywhere. Values that violate a goal before do so afterwards, and values that do so afterwards do so before if `x`
+gets the value of `t`. If the condition speaks of some bits of `x` only, the others become new unknowns. What the
+remaining conditions say of a term, that it is true or false or one of some numbers, is used in the goals and in the
+conditions that come after it in a fixed order. Each condition then says the same as before wherever those before it
+hold, so all together hold for the same values as before.
+
+A goal may also be taken apart. Where ways have joined, a value is a choice between those that it had on each way, and
+the two sides may tell their ways by different conditions. Then each way gets a goal of its own: it was another way, or
+what is left of the goal holds. The ways come from a condition and its opposite, so there is none that is not asked for,
+except those that contradict what is given. And where two addresses have the same lower half, one takes the place of the
+other, and that they are the same becomes a part of the goal. This asks for more than the goal says, never for less: if
+the two can differ, the question has another answer, and nothing is proven by it.
+
+The proof says how each question is put, so the certificate has the questions that were really answered.
 
 ## The certificate
 
 A certificate has both functions as text, the proof, and all questions as SMT-LIB files.
 
-- `recheck` asks a solver all questions. This needs no other part of Firefly: any solver that knows `QF_ABV` can do it by
-  hand, and it does not have to be the one that found the proof.
+- `recheck` asks a solver all questions. This needs no other part of Firefly: any solver that knows bit vectors, arrays
+  and functions without a meaning (`QF_AUFBV`) can do it by hand, and it does not have to be the one that found the
+  proof.
 - `verify` also makes the questions anew from the functions and the proof, and compares them with the stored ones.
   Without this, one has to believe that the questions belong to the functions.
 
@@ -263,10 +287,12 @@ A certificate has both functions as text, the proof, and all questions as SMT-LI
 
 All of this runs with the tests. Where a variable is named, a larger number in it makes the run longer.
 
-- **Mutants** (`tests/mutants.rs`, `FIREFLY_MUTANTS`). Random functions get right candidates, and these are changed in one
-  place. What the gate calls proven is run against the original by an interpreter that shares no code with the gate, with
-  callees that change everything they may and leave the registers they have saved where a caller could read them. It also
-  records which bytes each side uses, and compares that with what the result says.
+- **Mutants** (`tests/mutants.rs`, `FIREFLY_MUTANTS`). Functions that a compiler made with and without optimization, and
+  others written by hand, have right candidates, among them loops that do two or three rounds at once. These are changed
+  at random in one place. What the gate calls proven is run against the original by an interpreter that shares no code
+  with the gate, with callees that change everything they may and leave the registers they have saved where a caller
+  could read them. It also looks whether one side goes on for longer than the proof allows after the other has ended,
+  and it records which bytes each side uses and compares that with what the result says.
 - **Forged proofs** (`tests/tampered.rs`, `FIREFLY_FORGERIES`). Proofs of right candidates are changed at random and
   presented for wrong ones. The kernel must neither accept one nor fail with a panic.
 - **Altered certificates.** A question that is missing, added or replaced, another function, something open that is not
@@ -275,6 +301,9 @@ All of this runs with the tests. Where a variable is named, a larger number in i
 - **Hard cases by hand** (the other files in `tests`): functions that differ for one input only, only in memory, only in
   whether they end, only in a flag, through two pointers to one place, through a frame whose address escapes, in the
   return address, in undefined values, in what a callee does with the stack, or in arguments that they have got there.
+- **Loops that do not go in step** (`tests/unrolled.rs`): several rounds at once, a round before the loop or behind it,
+  a loop in two parts, with the usual mistakes in the last rounds and in the limits.
+- **Time** (`tests/limits.rs`): a check ends when its time is over, whatever the functions look like.
 - **The encoding** (`tests/encoding.rs`) is compared with the interpreter, and the text for the solver with the terms.
 
 ## What is taken for granted
@@ -303,9 +332,13 @@ Always taken for granted, whatever the result says:
 - The lifted functions mean what the machine code does. That is a matter of `firefly-lift`.
 - The bases of `fs` and `gs` do not change.
 - At most 1 MiB of stack is used by one frame.
+- After the return nobody looks at a register that is not compared. These are the ones that every callee may change and
+  that carry no result: on System V `rcx`, `rsi`, `rdi`, `r8` to `r11` and `xmm2` to `xmm15`. Code by hand may do so,
+  and so may a compiler that knows both the function and its caller. Then name the register as an output.
 - A callee returns, or it never comes back. An exception that passes through the function, and somebody who walks the
   stack or looks at registers meanwhile, are not covered.
-- Time, and everything a processor does that is not in the state (caches, flags of the floating-point unit), do not count.
+- Time, and everything a processor does that is not in the state (caches, flags of the floating-point unit), do not
+  count.
 - The solver is right when it says `unsat`. A second one can be asked with `recheck`.
 
 ## Refuted and bounded
@@ -320,4 +353,23 @@ functions leave in their own arguments on the stack is no reason to call a candi
 goes on longer are left out; or, if there are no loops, only small values in the registers are looked at. The result
 says which inputs were covered. There is no certificate for it, and a difference beyond the bound is possible.
 
-**Unknown** means unknown. It is never treated as a yes.
+**Unknown** means unknown. It is never treated as a yes. The reason that is given may help to find out more: if there is
+an input for which the original returns and the candidate was still running after thousands of blocks, it is named. That
+is no refutation, as the candidate may be only slow; but if it comes back to a state in which it was before, with
+nothing from outside in between, it never ends, and then it is refuted.
+
+## What the search does not find
+
+What is proven is so, but not all that is so is proven. The search looks for places where both sides are at the same
+time, and for simple relations between their values: equal ones, sums of a few of them with factors, comparisons with
+each other and with numbers. It does not find
+
+- loops whose rounds have nothing to do with each other: another algorithm, two loops that became one, an inner loop
+  that became the outer one, a formula in the place of a loop that may have many rounds;
+- facts about many places in memory at once, such as "the array is sorted so far", and an array in the frame that lies
+  at another distance from the stack pointer in the candidate;
+- a call that only one of the functions makes, because the other one has the code of the callee in itself;
+- what the solver needs too long for, mostly products and quotients of unknown numbers that both sides compute in
+  different ways.
+
+Such candidates end as bounded or unknown.

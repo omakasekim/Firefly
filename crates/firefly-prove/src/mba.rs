@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use firefly_ir::{BinOp, UnOp, Width, eval, mask};
+use firefly_ir::{BinOp, CmpOp, UnOp, Width, eval, mask};
 
 use crate::term::{MEM, Node, T, Terms};
 
@@ -21,8 +21,12 @@ use crate::term::{MEM, Node, T, Terms};
 const ATOMS: usize = 6;
 const MONOMIALS: usize = 256;
 const DEGREE: usize = 8;
-/// So many nodes are brought into normal form for one question.
+/// So many quotients in a sum are looked at to find out whether it is a remainder.
+const QUOTIENTS: usize = 4;
+/// So many nodes are brought into normal form for one question, and so much is done for that, counted in steps of about
+/// a nanosecond. No clock may decide here: the same question has to come out the next time.
 const STEPS: usize = 60_000;
+const WORK: usize = 1_000_000_000;
 /// So many layers of sums inside of bitwise operations are cut or extended at once.
 const NESTED: usize = 150;
 
@@ -89,6 +93,7 @@ pub struct Normal {
     /// The term that is made of the normal form.
     canon: HashMap<T, T>,
     steps: usize,
+    work: usize,
     /// Questions inside of questions.
     depth: u8,
     /// How deep small terms are unfolded just now.
@@ -101,6 +106,11 @@ pub type Merge = (T, T);
 impl Normal {
     pub fn new() -> Normal {
         Normal::default()
+    }
+
+    /// A new question, with all steps to spend.
+    pub fn begin(&mut self) {
+        (self.steps, self.work) = (0, 0);
     }
 
     /// Whether the two terms have the same normal form. Then they are equal for all values.
@@ -136,6 +146,29 @@ impl Normal {
         (roots.iter().map(|r| new[r]).collect(), merges)
     }
 
+    /// Two addresses with the same lower half are mostly the same: one side counts in 32 bits and the other one in 64, and
+    /// no run comes to where that matters. Here one takes the place of the other, and that they are the same becomes a
+    /// part of the goal. So the goal holds wherever the result does.
+    pub fn addresses(&mut self, t: &mut Terms, goal: T) -> T {
+        let mut first: HashMap<T, T> = HashMap::new();
+        let mut new: HashMap<T, T> = HashMap::new();
+        let mut all = t.bool(true);
+        for x in t.reachable(&[goal]) {
+            let mut y = t.replace_children(x, &new);
+            if let Node::Select(_, a) | Node::Store(_, a, _) = t.node(y) {
+                let low = t.extract(31, 0, a);
+                let b = *first.entry(self.form(t, low)).or_insert(a);
+                if a != b {
+                    let same = t.eq(a, b);
+                    all = t.and(all, same);
+                    y = t.replace_children(y, &HashMap::from([(a, b)]));
+                }
+            }
+            new.insert(x, y);
+        }
+        t.and(all, new[&goal])
+    }
+
     /// The term made of the normal form. It is equal to the given one.
     pub fn form(&mut self, t: &mut Terms, x: T) -> T {
         self.of(t, x)
@@ -150,7 +183,7 @@ impl Normal {
                 continue;
             }
             self.steps += 1;
-            if self.steps > STEPS || t.width(y) == MEM {
+            if self.steps > STEPS || self.work > WORK || t.width(y) == MEM {
                 self.canon.insert(y, y);
                 todo.pop();
                 continue;
@@ -167,7 +200,12 @@ impl Normal {
                 None => {
                     // The operator with its operands in normal form. If a simplification makes something else of
                     // it, that may be arithmetic again, but it is equal, and that is enough.
-                    let r = t.replace_children(y, &kids);
+                    let r = if let Node::Cmp(CmpOp::Eq, a, b) = t.node(y) {
+                        self.equation(t, kids[&a], kids[&b])
+                    } else {
+                        None
+                    };
+                    let r = r.unwrap_or_else(|| t.replace_children(y, &kids));
                     self.canon.get(&r).copied().unwrap_or(r)
                 }
             };
@@ -180,6 +218,7 @@ impl Normal {
     /// The polynomial of a term that is in normal form already.
     fn poly(&mut self, t: &mut Terms, x: T) -> Poly {
         if let Some(p) = self.polys.get(&x) {
+            self.work += 50 * p.terms.len();
             return p.clone();
         }
         let w = t.width(x);
@@ -207,7 +246,7 @@ impl Normal {
                     }
                     BinOp::Mul => {
                         let (a, b) = (self.poly(t, a), self.poly(t, b));
-                        product(&a, &b)?
+                        product(&a, &b, &mut self.work)?
                     }
                     BinOp::Shl => {
                         let k = t.as_int(b)?;
@@ -215,15 +254,23 @@ impl Normal {
                     }
                     BinOp::And | BinOp::Or | BinOp::Xor => {
                         let (a, b) = (self.table(t, a), self.table(t, b));
-                        let c = combine(&a, &b, |x, y| eval::bin(op, w, x, y))?;
+                        let c = combine([&a, &b], &mut self.work, |x, y| eval::bin(op, w, x, y))?;
                         self.sum(t, &c, w)
                     }
                     BinOp::UDiv => self.divided(t, a, t.as_int(b)?, w)?,
-                    BinOp::URem => {
-                        let d = t.as_int(b)?;
-                        let q = self.divided(t, a, d, w)?;
-                        self.poly(t, a).plus(&q, d.wrapping_neg())
-                    }
+                    BinOp::URem => match t.as_int(b) {
+                        Some(d) => {
+                            let q = self.divided(t, a, d, w)?;
+                            self.poly(t, a).plus(&q, d.wrapping_neg())
+                        }
+                        // By zero the quotient is all ones and the remainder `a`, and that times zero is nothing.
+                        None => {
+                            let q = t.bin(BinOp::UDiv, a, b);
+                            let q = self.known(t, q)?;
+                            let (a, b, q) = (self.poly(t, a), self.poly(t, b), self.poly(t, q));
+                            a.plus(&product(&q, &b, &mut self.work)?, u128::MAX)
+                        }
+                    },
                     BinOp::LShr => {
                         let k = u8::try_from(t.as_int(b)?).ok().filter(|k| *k < w)?;
                         if let Some(q) = self.quotient(t, x, k, w) {
@@ -253,7 +300,7 @@ impl Normal {
                             atoms.push(self.cut(t, *x, hi)?);
                         }
                         let g = self.conjunction(t, atoms, g.mask & mask(w), w)?;
-                        part = product(&part, &g)?;
+                        part = product(&part, &g, &mut self.work)?;
                     }
                     p = p.plus(&part, 1);
                 }
@@ -299,6 +346,42 @@ impl Normal {
         (p.terms.len() <= MONOMIALS).then(|| self.tidy(t, p))
     }
 
+    /// An equation says that a difference is zero, and that has one form however it is written. Nothing where what is there
+    /// is simpler: with a remainder on one side, or with bitwise operations.
+    fn equation(&mut self, t: &mut Terms, a: T, b: T) -> Option<T> {
+        let w = t.width(a);
+        if w < 2 || w == MEM {
+            return None;
+        }
+        let (a, b) = (self.poly(t, a), self.poly(t, b));
+        let p = self.tidy(t, a.plus(&b, u128::MAX));
+        for p in [&p, &p.scale(u128::MAX)] {
+            if let Some(of) = self.divides(t, p) {
+                let r = self.left_over(t, of, t.width(of[2]))?;
+                let (r, zero) = (self.sum_of(t, r), t.int(t.width(of[2]), 0));
+                return Some(t.eq(r, zero));
+            }
+        }
+        let whole = |g: &Gen| matches!(g.atoms[..], [a] if g.mask == possible(t, a) & mask(w));
+        if !p.terms.keys().flatten().all(whole) || [&a, &b].into_iter().any(|p| self.divides(t, p).is_some()) {
+            return None;
+        }
+        // The first product has the smaller one of the two factors, and what is subtracted then goes to the other side.
+        let small = |c: u128| c <= c.wrapping_neg() & mask(w);
+        let first = p.terms.iter().find(|(m, _)| !m.is_empty());
+        let p = if first.is_none_or(|(_, c)| small(*c)) { p } else { p.scale(u128::MAX) };
+        let (mut left, mut right) = (Poly::int(w, 0), Poly::int(w, 0));
+        for (m, c) in p.terms {
+            if !m.is_empty() && small(c) {
+                left.add(m, c);
+            } else {
+                right.add(m, c.wrapping_neg() & mask(w));
+            }
+        }
+        let (left, right) = (self.build(t, left), self.build(t, right));
+        Some(t.eq(left, right))
+    }
+
     /// The quotient of a term and a constant, in `w` bits.
     fn divided(&mut self, t: &mut Terms, x: T, d: u128, w: Width) -> Option<Poly> {
         if d < 2 || d.is_power_of_two() {
@@ -337,30 +420,46 @@ impl Normal {
         Some(self.poly(t, q))
     }
 
-    /// The extension of `u - d * (u / d)`. It lies between 0 and `d`, so it is the same in more bits.
+    /// The extension of `u - d * (u / d)`. It lies between 0 and `u`, also if `d` is zero, so it is the same in more
+    /// bits.
     fn remainder(&mut self, t: &mut Terms, a: T, w: Width) -> Option<Poly> {
-        let from = t.width(a);
         let p = self.polys.get(&a)?.clone();
-        for (m, c) in &p.terms {
-            let [Gen { atoms, .. }] = m.as_slice() else { continue };
-            let [atom] = atoms.as_slice() else { continue };
+        let of = self.divides(t, &p)?;
+        self.left_over(t, of, w)
+    }
+
+    /// The dividend, the divisor and the quotient, if a polynomial is a remainder.
+    fn divides(&mut self, t: &mut Terms, p: &Poly) -> Option<[T; 3]> {
+        if p.terms.len() < 2 {
+            // The quotient itself, or something else that is no difference.
+            return None;
+        }
+        let mut tried = 0;
+        for g in p.terms.keys().flatten() {
+            let [atom] = g.atoms.as_slice() else { continue };
             let q = if let Node::Zext(_, q) = t.node(*atom) { q } else { *atom };
             let Node::Bin(BinOp::UDiv, u, d) = t.node(q) else { continue };
-            let Some(d) = t.as_int(d) else { continue };
-            if d == 0 || *c != d.wrapping_neg() & mask(from) {
-                continue;
+            tried += 1;
+            if tried > QUOTIENTS {
+                return None;
             }
-            let (whole, part) = (t.zext(from, u), t.zext(from, q));
-            let (whole, part) = (self.known(t, whole)?, self.known(t, part)?);
-            let expected = self.poly(t, whole).plus(&self.poly(t, part), d.wrapping_neg());
-            if self.tidy(t, expected) != p {
-                continue;
+            if self.left_over(t, [u, d, q], p.w)? == *p {
+                return Some([u, d, q]);
             }
-            let (whole, part) = (t.zext(w, u), t.zext(w, q));
-            let (whole, part) = (self.known(t, whole)?, self.known(t, part)?);
-            return Some(self.poly(t, whole).plus(&self.poly(t, part), d.wrapping_neg()));
         }
         None
+    }
+
+    /// `u - q * d` in `w` bits.
+    fn left_over(&mut self, t: &mut Terms, of: [T; 3], w: Width) -> Option<Poly> {
+        let mut wide = of.map(|x| {
+            let x = t.zext(w, x);
+            let x = self.known(t, x)?;
+            Some(self.poly(t, x))
+        });
+        let [u, d, q] = &mut wide;
+        let r = u.take()?.plus(&product(q.as_ref()?, d.as_ref()?, &mut self.work)?, u128::MAX);
+        Some(self.tidy(t, r))
     }
 
     /// Compilers divide by a constant with a product and a shift. For `x < 2^n` and `0 <= m * d - 2^s <= 2^(s - n)`,
@@ -489,7 +588,7 @@ impl Normal {
         let mut c = Table { atoms: vec![], rows: vec![m] };
         for a in atoms {
             let a = self.table(t, a);
-            c = combine(&c, &a, |x, y| x & y)?;
+            c = combine([&c, &a], &mut self.work, |x, y| x & y)?;
         }
         Some(self.sum(t, &c, w))
     }
@@ -532,9 +631,9 @@ impl Normal {
             for (k, x) in parts.iter().enumerate() {
                 let x = self.table(t, *x);
                 let on = i >> k & 1 == 1;
-                c = combine(&c, &x, |p, q| p & if on { q } else { !q & mask(w) })?;
+                c = combine([&c, &x], &mut self.work, |p, q| p & if on { q } else { !q & mask(w) })?;
             }
-            out = combine(&out, &c, |p, q| p | q)?;
+            out = combine([&out, &c], &mut self.work, |p, q| p | q)?;
         }
         Some(self.sum(t, &out, w))
     }
@@ -542,13 +641,13 @@ impl Normal {
     /// A term in normal form as a bitwise function, if it is one of more than itself or a simple one.
     fn bits(&mut self, t: &mut Terms, x: T) -> Option<Table> {
         let p = self.poly(t, x);
-        table_of(&p)
+        table_of(&p, &mut self.work)
     }
 
     /// Any term in normal form as a bitwise function, if need be of itself.
     fn table(&mut self, t: &mut Terms, x: T) -> Table {
         let p = self.poly(t, x);
-        if let Some(b) = table_of(&p) {
+        if let Some(b) = table_of(&p, &mut self.work) {
             return b;
         }
         let w = p.w;
@@ -569,7 +668,7 @@ impl Normal {
     fn shifted(&mut self, t: &mut Terms, p: &Poly) -> Option<Table> {
         let k = p.terms.values().map(|c| c.trailing_zeros()).min().filter(|k| *k > 0)?;
         let q = Poly { w: p.w, terms: p.terms.iter().map(|(m, c)| (m.clone(), c >> k)).collect() };
-        let mut b = table_of(&q)?;
+        let mut b = table_of(&q, &mut self.work)?;
         let n = t.int(p.w, k.into());
         for a in &mut b.atoms {
             *a = t.bin(BinOp::Shl, *a, n);
@@ -583,9 +682,9 @@ impl Normal {
             for (j, a) in b.atoms.iter().enumerate() {
                 let x = Table { atoms: vec![*a], rows: vec![0, mask(p.w)] };
                 let on = i >> j & 1 == 1;
-                c = combine(&c, &x, |p, q| p & if on { q } else { !q })?;
+                c = combine([&c, &x], &mut self.work, |p, q| p & if on { q } else { !q })?;
             }
-            out = combine(&out, &c, |p, q| p | q)?;
+            out = combine([&out, &c], &mut self.work, |p, q| p | q)?;
         }
         Some(out)
     }
@@ -593,6 +692,7 @@ impl Normal {
     /// The polynomial of a bitwise function.
     fn sum(&mut self, t: &mut Terms, f: &Table, w: Width) -> Poly {
         let mut p = Poly::int(w, f.rows[0]);
+        self.work += 200 * 3usize.pow(f.atoms.len() as u32);
         for set in 1..f.rows.len() {
             let atoms: Vec<T> = members(set).map(|i| f.atoms[i]).collect();
             let can = atoms.iter().fold(mask(w), |m, a| m & possible(t, *a));
@@ -657,6 +757,7 @@ impl Normal {
             }
         }
         for (atoms, parts) in alone {
+            self.work += usize::from(w) * (4 + 2 * parts.len());
             let can = atoms.iter().fold(mask(w), |m, a| m & possible(t, *a));
             let mut groups: Vec<(u128, u128)> = vec![];
             for j in (0..w).filter(|j| can >> j & 1 == 1) {
@@ -677,8 +778,23 @@ impl Normal {
         out
     }
 
-    /// The term of a polynomial. The same polynomial always gives the same term.
+    /// The term of a polynomial. The same polynomial always gives the same term. A remainder is computed in as many bits
+    /// as the division has.
     fn build(&mut self, t: &mut Terms, p: Poly) -> T {
+        if let Some(of) = self.divides(t, &p)
+            && t.width(of[2]) < p.w
+            && let Some(small) = self.left_over(t, of, t.width(of[2]))
+        {
+            let r = self.sum_of(t, small);
+            let r = t.zext(p.w, r);
+            self.polys.entry(r).or_insert(p);
+            self.canon.insert(r, r);
+            return r;
+        }
+        self.sum_of(t, p)
+    }
+
+    fn sum_of(&mut self, t: &mut Terms, p: Poly) -> T {
         let w = p.w;
         let mut sum: Option<T> = None;
         for (m, c) in &p.terms {
@@ -747,12 +863,12 @@ fn unshift(t: &Terms, atoms: &[T]) -> Option<(Vec<T>, u32)> {
     Some((out, by? as u32))
 }
 
-/// The bits of a term that can be 1.
 /// How many bits a number that fits the mask may have.
 fn bits(mask: u128) -> Width {
     (128 - mask.leading_zeros()) as Width
 }
 
+/// The bits of a term that can be 1.
 fn possible(t: &Terms, x: T) -> u128 {
     let w = t.width(x);
     match t.node(x) {
@@ -770,9 +886,10 @@ fn possible(t: &Terms, x: T) -> u128 {
     }
 }
 
-fn product(a: &Poly, b: &Poly) -> Option<Poly> {
+fn product(a: &Poly, b: &Poly, work: &mut usize) -> Option<Poly> {
     let mut p = Poly { w: a.w, terms: BTreeMap::new() };
     for (m, c) in &a.terms {
+        *work += 300 * b.terms.len();
         for (n, d) in &b.terms {
             let mut k: Vec<Gen> = m.iter().chain(n).cloned().collect();
             k.sort_unstable();
@@ -796,13 +913,14 @@ fn product(a: &Poly, b: &Poly) -> Option<Poly> {
 }
 
 /// A function of the atoms of both, from the values of both.
-fn combine(a: &Table, b: &Table, f: impl Fn(u128, u128) -> u128) -> Option<Table> {
+fn combine([a, b]: [&Table; 2], work: &mut usize, f: impl Fn(u128, u128) -> u128) -> Option<Table> {
     let mut atoms: Vec<T> = a.atoms.iter().chain(&b.atoms).copied().collect();
     atoms.sort_unstable();
     atoms.dedup();
     if atoms.len() > ATOMS {
         return None;
     }
+    *work += (200 + 20 * atoms.len()) << atoms.len();
     let place =
         |x: &Table| -> Vec<usize> { x.atoms.iter().map(|y| atoms.iter().position(|z| z == y).unwrap_or(0)).collect() };
     let (pa, pb) = (place(a), place(b));
@@ -825,7 +943,7 @@ fn combine(a: &Table, b: &Table, f: impl Fn(u128, u128) -> u128) -> Option<Table
 
 /// The polynomial as a bitwise function, if it is one: on each bit position the coefficients have to add up to 0 or 1
 /// for every choice of the atoms.
-fn table_of(p: &Poly) -> Option<Table> {
+fn table_of(p: &Poly, work: &mut usize) -> Option<Table> {
     let w = p.w;
     let mut atoms: Vec<T> = vec![];
     for m in p.terms.keys() {
@@ -852,6 +970,7 @@ fn table_of(p: &Poly) -> Option<Table> {
     let zero = p.constant();
     let mut rows = vec![0u128; 1 << atoms.len()];
     for (i, row) in rows.iter_mut().enumerate() {
+        *work += usize::from(w) * (2 + 2 * parts.len());
         for j in 0..w {
             // Position j counts 2^j, so only this many bits of its coefficient matter.
             let m = mask(w - j);
@@ -871,13 +990,22 @@ fn table_of(p: &Poly) -> Option<Table> {
     Some(Table { atoms, rows })
 }
 
-/// A guess of how hard a term is for a solver.
+/// A guess of how hard a term is for a solver. What `memo` has is not looked at again.
 fn price(t: &Terms, x: T, memo: &mut HashMap<T, u64>) -> u64 {
-    for y in t.reachable(&[x]) {
+    let mut todo = vec![x];
+    while let Some(y) = todo.last().copied() {
         if memo.contains_key(&y) {
+            todo.pop();
             continue;
         }
-        let kids: u64 = t.children_of(y).iter().map(|k| memo.get(k).copied().unwrap_or(0)).fold(0, u64::saturating_add);
+        let kids = t.children_of(y);
+        let before = todo.len();
+        todo.extend(kids.iter().filter(|k| !memo.contains_key(k)));
+        if todo.len() > before {
+            continue;
+        }
+        todo.pop();
+        let kids: u64 = kids.iter().map(|k| memo[k]).fold(0, u64::saturating_add);
         let own = match t.node(y) {
             Node::Const(..) => 0,
             Node::Var(..) | Node::Mem(_) => 1,
@@ -943,6 +1071,10 @@ mod tests {
                     let (a, b) = (self.term(a), self.term(b));
                     self.t.concat(a, b)
                 }
+                Cmp(o, a, b) => {
+                    let (a, b) = (self.term(a), self.term(b));
+                    self.t.cmp(*o, a, b)
+                }
                 e => panic!("{e}"),
             }
         }
@@ -985,6 +1117,30 @@ mod tests {
             ("zx64((rax + rcx)[15:8])", "zx64(rax[15:8] + rcx[15:8])"),
         ] {
             assert!(!fixture(64).same(a, b, 64), "{a} is not {b}");
+        }
+    }
+
+    #[test]
+    fn equations() {
+        let mut x = fixture(64);
+        for (a, b) in [
+            ("rax + 1 == rcx", "rax == rcx - 1"),
+            ("rax + 1 == rcx", "rcx - rax == 1"),
+            ("rax - rcx == rdx", "rax == rdx + rcx"),
+            ("rax * rcx + 3 == rdx * 5", "3 - rdx * 5 == 0 - rcx * rax"),
+            ("rax + rcx + rdx == 0", "rax + rcx == 0 - rdx"),
+            ("(rax ^ rcx) + 2 * (rax & rcx) == rdx", "rdx - rcx == rax"),
+            ("rax + 7 == rax + 5", "0:1"),
+        ] {
+            assert!(x.same(a, b, 1), "{a} and {b}");
+        }
+        for (a, b) in [
+            ("rax + 1 == rcx", "rax == rcx + 1"),
+            ("rax == rcx", "rax == 0 - rcx"),
+            ("rax + rcx == 0", "rax == rcx"),
+            ("rax * 2 == rcx * 2", "rax == rcx"),
+        ] {
+            assert!(!x.same(a, b, 1), "{a} and {b}");
         }
     }
 
@@ -1047,6 +1203,31 @@ mod tests {
             let got = f.t.eval(&[c, form], &|v| u128::from(v) * 0x1234_5678_9abc_def1, &|_, _| 0);
             assert_eq!(got[0], got[1]);
         }
+    }
+
+    /// A remainder is what is left after the quotient, whatever the divisor is, and also in more bits.
+    #[test]
+    fn remainders_by_something_unknown() {
+        let minus = "t1:32 ^ t2:32";
+        let other = "(t1:32 | t2:32) - (t1:32 & t2:32)";
+        for (a, b, w) in [
+            ("t0:32 %u t1:32".to_string(), "t0:32 - (t0:32 /u t1:32) * t1:32".to_string(), 32),
+            ("zx64(t0:32 %u t1:32)".into(), "zx64(t0:32) - zx64(t0:32 /u t1:32) * zx64(t1:32)".into(), 64),
+            ("zx64(t0:32 %u t1:32)".into(), "zx64(t0:32 - t1:32 * (t0:32 /u t1:32))".into(), 64),
+            (format!("5 + t0:32 %u ({minus})"), format!("t0:32 + 5 - (t0:32 /u ({other})) * ({minus})"), 32),
+            (
+                "t0:32 %u t1:32 == t2:32".into(),
+                "zx64(t0:32) - zx64(t0:32 /u t1:32) * zx64(t1:32) == zx64(t2:32)".into(),
+                1,
+            ),
+            ("t0:32 %u 10 <u 3".into(), "zx64(t0:32) - zx64(t0:32 /u 10) * 10 <u 3".into(), 1),
+            ("t0:32 %u t1:32 == 0".into(), "zx64(t0:32) == zx64(t1:32) * zx64(t0:32 /u t1:32)".into(), 1),
+            ("t0:32 %u 7 == 0".into(), "(t0:32 /u 7) * 7 == t0:32".into(), 1),
+        ] {
+            assert!(fixture(32).same(&a, &b, w), "{a} is {b}");
+        }
+        assert!(!fixture(32).same("t0:32 %u t1:32", "t0:32 - t0:32 /u t1:32", 32));
+        assert!(!fixture(32).same("t0:32 %u t1:32", "t0:32 - (t0:32 /u t2:32) * t1:32", 32));
     }
 
     /// Every factor and shift for every number of 6 bits, whether it is a division or not.
@@ -1120,6 +1301,7 @@ mod tests {
                         f.t.concat(x, y)
                     }
                     5 => f.t.bin([BinOp::UDiv, BinOp::URem][next() as usize % 2], a, small),
+                    6 => f.t.bin([BinOp::UDiv, BinOp::URem][next() as usize % 2], a, b),
                     _ => f.t.bin(ops[next() as usize % 6], a, b),
                 };
                 all.push(x);

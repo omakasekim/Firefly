@@ -1,5 +1,5 @@
-//! `gate ORIGINAL CANDIDATE [MILLISECONDS [IMAGE..]]`: compares two functions in the text form. Read-only data that they
-//! name is taken from the images.
+//! `gate [--rax] ORIGINAL CANDIDATE [MILLISECONDS [IMAGE..]]`: compares two functions in the text form. Read-only data
+//! that they name is taken from the images. With `--rax` nothing but rax is a result: rdx and xmm0 may differ at a return.
 
 use std::process::ExitCode;
 
@@ -7,9 +7,13 @@ use firefly_ir::text;
 use firefly_prove::{Options, Verdict, check};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let rax = args.first().is_some_and(|a| a == "--rax");
+    if rax {
+        args.remove(0);
+    }
     let run = || -> Result<Verdict, String> {
-        let [_, a, b, rest @ ..] = args.as_slice() else {
+        let [a, b, rest @ ..] = args.as_slice() else {
             return Err("two files with one function each are needed".into());
         };
         let read = |p: &str| {
@@ -33,7 +37,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        if std::env::var_os("GATE_RAX_ONLY").is_some() {
+        if rax {
             o.outputs.clear();
         }
         let r = check(&a, &b, &o).map_err(|e| e.to_string())?;
@@ -50,15 +54,7 @@ fn main() -> ExitCode {
             match &v {
                 Verdict::Proven { assumptions, certificate } => {
                     assumptions.iter().for_each(|a| println!("assumed: {a}"));
-                    for c in &certificate.proof.cuts {
-                        println!("at nodes {} and {}:", c.at[0], c.at[1]);
-                        for d in &c.relation.defs {
-                            if let Some(v) = &d.is {
-                                println!("  {:?} {} = {v}", d.side, d.item);
-                            }
-                        }
-                        c.relation.facts.iter().for_each(|f| println!("  {f}"));
-                    }
+                    print!("{}", certificate.proof);
                 }
                 Verdict::Refuted(c) => println!("{}", c.difference),
                 Verdict::Bounded { limit, why, assumptions } => {

@@ -10,6 +10,7 @@ use firefly_ir::interp::State;
 use firefly_ir::{Function, Loc, RSP, mask};
 use firefly_prove::concrete::{self, Stop as End};
 use firefly_prove::kernel::{Kernel, Stop};
+use firefly_prove::mba::Normal;
 use firefly_prove::proof::{Cover, Cut, Edge, Memory, Node, Proof, Relation, Side};
 use firefly_prove::solver::Sat;
 use firefly_prove::term::{Node as Term, T, Terms};
@@ -33,7 +34,7 @@ fn proof(f: &Function, memory: Memory) -> Proof {
         memory,
         aligned: true,
         covers: [plain(f), plain(f)],
-        cuts: vec![Cut { at: [0, 0], relation: Relation::default() }],
+        cuts: vec![Cut { at: [0, 0], on: None, relation: Relation::default() }],
         calls: vec![],
         havoc: vec![],
         outputs: vec![],
@@ -188,6 +189,53 @@ fn the_solver_reads_what_the_terms_mean() {
     }
 }
 
+/// Functions of which nothing is known may stand for products and quotients. Different ones must not become the same.
+#[test]
+fn unknown_functions_are_kept_apart() {
+    use firefly_ir::BinOp::{Mul, SDiv, SRem, UDiv, URem};
+    let solver = Solver::default();
+    let ask = |t: &Terms, a: T, b: T| {
+        let mut s = String::from("(set-logic QF_AUFBV)\n");
+        assert!(t.smt_apart(&[a, b], &mut s), "there is no product");
+        s += &format!("(assert (not (= {} {})))\n(check-sat)\n", t.smt_ref(a), t.smt_ref(b));
+        solver.check(&s).unwrap()
+    };
+    let ops = [Mul, UDiv, URem, SDiv, SRem];
+    for w in [8, 32, 64] {
+        let mut t = Terms::new(false);
+        let (a, b, c) = (t.var(w, "a", false), t.var(w, "b", false), t.var(1, "c", false));
+        for o in ops {
+            let x = t.bin(o, a, b);
+            for q in ops.into_iter().filter(|q| *q != o) {
+                let y = t.bin(q, a, b);
+                assert_eq!(ask(&t, x, y), Sat::Yes, "{o:?} is no {q:?}");
+            }
+            let other = t.bin(o, b, a);
+            assert_eq!(ask(&t, x, other), if o == Mul { Sat::No } else { Sat::Yes }, "{o:?} the other way round");
+            let next = t.add_int(b, 1);
+            let y = t.bin(o, a, next);
+            assert_eq!(ask(&t, x, y), Sat::Yes, "{o:?} by another number");
+            // The same in twice as many bits is another function.
+            let (za, zb, zx) = (t.zext(2 * w, a), t.zext(2 * w, b), t.zext(2 * w, x));
+            let y = t.bin(o, za, zb);
+            if y != zx {
+                assert_eq!(ask(&t, zx, y), Sat::Yes, "{o:?} in {w} bits and in {}", 2 * w);
+            }
+            // What holds for every function is seen.
+            let (k, one, two) = (t.int(w, 0x35), t.ite(c, a, b), t.ite(c, b, a));
+            let (p, q) = (t.bin(o, a, k), t.bin(o, b, k));
+            let (x, y) = (t.bin(o, one, k), t.ite(c, p, q));
+            assert_eq!(ask(&t, x, y), Sat::No, "{o:?} of a choice");
+            let y = t.bin(o, two, k);
+            assert_eq!(ask(&t, x, y), Sat::Yes, "{o:?} of another choice");
+        }
+        // A shift stays one.
+        let eight = t.int(w, 8);
+        let x = t.bin(Mul, a, eight);
+        assert!(!t.smt_apart(&[x], &mut String::new()));
+    }
+}
+
 fn term(t: &mut Terms, r: &mut Rng, vars: &mut BTreeMap<Loc, (T, u128)>, e: &firefly_ir::Expr) -> T {
     use firefly_ir::Expr::*;
     let mut go = |e: &firefly_ir::Expr, t: &mut Terms| term(t, r, vars, e);
@@ -305,6 +353,118 @@ fn solved_variables() {
     }
 }
 
+/// What the conditions say is used in the others and in what else is asked. They hold for the same values as before,
+/// and for those nothing else has another value. A goal that is split into cases holds for them exactly if all cases do.
+#[test]
+fn what_conditions_say_of_others() {
+    use firefly_ir::BinOp::{Add, And, Mul, Or, Sub, UDiv, URem, Xor};
+    use firefly_ir::CmpOp::{Eq, Ne, Sle, Slt, Ule, Ult};
+    let mut r = Rng(31);
+    let (mut held, mut shorter, mut split) = (0, 0, 0);
+    for round in 0..1000 {
+        let mut t = Terms::new(false);
+        let vars = [t.var(4, "a", false), t.var(4, "b", false)];
+        let (mut terms, mut conditions) = (vars.to_vec(), vec![t.eq(vars[0], vars[1])]);
+        for _ in 0..12 {
+            let x = r.one(&terms);
+            let y = if r.below(2) == 0 { r.one(&terms) } else { t.int(4, r.number(4)) };
+            let (c, d) = (r.one(&conditions), r.one(&conditions));
+            match r.below(4) {
+                0 => terms.push(t.bin(r.one(&[Add, Sub, Mul, And, Xor, UDiv, URem]), x, y)),
+                1 => terms.push(t.ite(c, x, y)),
+                2 => conditions.push(t.cmp(r.one(&[Eq, Ne, Ult, Ule, Slt, Sle]), x, y)),
+                _ => conditions.push(t.bin(r.one(&[And, Or, Xor]), c, d)),
+            }
+        }
+        let old: Vec<T> = (0..3).map(|_| r.one(&conditions)).collect();
+        let asked: Vec<T> = terms.iter().chain(&conditions).rev().take(12).copied().collect();
+        let (mut given, mut rest) = (old.clone(), asked.clone());
+        t.use_known(&mut given, &mut rest);
+        shorter += asked.iter().zip(&rest).filter(|(a, b)| a != b).count();
+        let roots = [&old[..], &given, &asked, &rest].concat();
+        let choices: Vec<T> = (0..2).map(|_| t.ite(r.one(&conditions), r.one(&terms), r.one(&terms))).collect();
+        let goals = [t.eq(choices[0], choices[1]), t.cmp(Ule, choices[0], terms[3 % terms.len()]), r.one(&conditions)];
+        let cases: Vec<Vec<T>> =
+            goals.iter().map(|g| t.cases(&old, *g).into_iter().map(|(a, b)| t.or(a, b)).collect()).collect();
+        split += cases.iter().filter(|c| c.len() > 1).count();
+        for v in 0..256u128 {
+            let got = t.eval(&roots, &|x| if x == vars[0] { v & 15 } else { v >> 4 }, &|_, _| 0);
+            let (before, more) = got.split_at(old.len());
+            let (after, more) = more.split_at(given.len());
+            let holds = before.iter().all(|c| *c == 1);
+            assert_eq!(holds, after.iter().all(|c| *c == 1), "round {round}, {v}");
+            if holds {
+                held += 1;
+                assert_eq!(more[..asked.len()], more[asked.len()..], "round {round}, {v}");
+                for (g, c) in goals.iter().zip(&cases) {
+                    let of = |roots: &[T]| t.eval(roots, &|x| if x == vars[0] { v & 15 } else { v >> 4 }, &|_, _| 0);
+                    assert_eq!(of(&[*g])[0] == 1, of(c).iter().all(|c| *c == 1), "round {round}, {v}");
+                }
+            }
+        }
+    }
+    assert!(held > 5000 && shorter > 1000 && split > 300, "{held} {shorter} {split}");
+}
+
+/// Where one address takes the place of another, the new goal must not hold for values for which the old one does not,
+/// also if the two are not the same.
+#[test]
+fn addresses_that_seem_to_be_the_same() {
+    use firefly_ir::CmpOp::{Eq, Ne, Ule};
+    let mut r = Rng(41);
+    let (mut changed, mut held, mut apart) = (0, 0, 0);
+    for round in 0..2000 {
+        let mut t = Terms::new(false);
+        let (p, i, v) = (t.var(64, "p", false), t.var(32, "i", false), t.var(8, "v", false));
+        let memory = t.mem("m");
+        // An index in 32 bits or in 64, with and without a sign.
+        let mut addresses = vec![];
+        for _ in 0..4 {
+            let k = r.below(2) as u128;
+            let x = if r.below(4) == 0 { t.add_int(i, k) } else { i };
+            let wide = if r.below(2) == 0 { t.zext(64, x) } else { t.sext(64, x) };
+            let wide = if x == i { t.add_int(wide, k) } else { wide };
+            addresses.push(t.bin(firefly_ir::BinOp::Add, p, wide));
+        }
+        let (mut bytes, mut stores) = (vec![v, t.select(memory, addresses[0], false)], vec![memory]);
+        for _ in 0..6 {
+            let (m, a) = (r.one(&stores), r.one(&addresses));
+            match r.below(3) {
+                0 => stores.push(t.store(m, a, r.one(&bytes))),
+                _ => bytes.push(t.select(m, a, false)),
+            }
+        }
+        let mut goal = t.cmp(r.one(&[Eq, Eq, Ne, Ule]), r.one(&bytes[1..]), r.one(&bytes[1..]));
+        if r.below(3) == 0 {
+            let other = t.cmp(Eq, r.one(&bytes), r.one(&bytes));
+            goal = t.or(goal, other);
+        }
+        let new = Normal::new().addresses(&mut t, goal);
+        changed += usize::from(new != goal);
+        for _ in 0..200 {
+            let base = u128::from(r.next() & 0xffff_ffff);
+            let index = r.one(&[0, 1, 5, 0x7fff_fffe, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0xffff_ffff]);
+            let (byte, turn) = (r.below(4) as u128, r.below(60) as u32);
+            // Few values, so that different places often hold the same.
+            let at = |a: u64| (a.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(turn) & 3) as u8;
+            let var = |x: T| {
+                if x == p {
+                    base
+                } else if x == i {
+                    index
+                } else {
+                    byte
+                }
+            };
+            let got = t.eval(&[goal, new], &var, &|_, a| at(a));
+            assert!(got[0] == 1 || got[1] == 0, "round {round}, p = {base:#x}, i = {index:#x}");
+            held += usize::from(got[1] == 1);
+            apart += usize::from(got[0] != got[1]);
+        }
+    }
+    assert!(changed > 300 && held > 50_000 && apart > 5000, "{changed} {held} {apart}");
+}
+
 /// An equation with a concatenation says the same after common pieces are left out.
 #[test]
 fn equations_of_concatenations() {
@@ -314,6 +474,10 @@ fn equations_of_concatenations() {
         let mut t = Terms::new(false);
         let vars: Vec<T> = (0..3).map(|k| t.var(32, &format!("v{k}"), false)).collect();
         let side = |t: &mut Terms, r: &mut Rng| {
+            if r.below(4) == 0 {
+                let low = t.extract(4 * r.below(8) as u8 + 3, 0, vars[r.below(2)]);
+                return t.zext(32, low);
+            }
             let mut whole: Option<T> = None;
             let mut left = 32u8;
             while left > 0 {

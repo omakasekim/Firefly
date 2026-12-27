@@ -85,7 +85,8 @@ fn only_equal_runs_are_counted() {
     let (tested, found) = test(&always, &always, &o).unwrap();
     assert!(found.is_none());
     assert_eq!((tested.same, tested.unclear), (0, o.runs));
-    let (tested, _) = test(&f(&r(HOLED)), &f(&r(HOLED)), &o).unwrap();
+    let often = f(&r(HOLED).replace("rdi == 5", "rdi[2:0] == 5:3"));
+    let (tested, _) = test(&often, &often, &o).unwrap();
     assert!(tested.same > 0 && tested.unclear > 0, "{tested:?}");
     // 32 bits are too many to try them all.
     let any = f(&r("bb0:\n havoc t0:32\n rax = zx64(t0:32)\n RET"));

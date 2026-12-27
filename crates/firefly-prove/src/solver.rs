@@ -41,6 +41,23 @@ impl Solver {
         Solver { args: args.map(Into::into).into(), ..Solver::z3(program) }
     }
 
+    pub fn bitwuzla(program: &str) -> Solver {
+        let args = ["--produce-models", "--time-limit", "{ms}", "--memory-limit", "{mb}"];
+        Solver { args: args.map(Into::into).into(), ..Solver::z3(program) }
+    }
+
+    /// With the arguments that a program of this name takes: cvc5, Bitwuzla or else z3.
+    pub fn named(program: &str) -> Solver {
+        let name = std::path::Path::new(program).file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        if name.contains("cvc5") {
+            Solver::cvc5(program)
+        } else if name.contains("bitwuzla") {
+            Solver::bitwuzla(program)
+        } else {
+            Solver::z3(program)
+        }
+    }
+
     /// What the solver says about itself.
     pub fn version(&self) -> Result<String, Error> {
         let out = self.run(&["--version".into()], "", Duration::from_secs(10))?;
@@ -258,6 +275,15 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_by_name() {
+        for (program, first) in [("z3", "-in"), ("/opt/cvc5-1.5/bin/z3", "-in"), ("/x/cvc5", "--lang=smt2")] {
+            assert_eq!(Solver::named(program).args[0], first, "{program}");
+            assert_eq!(Solver::named(program).program, program);
+        }
+        assert_eq!(Solver::named("Bitwuzla.exe"), Solver::bitwuzla("Bitwuzla.exe"));
+    }
 
     #[test]
     fn values_are_read() {

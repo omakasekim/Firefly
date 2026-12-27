@@ -435,14 +435,15 @@ pub fn successors(c: &Cover) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// The nodes that lie on a cycle which does not pass `without`, and those among them where a cycle is entered.
-pub fn cyclic(next: &[Vec<usize>], without: &BTreeSet<usize>) -> (BTreeSet<usize>, BTreeSet<usize>) {
+/// The parts of a graph in which every node can be reached from every other one without passing `without`: for each
+/// the node where it is entered, and all of its nodes.
+pub fn components(next: &[Vec<usize>], without: &BTreeSet<usize>) -> Vec<(usize, BTreeSet<usize>)> {
     // Tarjan's components, without recursion.
     let n = next.len();
     let (mut index, mut low) = (vec![usize::MAX; n], vec![0; n]);
     let mut on = vec![false; n];
     let (mut stack, mut count) = (vec![], 0);
-    let (mut inside, mut heads) = (BTreeSet::new(), BTreeSet::new());
+    let mut out = vec![];
     for root in 0..n {
         if index[root] != usize::MAX || without.contains(&root) {
             continue;
@@ -489,14 +490,13 @@ pub fn cyclic(next: &[Vec<usize>], without: &BTreeSet<usize>) -> (BTreeSet<usize
                     }
                 }
                 if part.len() > 1 || next[v].contains(&v) {
-                    // The first of a component that the search met is where the loop is entered.
-                    heads.insert(v);
-                    inside.extend(part);
+                    // The first one that the search met is where the loop is entered.
+                    out.push((v, part));
                 }
             }
         }
     }
-    (inside, heads)
+    out
 }
 
 /// The items at the start of a block that an expression at its end depends on.
@@ -567,6 +567,8 @@ pub struct Facts {
     /// Small expressions of the function without loads. One side may keep the value of one that the other computes
     /// again and again.
     pub exprs: Vec<Expr>,
+    /// What is compared somewhere, where it is more than two locations or a location and a number.
+    pub tests: Vec<[Expr; 2]>,
     /// Whether a call gets an address in the frame.
     pub open: bool,
 }
@@ -630,7 +632,7 @@ pub fn facts(f: &Function, args: u32, until: Clock, finer: Clock) -> Option<Fact
     let plain = simple;
     let mut budget = Budget { steps: STEPS, until: finer };
     let next = successors(&plain);
-    let (inside, _) = cyclic(&next, &BTreeSet::new());
+    let inside: BTreeSet<usize> = components(&next, &BTreeSet::new()).into_iter().flat_map(|c| c.1).collect();
     let mut before: Vec<Vec<usize>> = vec![vec![]; next.len()];
     for (n, to) in next.iter().enumerate() {
         to.iter().for_each(|t| before[*t].push(n));
@@ -736,20 +738,8 @@ pub fn facts(f: &Function, args: u32, until: Clock, finer: Clock) -> Option<Fact
     }
     let rsp = ends.iter().map(|e| if e.len() == 1 { e.first().copied().flatten() } else { None }).collect();
     let loads = loads(f);
-    Some(Facts {
-        plain,
-        finer: covers,
-        live,
-        read,
-        rsp,
-        written,
-        pieces,
-        compared,
-        numbers,
-        loads,
-        exprs: exprs(f),
-        open,
-    })
+    let (exprs, tests) = (exprs(f), tests(f));
+    Some(Facts { plain, finer: covers, live, read, rsp, written, pieces, compared, numbers, loads, exprs, tests, open })
 }
 
 fn gives_away(f: &Function, plain: &Cover, envs: &[Env], end: i64) -> bool {
@@ -785,7 +775,7 @@ fn exprs(f: &Function) -> Vec<Expr> {
     let mut see = |e: &Expr| {
         e.visit(&mut |e| {
             let (list, size, most) = match e {
-                Expr::Bin(..) | Expr::Zext(..) | Expr::Sext(..) => (&mut out, 9, 96),
+                Expr::Bin(..) | Expr::Zext(..) | Expr::Sext(..) | Expr::Extract(..) => (&mut out, 9, 96),
                 Expr::Concat(..) if matches!(e.width(), Ok(32 | 64 | 128)) => (&mut cats, 50, 48),
                 _ => return,
             };
@@ -806,6 +796,34 @@ fn exprs(f: &Function) -> Vec<Expr> {
         }
     }
     out.extend(cats);
+    out
+}
+
+fn tests(f: &Function) -> Vec<[Expr; 2]> {
+    let mut out: Vec<[Expr; 2]> = vec![];
+    let mut see = |e: &Expr| {
+        e.visit(&mut |e| {
+            let Expr::Cmp(_, a, b) = e else { return };
+            let plain = |e: &Expr| matches!(e, Expr::Const(..) | Expr::Loc(_));
+            let mut left = 12;
+            let (x, y) = (small(a, &mut left), small(b, &mut left));
+            let pair = [(**a).clone(), (**b).clone()];
+            let new = out.len() < 32 && a.width().is_ok_and(|w| w >= 8) && !out.contains(&pair);
+            if new && !(plain(a) && plain(b)) && x.zip(y).is_some_and(|(x, y)| x | y) {
+                out.push(pair);
+            }
+        });
+    };
+    for b in &f.blocks {
+        for s in &b.stmts {
+            if let Stmt::Set(_, e) = s {
+                see(e);
+            }
+        }
+        if let Some(Term::If(e, ..)) = &b.term {
+            see(e);
+        }
+    }
     out
 }
 

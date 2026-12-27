@@ -23,7 +23,7 @@ fn a_loop_against_a_formula() {
     let v = refused_with(&r(SUM), &r(FORMULA), &quick()).verdict;
     let Verdict::Bounded { limit, why, .. } = &v else { panic!("{v:?}") };
     assert_eq!(limit, "neither function goes back in a loop more than 4 times");
-    assert!(why.contains("loop"), "{why}");
+    assert!(why.starts_with("the original has a loop that the other side has not"), "{why}");
     let v = refused_with(&r(SUM), &r(FORMULA), &Options { unroll: 0, ..quick() }).verdict;
     assert_eq!(v.word(), "unknown");
 }

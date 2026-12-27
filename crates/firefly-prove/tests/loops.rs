@@ -403,3 +403,17 @@ fn a_loop_around_a_call() {
     proven(&a, &b);
     refused(&a, &a.replace("rbx = rbx - 1", "rbx = rbx - 2"));
 }
+
+/// A remainder as what is left after the quotient, in twice as many bits. That the divisor is not zero, follows from the
+/// way through the loop.
+#[test]
+fn a_remainder_by_hand() {
+    let gcd = |step: &str| {
+        r(&format!(
+            "bb0:\n t0:64 = zx64(rdi[31:0])\n t1:64 = zx64(rsi[31:0])\n if rsi[31:0] == 0 goto bb2 else bb1\nbb1:\n {step}\n t0:64 = t1:64\n t1:64 = t2:64\n if t2:64 == 0 goto bb2 else bb1\nbb2:\n rax = t0:64\n RET"
+        ))
+    };
+    let a = gcd("t2:64 = zx64(t0:64[31:0] %u t1:64[31:0])");
+    proven(&a, &gcd("t2:64 = t0:64 - (t0:64 /u t1:64) * t1:64"));
+    refuted(&a, &gcd("t2:64 = (t0:64 - (t0:64 /u t1:64) * t1:64) & 0xff"));
+}

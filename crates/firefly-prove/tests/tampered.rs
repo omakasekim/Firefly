@@ -12,7 +12,7 @@ use common::{ARRAY, f, options, proven};
 use firefly_ir::{Function, Loc};
 use firefly_prove::certificate::make;
 use firefly_prove::kernel::Claim;
-use firefly_prove::proof::{Call, Def, Item, Op, Proof, Side, Value};
+use firefly_prove::proof::{Call, Cut, Def, Edge, Item, Op, Proof, Side, Value};
 use firefly_prove::solver::Sat;
 use firefly_prove::{Assumption, Certificate, Options, Solver, Verdict, check};
 use serde_json::Value as Json;
@@ -33,6 +33,10 @@ const EACH: &str = "bb0:\n mem64[rsp - 16] = rdx\n rcx = 0\n rax = 0\n goto bb1\
 /// The callee gets the address of a local.
 const LOCAL: &str = "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 0x10] = rbx\n mem64[rsp + 8] = rdi\n rbx = rsi\n rdi = rsp + 8\n call 0x4000 then bb1\nbb1:\n rax = rax + mem64[rsp + 8] * 3 + rbx\n rbx = mem64[rsp + 0x10]\n rsp = rsp + 0x18\n RET";
 const BRANCHES: &str = "bb0:\n t0:64 = rdi & 7\n mem64[rsp - 16] = t0:64\n if t0:64 == 5 goto bb1 else bb2\nbb1:\n rax = mem64[rsp - 16] + 3\n goto bb3\nbb2:\n rax = rdi * 3\n goto bb3\nbb3:\n mem32[rsi] = rax[31:0]\n RET";
+
+/// Bytes one by one, and two at once with the last one behind the loop.
+const BYTES: &str = "bb0:\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rsi[3:0]) goto bb2 else bb3\nbb2:\n rax = rax * 3 + zx64(mem8[rdi + rcx])\n rcx = rcx + 1\n goto bb1\nbb3:\n RET";
+const PAIRS: &str = "bb0:\n rcx = 0\n rax = 0\n r8 = zx64(rsi[3:0])\n goto bb1\nbb1:\n if 2 <=u r8 - rcx goto bb2 else bb3\nbb2:\n rax = (rax * 3 + zx64(mem8[rdi + rcx])) * 3 + zx64(mem8[rdi + rcx + 1])\n rcx = rcx + 2\n goto bb1\nbb3:\n if rcx <u r8 goto bb4 else bb5\nbb4:\n rax = rax * 3 + zx64(mem8[rdi + rcx])\n rcx = rcx + 1\n goto bb3\nbb5:\n RET";
 
 /// Words of a function, and what takes their place.
 type Change = (&'static str, &'static str);
@@ -94,6 +98,17 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<Change>)> {
             ],
         ),
         (
+            BYTES,
+            PAIRS,
+            vec![
+                ("* 3 + zx64(mem8[rdi + rcx + 1])", "* 5 + zx64(mem8[rdi + rcx + 1])"),
+                ("rcx = rcx + 2", "rcx = rcx + 1"),
+                ("rcx + 1])\n rcx = rcx + 2", "rcx])\n rcx = rcx + 2"),
+                ("if rcx <u r8", "if rcx <=u r8"),
+                ("rsi[3:0]", "rsi[2:0]"),
+            ],
+        ),
+        (
             BRANCHES,
             BRANCHES,
             vec![
@@ -130,6 +145,16 @@ fn places(j: &Json, at: String, out: &mut Vec<String>) {
 
 /// Changes one place: drops, doubles or swaps an entry, or takes another number, word or subtree of the document.
 fn forge(j: &mut Json, r: &mut Rng) {
+    let len = |j: &Json| j.as_array().map_or(0, Vec::len);
+    let cuts = len(&j["cuts"]);
+    if r.below(10) == 0 && cuts > 0 {
+        // A cut that goes on somewhere else. Most proofs have none.
+        let on = [0, 1].map(|s: usize| r.below(len(&j["covers"][s]["nodes"]).max(1)));
+        if let Json::Object(c) = &mut j["cuts"][r.below(cuts)] {
+            c.insert("on".into(), on.to_vec().into());
+        }
+        return;
+    }
     let mut all = vec![];
     places(j, String::new(), &mut all);
     let at = &all[r.below(all.len())];
@@ -273,6 +298,35 @@ fn a_callee_that_is_said_to_leave_nothing() {
     }
 }
 
+/// The way from the call to the place where both sides look leads over a cut that goes on in another copy. The copy where
+/// they came to that cut leads nowhere, and nobody asks about that, as nobody goes on there.
+#[test]
+fn what_a_callee_leaves_behind_another_copy() {
+    let looks = |x: &str| {
+        let look = "goto bb2\nbb2:\n rax = rax + mem64[rsp - 0x20] + mem64";
+        r(&ARRAY.replace("rax = rax + mem64", look).replace("rbx = rdi\n", x))
+    };
+    let blind = |s: &str| s.replace(" + mem64[rsp - 0x20]", "");
+    let (a, b) = (looks("rbx = rdi\n"), looks("rbx = rdi + 2\n"));
+    let Verdict::Proven { certificate, .. } = proven(&blind(&a), &blind(&b)).verdict else { unreachable!() };
+    let solver = Solver::default();
+    let mut p = certificate.proof.clone();
+    assert_eq!(p.cuts.len(), 2, "one cut behind the call");
+    let relation = p.cuts[1].relation.clone();
+    for s in [0, 1] {
+        let nodes = &mut p.covers[s].nodes;
+        assert_eq!(nodes.iter().map(|n| n.block).collect::<Vec<_>>(), [0, 1, 2]);
+        nodes.push(nodes[1].clone());
+        nodes[1].next = vec![Edge::Never];
+    }
+    p.cuts[1].on = Some([3, 3]);
+    p.cuts.push(Cut { at: [2, 2], on: None, relation });
+    // This is a proof, as long as nobody looks at what the callee has left.
+    let of = |s: &str| f(s);
+    assert_eq!(open(&of(&blind(&a)), &of(&blind(&b)), &p, &solver), Some(0));
+    assert!(open(&of(&a), &of(&b), &p, &solver).is_none_or(|n| n > 0));
+}
+
 /// A changed certificate is refused, even if each question that it holds is answered as it should be.
 #[test]
 fn altered_certificates() {
@@ -303,7 +357,7 @@ fn altered_certificates() {
     refused("no covers", &|c| c.proof.covers[0].nodes.clear());
     refused("no cuts", &|c| c.proof.cuts.clear());
     refused("an edge into nothing", &|c| {
-        c.proof.covers[1].nodes[0].next[0] = firefly_prove::proof::Edge::To(usize::MAX);
+        c.proof.covers[1].nodes[0].next[0] = Edge::To(usize::MAX);
     });
     refused("a call that is none", &|c| {
         c.proof.calls.push(Call { at: [usize::MAX, 0], args: None, kept: false, dead: None })

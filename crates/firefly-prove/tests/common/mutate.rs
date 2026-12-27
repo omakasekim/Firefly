@@ -122,6 +122,35 @@ pub fn mutant(f: &Function, r: &mut Rng) -> Option<Function> {
     (g != *f && g.check().is_ok()).then_some(g)
 }
 
+/// Gives the ways out of a block other targets.
+fn lead(b: &mut Block, to: &dyn Fn(usize) -> usize) {
+    b.term = b.term.take().map(|t| match t {
+        Term::Goto(a) => Term::Goto(to(a)),
+        Term::Call(e, a) => Term::Call(e, to(a)),
+        Term::If(c, x, y) => Term::If(c, to(x), to(y)),
+        Term::Switch(e, cases, o) => Term::Switch(e, cases.into_iter().map(|(v, t)| (v, to(t))).collect(), to(o)),
+        t => t,
+    });
+}
+
+/// The same function with `k` copies of each block, where each step back leads to the next copy. From the last one it
+/// goes to the first, so a loop does `k` rounds at once; or, if `peel`, to the last one again, so the first rounds come
+/// before the loop.
+pub fn copies(f: &Function, k: usize, peel: bool) -> Function {
+    let n = f.blocks.len();
+    let mut g = Function { blocks: vec![], ..f.clone() };
+    for copy in 0..k {
+        for (at, b) in f.blocks.iter().enumerate() {
+            let next = if peel { (copy + 1).min(k - 1) } else { (copy + 1) % k };
+            let mut b = Block { addr: None, ..b.clone() };
+            lead(&mut b, &|t| t + n * if t <= at { next } else { copy });
+            g.blocks.push(b);
+        }
+    }
+    assert_eq!(g.check(), Ok(()));
+    g
+}
+
 /// The register, its value and the test for the one input on which a hidden change shows.
 pub const KEY: (Loc, u128) = (Loc::Reg(9), 0x1d0c_5a11_0f33_7e29);
 const FACTOR: u128 = 0x9e37_79b9_7f4a_7c15;
@@ -148,15 +177,7 @@ pub fn hidden(f: &Function, r: &mut Rng) -> Option<Function> {
     let entry = g.blocks[0].clone();
     g.blocks.push(entry);
     for b in &mut g.blocks {
-        let to = |t: usize| if t == 0 { n + 2 } else { t };
-        let term = b.term.take()?;
-        b.term = Some(match term {
-            Term::Goto(a) => Term::Goto(to(a)),
-            Term::Call(e, a) => Term::Call(e, to(a)),
-            Term::If(c, x, y) => Term::If(c, to(x), to(y)),
-            Term::Switch(e, cases, o) => Term::Switch(e, cases.into_iter().map(|(v, t)| (v, to(t))).collect(), to(o)),
-            t => t,
-        });
+        lead(b, &|t| if t == 0 { n + 2 } else { t });
     }
     g.blocks[0] = Block { addr: None, stmts: vec![Stmt::Set(flag, is)], term: Some(Term::Goto(n + 2)) };
     g.check().is_ok().then_some(g)

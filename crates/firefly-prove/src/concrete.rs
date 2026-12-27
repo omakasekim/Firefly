@@ -272,7 +272,7 @@ pub fn run(
 
 /// What is compared.
 #[derive(Clone, Debug)]
-pub struct Eyes {
+pub struct View {
     pub abi: Abi,
     pub outputs: Vec<Loc>,
     /// Bytes on the stack that a callee certainly takes, by its address.
@@ -295,27 +295,27 @@ fn loc(l: Loc, a: &State, b: &State) -> Option<String> {
 }
 
 /// The first difference that somebody outside can see, if there certainly is one.
-pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
+pub fn difference(view: &View, sp: u64, a: &Run, b: &Run) -> Option<String> {
     let kept = |s: &State| {
         let same = |c: &Constant| (0..).zip(&c.bytes).all(|(k, b)| s.byte(c.addr.wrapping_add(k)) == *b);
-        eyes.constants.iter().all(same)
+        view.constants.iter().all(same)
     };
     if !a.calls.iter().map(|e| &e.state).chain([&a.state]).all(kept) {
         return None;
     }
     // Nobody else looks into the frame.
-    let frame = |a: u64| a.wrapping_sub(sp.wrapping_sub(STACK)) < STACK + frame_end(eyes.abi, eyes.args) as u64;
+    let frame = |a: u64| a.wrapping_sub(sp.wrapping_sub(STACK)) < STACK + frame_end(view.abi, view.args) as u64;
     for (n, (x, y)) in a.calls.iter().zip(&b.calls).enumerate() {
         let n = n + 1;
         if x.target != y.target {
             return Some(format!("call {n} goes to {:#x} and {:#x}", x.target, y.target));
         }
         let (s, t) = (&x.state, &y.state);
-        let d = arguments(eyes.abi).into_iter().find_map(|l| loc(l, s, t));
+        let d = arguments(view.abi).into_iter().find_map(|l| loc(l, s, t));
         let d = d.or_else(|| memory(s, t, frame)).or_else(|| {
-            let bytes = *eyes.callee_args.get(&x.target)?;
+            let bytes = *view.callee_args.get(&x.target)?;
             let at = |s: &State, k: u32| {
-                s.byte((s.get(Loc::Reg(RSP)) as u64).wrapping_add(home(eyes.abi) as u64).wrapping_add(k.into()))
+                s.byte((s.get(Loc::Reg(RSP)) as u64).wrapping_add(home(view.abi) as u64).wrapping_add(k.into()))
             };
             let k = (0..bytes.min(ARGUMENTS)).find(|k| at(s, *k) != at(t, *k))?;
             Some(format!("the stack argument at byte {k} is {:#x} and {:#x}", at(s, k), at(t, k)))
@@ -348,8 +348,8 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
                 return Some(format!("it returns to {x:#x} and {y:#x}"));
             }
             let mut locs = vec![Loc::Reg(0)];
-            locs.extend(&eyes.outputs);
-            locs.extend(preserved(eyes.abi));
+            locs.extend(&view.outputs);
+            locs.extend(preserved(view.abi));
             locs.into_iter()
                 .find_map(|l| loc(l, s, t))
                 .or_else(|| memory(s, t, frame))
@@ -500,7 +500,7 @@ pub enum Differ {
 const CHOICES: usize = 512;
 
 /// Runs both sides on an input and compares.
-pub fn compare(f: [&Function; 2], eyes: &Eyes, input: &Input, steps: usize) -> Differ {
+pub fn compare(f: [&Function; 2], view: &View, input: &Input, steps: usize) -> Differ {
     let mut input = input.clone();
     let both = |input: &mut Input| {
         let a = run(f[0], 0, input, None, steps, |_, _| true);
@@ -509,7 +509,7 @@ pub fn compare(f: [&Function; 2], eyes: &Eyes, input: &Input, steps: usize) -> D
     };
     let sp = input.sp();
     let (a, b) = both(&mut input);
-    let Some(d) = difference(eyes, sp, &a, &b) else {
+    let Some(d) = difference(view, sp, &a, &b) else {
         let hole = [&a, &b].iter().any(|r| r.stop == Stop::Trapped(HOLE));
         let why = format!("an input leads to a place that could not be lifted (trap {HOLE})");
         return if hole { Differ::Perhaps(why) } else { Differ::No };
@@ -535,7 +535,7 @@ pub fn compare(f: [&Function; 2], eyes: &Eyes, input: &Input, steps: usize) -> D
     for (from, to, flip) in [(&ys, &xs, true), (&xs, &ys, false)] {
         for x in from {
             let ds: Vec<Option<String>> =
-                to.iter().map(|y| if flip { difference(eyes, sp, y, x) } else { difference(eyes, sp, x, y) }).collect();
+                to.iter().map(|y| if flip { difference(view, sp, y, x) } else { difference(view, sp, x, y) }).collect();
             // `None` can also mean that a run was cut off.
             if let Some(Some(d)) = ds.first()
                 && ds.iter().all(Option::is_some)
@@ -677,7 +677,11 @@ pub fn input(seed: u64, n: u64, words: &[u128], aligned: bool, args: std::ops::R
     let value = |w: u8, d: &mut Dice| -> u128 {
         let r = match if small { d.below(4) } else { d.below(10) } {
             0 => d.below(4) as u128,
-            1 => d.below(20) as u128,
+            // A length: often a few, sometimes enough for a loop that does sixteen or more at once.
+            1 => {
+                let most = 8 << d.below(6);
+                d.below(most) as u128
+            }
             2 | 4 if !words.is_empty() => words[d.below(words.len())],
             2 | 4 => u128::MAX,
             3 | 5 => u128::from(bases[d.below(3)]) + d.below(24) as u128,

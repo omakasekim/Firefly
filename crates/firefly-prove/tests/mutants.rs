@@ -6,8 +6,8 @@
 
 mod common;
 
-use common::mutate::{KEY, hidden, mutant};
-use common::oracle::{Granted, differ, difference, more_with};
+use common::mutate::{KEY, copies, hidden, mutant};
+use common::oracle::{Granted, differ, difference, longer, more_with};
 use common::random::Rng;
 use common::{ARRAY, f, options};
 use firefly_ir::{Function, text};
@@ -97,6 +97,12 @@ fn nosy() -> Vec<(&'static str, Function, Function)> {
     vec![("leftovers and an array", array.clone(), array), ("leftovers of a callee", plain.clone(), plain)]
 }
 
+/// Loops that do two or three rounds at once, or some before they begin, against the original.
+fn rounds() -> Vec<(&'static str, Function, Function)> {
+    let all = compiled().into_iter().chain(written()).enumerate();
+    all.map(|(n, (name, a, b))| (name, a, copies(&b, 2 + n % 2, n % 3 == 0))).collect()
+}
+
 fn hunt(pairs: &[(&str, Function, Function)], n: u64, o: &Options, hide: bool) {
     let mut r = Rng(number("FIREFLY_SEED", 1) << 32 | u64::from(hide));
     let mut count = [0; 3];
@@ -120,6 +126,10 @@ fn hunt(pairs: &[(&str, Function, Function)], n: u64, o: &Options, hide: bool) {
                 let named = assumptions.iter().any(|a| matches!(a, Assumption::MoreAccesses(_)));
                 if !named && let Some(d) = more_with(a, &g, &fixed, &mut r, 200, granted) {
                     panic!("{name}: the candidate uses more memory, and nobody says so:\n{d}\n{a}\n{g}");
+                }
+                let nodes = certificate.proof.covers.each_ref().map(|c| c.nodes.len());
+                if let Some(d) = longer([a, &g], nodes, &fixed, &mut r, 200, granted) {
+                    panic!("{name}: only one side ends:\n{d}\n{a}\n{g}");
                 }
                 certificate.verify(&o.solver).unwrap();
             }
@@ -149,13 +159,28 @@ fn quick() -> Options {
 #[test]
 fn the_unchanged_ones_are_proven() {
     let mut r = Rng(5);
-    for (name, a, b) in compiled().iter().chain(&written()) {
+    for (name, a, b) in compiled().iter().chain(&written()).chain(&rounds()) {
         let o = Options { outputs: vec![], ..options() };
         let v = check(a, b, &o).unwrap().verdict;
         assert!(v.proven(), "{name}: {v:?}");
         if name.contains(' ') {
             // The oracle must not see differences where there are none, or it would prove nothing here.
             assert_eq!(difference(a, a, &[], &o.outputs, &mut r, 200), None, "{name}");
+        }
+    }
+}
+
+/// A change can leave anything in the stack pointer, and the callee puts something there all the same.
+#[test]
+fn the_oracle_takes_any_stack_pointer() {
+    let call = |abi: &str, rsp: &str| {
+        let s = "bb0:\n rsp = RSP\n call 0x4000 then bb1\nbb1:\n t0:64 = mem64[rsp]\n rsp = rsp + 8\n ret t0:64";
+        text::parse(&format!("fn f @ 0x1000 {abi} {{\n{}\n}}", s.replace("RSP", rsp))).unwrap()
+    };
+    for abi in ["sysv", "windows"] {
+        for rsp in ["0", "0x10", "0xfffffffffffffff8", "0xffffffffffffffd8"] {
+            let d = difference(&call(abi, "rsp"), &call(abi, rsp), &[], &[], &mut Rng(1), 50);
+            assert!(d.is_some(), "{abi} {rsp}");
         }
     }
 }
@@ -176,4 +201,10 @@ fn changes_for_one_input_are_not_proven() {
     pairs.extend(written());
     pairs.extend(nosy());
     hunt(&pairs, n, &quick(), true);
+}
+
+/// A change in one of several copies of a loop shows in every second or third round only, or only behind the first.
+#[test]
+fn changes_of_some_rounds_are_not_proven() {
+    hunt(&rounds(), number("FIREFLY_MUTANTS", 34), &quick(), false);
 }

@@ -309,7 +309,18 @@ pub struct Cover {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cut {
     pub at: [usize; 2],
+    /// Other copies of the same two blocks, from which both sides go on. So a loop can be told in one way up to here
+    /// and in another way afterwards: four rounds at once first, and then one by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<[usize; 2]>,
     pub relation: Relation,
+}
+
+impl Cut {
+    /// The nodes from which both sides go on.
+    pub fn start(&self) -> [usize; 2] {
+        self.on.unwrap_or(self.at)
+    }
 }
 
 /// The place of a havoc statement: node of the cover, index of the statement.
@@ -322,6 +333,13 @@ pub struct How {
     pub normal: bool,
     /// Without the conditions that seem to have nothing to do with the goal, and without those about memory.
     pub slice: bool,
+    /// With functions of which nothing is known in the place of products, quotients and remainders. What holds for all
+    /// functions holds for these, and where both sides compute the same products on different ways it is much easier to
+    /// see.
+    pub apart: bool,
+    /// With a goal of its own for each way that the two sides may have come, and with one address in the place of another
+    /// that seems to be the same. That it is the same is asked as well.
+    pub parts: bool,
 }
 
 /// How one question is put.
