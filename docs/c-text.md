@@ -16,10 +16,14 @@ What it adds, because the code shows it:
 - A parameter is a number with as many bits as are read of it. `ecx` and `cl` are the names of the lower 32 and 8 bits of
   `rcx`, as in assembly.
 - A parameter is a pointer such as `u32 *rdi` if the function only reads and writes values of one size with it.
+- A variable that holds nothing but addresses of values of one size is a pointer too: `u32 *v0`, and `v0++` is the next value.
+- An argument that the function keeps over a call goes by its own name before and after it.
 - The result has the smallest type that holds what is returned, `bool` if it is always 0 or 1.
 - A comment before the end, such as `/* left in rdx: edi & esi */`, names a new value in `rdx` or `xmm0`. It can be a second
   result, or only what a computation left behind.
 - Values that only hold small numbers have a small type.
+- A loop whose first block does nothing but test is a `while`, one that only its last test repeats a `do ... while`, and any
+  other a `for (;;)` with its `break`s. Conditions stay where the code has them.
 
 These types come from the code, which does not say everything that the source said. An `int` is a `u32` here, with a cast to
 `i32` where the sign matters. A parameter that is never read is missing if no other one follows it, and a structure is a

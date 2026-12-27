@@ -38,7 +38,7 @@ ul { padding-left: 20px; margin: 6px 0; }
 dt { font-weight: 600; }
 dd { margin: 0 0 8px; }
 .graph { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
-svg { display: block; margin: 0 auto; }
+svg { display: block; margin: 0 auto; max-width: 100%; min-width: 600px; height: auto; }
 .edge { fill: none; stroke: var(--dim); stroke-width: 1.1; opacity: .7; }
 marker path { fill: var(--dim); }
 .node rect { fill: var(--code); stroke: var(--line); }

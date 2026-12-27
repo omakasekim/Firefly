@@ -453,8 +453,115 @@ pub fn dot(r: &Report) -> String {
 const DRAWN: usize = 80;
 /// Functions beside each other in it: the width of the page.
 const ACROSS: usize = 6;
+/// The size of a function in it, the space between two of them, and how far the next line is below.
+const WIDE: i64 = 150;
+const HIGH: i64 = 34;
+const GAP: i64 = 18;
+const DOWN: i64 = 74;
 
-/// The call graph as a picture: callers above those that they call.
+/// Where the functions stand in the picture of the call graph: callers above those that they call.
+struct Layout {
+    /// The left side and the line of each.
+    place: Vec<(i64, usize)>,
+    /// Where each line begins, and how many functions there are in it.
+    lines: Vec<(i64, i64)>,
+    width: i64,
+}
+
+impl Layout {
+    /// For so many functions and the calls between them.
+    fn new(count: usize, calls: &BTreeSet<(usize, usize)>) -> Layout {
+        // The longest way from the top. As many rounds as there are functions are enough, and cycles end with them.
+        let mut level = vec![0usize; count];
+        let lowest = count.min(12);
+        for _ in 0..count {
+            let mut changed = false;
+            for (a, b) in calls {
+                if level[*b] <= level[*a] && level[*a] + 1 < lowest {
+                    level[*b] = level[*a] + 1;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut levels: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        (0..count).for_each(|n| levels.entry(level[n]).or_default().push(n));
+        let most = levels.values().map(|l| l.len().min(ACROSS)).max().unwrap_or(1) as i64;
+        let mut out = Layout { place: vec![(0, 0); count], lines: Vec::new(), width: most * (WIDE + GAP) + GAP };
+        for all in levels.values() {
+            // Below the middle of those that call it.
+            let middle = |n: usize| {
+                let above = calls.iter().filter(|(a, b)| *b == n && level[*a] < level[n]);
+                let above: Vec<i64> = above.map(|(a, _)| out.place[*a].0).collect();
+                above.iter().sum::<i64>() / above.len().max(1) as i64
+            };
+            let mut all: Vec<(i64, usize)> = all.iter().map(|n| (middle(*n), *n)).collect();
+            all.sort_unstable();
+            // What does not fit beside each other goes into the next line.
+            for line in all.chunks(ACROSS) {
+                let left = (out.width - line.len() as i64 * (WIDE + GAP) + GAP) / 2;
+                for (k, (_, n)) in line.iter().enumerate() {
+                    out.place[*n] = (left + k as i64 * (WIDE + GAP), out.lines.len());
+                }
+                out.lines.push((left, line.len() as i64));
+            }
+        }
+        out
+    }
+
+    fn top(line: usize) -> i64 {
+        GAP + line as i64 * DOWN
+    }
+
+    fn height(&self) -> i64 {
+        Self::top(self.lines.len()) - DOWN + HIGH + GAP
+    }
+
+    /// The lines between a function and one that it calls, and where the way goes through each: between two others, so that
+    /// it does not look like one of their calls.
+    fn between(&self, a: usize, b: usize) -> Vec<(usize, i64)> {
+        let ((x1, from), (x2, to)) = (self.place[a], self.place[b]);
+        let (x1, x2) = (x1 + WIDE / 2, x2 + WIDE / 2);
+        let all: Vec<usize> = if from < to { (from + 1..to).collect() } else { (to + 1..from).rev().collect() };
+        let steps = all.len() as i64 + 1;
+        let through = |(k, line): (usize, usize)| {
+            let straight = x1 + (x2 - x1) * (k as i64 + 1) / steps;
+            let (left, n) = self.lines[line];
+            let first = left - GAP / 2;
+            let nearest = (straight - first + (WIDE + GAP) / 2).div_euclid(WIDE + GAP);
+            // Beside the line there is nothing in the way.
+            (line, if (0..=n).contains(&nearest) { first + nearest * (WIDE + GAP) } else { straight })
+        };
+        all.into_iter().enumerate().map(through).collect()
+    }
+
+    /// The way from a function to one that it calls.
+    fn way(&self, a: usize, b: usize) -> String {
+        let ((x1, from), (x2, to)) = (self.place[a], self.place[b]);
+        let (mut x, x2) = (x1 + WIDE / 2, x2 + WIDE / 2);
+        if from == to {
+            let y = Self::top(from) + HIGH;
+            let low = y + DOWN - HIGH;
+            return format!("M{x} {y}C{x} {low} {x2} {low} {x2} {y}");
+        }
+        let near = |line: usize| Self::top(line) + if from < to { 0 } else { HIGH };
+        let far = |line: usize| Self::top(line) + if from < to { HIGH } else { 0 };
+        let mut y = far(from);
+        let mut out = format!("M{x} {y}");
+        for (line, next) in self.between(a, b) {
+            let m = (y + near(line)) / 2;
+            let _ = write!(out, "C{x} {m} {next} {m} {next} {}V{}", near(line), far(line));
+            (x, y) = (next, far(line));
+        }
+        let m = (y + near(to)) / 2;
+        let _ = write!(out, "C{x} {m} {x2} {m} {x2} {}", near(to));
+        out
+    }
+}
+
+/// The call graph as a picture.
 fn picture(r: &Report) -> String {
     let edges = edges(r);
     let all = nodes(r);
@@ -464,58 +571,26 @@ fn picture(r: &Report) -> String {
     }
     let keys: Vec<&String> = used.into_iter().collect();
     let at = |a: &String| keys.iter().position(|k| *k == a).unwrap_or(0);
-    let list: BTreeSet<(usize, usize)> = edges.iter().map(|(a, b)| (at(a), at(b))).filter(|(a, b)| a != b).collect();
-    // The longest way from the top. As many rounds as there are nodes are enough, and cycles end with them.
-    let mut row = vec![0usize; keys.len()];
-    let lowest = keys.len().min(12);
-    for _ in 0..keys.len() {
-        let mut changed = false;
-        for (a, b) in &list {
-            if row[*b] <= row[*a] && row[*a] + 1 < lowest {
-                row[*b] = row[*a] + 1;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut levels: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    (0..keys.len()).for_each(|n| levels.entry(row[n]).or_default().push(n));
-    // What does not fit beside each other goes into the next line.
-    let rows: Vec<&[usize]> = levels.values().flat_map(|l| l.chunks(ACROSS)).collect();
-    let (w, h, gap, down) = (150, 34, 18, 74);
-    let mut place = vec![(0i64, 0i64); keys.len()];
-    let widest = rows.iter().map(|r| r.len()).max().unwrap_or(1) as i64;
-    let width = widest * (w + gap) + gap;
-    for (line, r) in rows.iter().enumerate() {
-        let left = (width - r.len() as i64 * (w + gap) + gap) / 2;
-        for (k, n) in r.iter().enumerate() {
-            place[*n] = (left + k as i64 * (w + gap), gap + line as i64 * down);
-        }
-    }
-    let height = rows.len() as i64 * down + gap;
+    let calls: BTreeSet<(usize, usize)> = edges.iter().map(|(a, b)| (at(a), at(b))).filter(|(a, b)| a != b).collect();
+    let layout = Layout::new(keys.len(), &calls);
+    let (width, height) = (layout.width, layout.height());
     let mut o = format!(
         "<div class=\"graph\"><svg viewBox=\"0 0 {width} {height}\" width=\"{width}\" height=\"{height}\" role=\"img\" \
          aria-label=\"call graph\"><defs><marker id=\"tip\" viewBox=\"0 0 8 8\" refX=\"7\" refY=\"4\" \
          markerWidth=\"7\" markerHeight=\"7\" orient=\"auto\"><path d=\"M0 0L8 4L0 8z\"/></marker></defs>\n"
     );
-    for (a, b) in &list {
-        let ((ax, ay), (bx, by)) = (place[*a], place[*b]);
-        let (x1, x2) = (ax + w / 2, bx + w / 2);
-        let (y1, y2) = if by > ay { (ay + h, by) } else { (ay, by + h) };
-        let m = (y1 + y2) / 2;
-        let _ =
-            writeln!(o, "<path class=\"edge\" d=\"M{x1} {y1}C{x1} {m} {x2} {m} {x2} {y2}\" marker-end=\"url(#tip)\"/>");
+    for (a, b) in &calls {
+        let _ = writeln!(o, "<path class=\"edge\" d=\"{}\" marker-end=\"url(#tip)\"/>", layout.way(*a, *b));
     }
     for (n, k) in keys.iter().enumerate() {
         let (name, word) = &all[*k];
-        let (x, y) = place[n];
-        let (tx, ty) = (x + w / 2, y + 21);
+        let (x, line) = layout.place[n];
+        let y = Layout::top(line);
+        let (tx, ty) = (x + WIDE / 2, y + 21);
         let (whole, cut) = (html(&short(name, 200)), html(&short(name, 18)));
         let body = format!(
-            "<g class=\"node {}\"><title>{whole} at {k}: {word}</title><rect x=\"{x}\" y=\"{y}\" width=\"{w}\" \
-             height=\"{h}\" rx=\"5\"/><text x=\"{tx}\" y=\"{ty}\">{cut}</text></g>",
+            "<g class=\"node {}\"><title>{whole} at {k}: {word}</title><rect x=\"{x}\" y=\"{y}\" width=\"{WIDE}\" \
+             height=\"{HIGH}\" rx=\"5\"/><text x=\"{tx}\" y=\"{ty}\">{cut}</text></g>",
             class(word)
         );
         let _ = if *word == "outside" { writeln!(o, "{body}") } else { writeln!(o, "<a href=\"#f{k}\">{body}</a>") };
@@ -677,4 +752,29 @@ fn html_function(o: &mut String, r: &Report, i: &Item) {
         let _ = writeln!(o, "<details><summary>Intermediate form</summary><div><pre>{}</pre></div></details>", html(t));
     }
     o.push_str("</div></details>\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One function calls 15 others, some of these the last one, and that the first again.
+    #[test]
+    fn calls_pass_between_the_functions() {
+        let mut calls: BTreeSet<(usize, usize)> = (1..16).map(|n| (0, n)).collect();
+        calls.extend([(1, 16), (7, 16), (15, 16), (0, 16), (16, 0), (2, 3)]);
+        let l = Layout::new(17, &calls);
+        for (a, b) in &calls {
+            for (line, x) in l.between(*a, *b) {
+                let hit = l.place.iter().find(|p| p.1 == line && (p.0..=p.0 + WIDE).contains(&x));
+                assert!(hit.is_none() && (0..=l.width).contains(&x), "{a} {b}: {x} in line {line}: {hit:?}");
+            }
+            assert!(l.way(*a, *b).starts_with('M'));
+        }
+        // Nobody stands on somebody else, and callers are above.
+        let all: BTreeSet<(i64, usize)> = l.place.iter().copied().collect();
+        assert_eq!(all.len(), 17);
+        assert!(l.place[0].1 < l.place[1].1 && l.place[1].1 < l.place[16].1, "{:?}", l.place);
+        assert_eq!(l.lines.iter().map(|l| l.1).sum::<i64>(), 17);
+    }
 }
