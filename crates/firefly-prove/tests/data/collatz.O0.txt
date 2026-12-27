@@ -1,0 +1,90 @@
+fn collatz @ 0x870 sysv {
+bb0: # 0x870
+  mem64[rsp - 8] = rbp
+  rsp = rsp - 8
+  rbp = rsp
+  mem32[rbp - 4] = rdi[31:0]
+  mem32[rbp - 8] = 0
+  goto bb1
+bb1: # 0x87e
+  t1:32 = mem32[rbp - 4]
+  t2:32 = t1:32 - 1
+  cf = t1:32 <u 1
+  of = ((t1:32 ^ 1) & (t1:32 ^ t2:32))[31:31]
+  zf = t2:32 == 0
+  sf = t2:32[31:31]
+  pf = (0x9669 >>u zx16(t2:32[7:4] ^ t2:32[3:0]))[0:0]
+  goto bb2
+bb2: # 0x882
+  if zf goto bb7 else bb3
+bb3: # 0x884
+  t3:32 = mem32[rbp - 4]
+  rax = zx64(t3:32)
+  t4:32 = rax[31:0] & 1
+  cf = 0
+  of = 0
+  zf = t4:32 == 0
+  sf = t4:32[31:31]
+  pf = (0x9669 >>u zx16(t4:32[7:4] ^ t4:32[3:0]))[0:0]
+  rax = zx64(t4:32)
+  t5:32 = rax[31:0] - 0
+  cf = rax[31:0] <u 0
+  of = ((rax[31:0] ^ 0) & (rax[31:0] ^ t5:32))[31:31]
+  zf = t5:32 == 0
+  sf = t5:32[31:31]
+  pf = (0x9669 >>u zx16(t5:32[7:4] ^ t5:32[3:0]))[0:0]
+  if zf goto bb5 else bb4
+bb4: # 0x88f
+  t6:32 = mem32[rbp - 4]
+  t7:64 = sx64(t6:32) * 3
+  t8:1 = t7:64 != sx64(t7:64[31:0])
+  cf = t8:1
+  of = t8:1
+  havoc sf
+  havoc zf
+  havoc pf
+  rax = zx64(t7:64[31:0])
+  t9:32 = rax[31:0] + 1
+  cf = t9:32 <u rax[31:0]
+  of = ((rax[31:0] ^ t9:32) & (1 ^ t9:32))[31:31]
+  zf = t9:32 == 0
+  sf = t9:32[31:31]
+  pf = (0x9669 >>u zx16(t9:32[7:4] ^ t9:32[3:0]))[0:0]
+  rax = zx64(t9:32)
+  mem32[rbp - 4] = rax[31:0]
+  goto bb6
+bb5: # 0x89b
+  t10:32 = mem32[rbp - 4]
+  rax = zx64(t10:32)
+  t11:32 = rax[31:0] >>u 1
+  t12:1 = rax[31:0][0:0]
+  cf = t12:1
+  of = rax[31:0][31:31]
+  zf = t11:32 == 0
+  sf = t11:32[31:31]
+  pf = (0x9669 >>u zx16(t11:32[7:4] ^ t11:32[3:0]))[0:0]
+  rax = zx64(t11:32)
+  mem32[rbp - 4] = rax[31:0]
+  goto bb6
+bb6: # 0x8a3
+  t13:32 = mem32[rbp - 8]
+  rax = zx64(t13:32)
+  t14:32 = rax[31:0] + 1
+  cf = t14:32 <u rax[31:0]
+  of = ((rax[31:0] ^ t14:32) & (1 ^ t14:32))[31:31]
+  zf = t14:32 == 0
+  sf = t14:32[31:31]
+  pf = (0x9669 >>u zx16(t14:32[7:4] ^ t14:32[3:0]))[0:0]
+  rax = zx64(t14:32)
+  mem32[rbp - 8] = rax[31:0]
+  goto bb1
+bb7: # 0x8ae
+  t15:32 = mem32[rbp - 8]
+  rax = zx64(t15:32)
+  t16:64 = mem64[rsp]
+  rsp = rsp + 8
+  rbp = t16:64
+  t17:64 = mem64[rsp]
+  rsp = rsp + 8
+  ret t17:64
+}

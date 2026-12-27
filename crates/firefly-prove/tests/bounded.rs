@@ -11,7 +11,8 @@ fn r(s: &str) -> String {
 
 const SUM: &str = "bb0:\n rax = 0\n rcx = 0\n goto bb1\nbb1:\n if rcx == rdi goto bb3 else bb2\nbb2:\n rcx = rcx + 1\n rax = rax + rcx\n goto bb1\nbb3:\n rcx = 0\n RET";
 /// The same without a loop.
-const FORMULA: &str = "bb0:\n rcx = 0\n rax = ite(rdi[0:0] == 0:1, (rdi >>u 1) * (rdi + 1), rdi * ((rdi + 1) >>u 1))\n RET";
+const FORMULA: &str =
+    "bb0:\n rcx = 0\n rax = ite(rdi[0:0] == 0:1, (rdi >>u 1) * (rdi + 1), rdi * ((rdi + 1) >>u 1))\n RET";
 
 fn quick() -> Options {
     Options { runs: 60, total_ms: 30_000, unroll: 4, ..options() }

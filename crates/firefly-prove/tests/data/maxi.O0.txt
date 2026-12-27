@@ -1,0 +1,75 @@
+fn maxi @ 0x900 sysv {
+bb0: # 0x900
+  mem64[rsp - 8] = rbp
+  rsp = rsp - 8
+  rbp = rsp
+  mem64[rbp - 8] = rdi
+  mem32[rbp - 0xc] = rsi[31:0]
+  t1:64 = mem64[rbp - 8]
+  rax = t1:64
+  t2:32 = mem32[rax]
+  rax = zx64(t2:32)
+  mem32[rbp - 0x10] = rax[31:0]
+  mem32[rbp - 0x14] = 1
+  goto bb1
+bb1: # 0x91b
+  t3:32 = mem32[rbp - 0x14]
+  rax = zx64(t3:32)
+  goto bb2
+bb2: # 0x91e
+  t4:32 = mem32[rbp - 0xc]
+  t5:32 = rax[31:0] - t4:32
+  cf = rax[31:0] <u t4:32
+  of = ((rax[31:0] ^ t4:32) & (rax[31:0] ^ t5:32))[31:31]
+  zf = t5:32 == 0
+  sf = t5:32[31:31]
+  pf = (0x9669 >>u zx16(t5:32[7:4] ^ t5:32[3:0]))[0:0]
+  goto bb3
+bb3: # 0x921
+  if sf == of goto bb7 else bb4
+bb4: # 0x923
+  t6:64 = mem64[rbp - 8]
+  rax = t6:64
+  t7:32 = mem32[rbp - 0x14]
+  rcx = sx64(t7:32)
+  t8:32 = mem32[rax + rcx * 4]
+  rax = zx64(t8:32)
+  t9:32 = mem32[rbp - 0x10]
+  t10:32 = rax[31:0] - t9:32
+  cf = rax[31:0] <u t9:32
+  of = ((rax[31:0] ^ t9:32) & (rax[31:0] ^ t10:32))[31:31]
+  zf = t10:32 == 0
+  sf = t10:32[31:31]
+  pf = (0x9669 >>u zx16(t10:32[7:4] ^ t10:32[3:0]))[0:0]
+  if zf | (sf != of) goto bb6 else bb5
+bb5: # 0x933
+  t11:64 = mem64[rbp - 8]
+  rax = t11:64
+  t12:32 = mem32[rbp - 0x14]
+  rcx = sx64(t12:32)
+  t13:32 = mem32[rax + rcx * 4]
+  rax = zx64(t13:32)
+  mem32[rbp - 0x10] = rax[31:0]
+  goto bb6
+bb6: # 0x941
+  t14:32 = mem32[rbp - 0x14]
+  rax = zx64(t14:32)
+  t15:32 = rax[31:0] + 1
+  cf = t15:32 <u rax[31:0]
+  of = ((rax[31:0] ^ t15:32) & (1 ^ t15:32))[31:31]
+  zf = t15:32 == 0
+  sf = t15:32[31:31]
+  pf = (0x9669 >>u zx16(t15:32[7:4] ^ t15:32[3:0]))[0:0]
+  rax = zx64(t15:32)
+  mem32[rbp - 0x14] = rax[31:0]
+  goto bb1
+bb7: # 0x94e
+  t16:32 = mem32[rbp - 0x10]
+  rax = zx64(t16:32)
+  t17:64 = mem64[rsp]
+  rsp = rsp + 8
+  rbp = t17:64
+  t18:64 = mem64[rsp]
+  rsp = rsp + 8
+  ret t18:64
+}

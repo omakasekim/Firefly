@@ -1,0 +1,60 @@
+fn mix @ 0x520 sysv {
+bb0: # 0x520
+  mem64[rsp - 8] = rbp
+  rsp = rsp - 8
+  rbp = rsp
+  mem32[rbp - 8] = rdi[31:0]
+  mem32[rbp - 0xc] = rsi[31:0]
+  t1:32 = mem32[rbp - 8]
+  rax = zx64(t1:32)
+  t2:32 = mem32[rbp - 0xc]
+  t3:32 = rax[31:0] - t2:32
+  cf = rax[31:0] <u t2:32
+  of = ((rax[31:0] ^ t2:32) & (rax[31:0] ^ t3:32))[31:31]
+  zf = t3:32 == 0
+  sf = t3:32[31:31]
+  pf = (0x9669 >>u zx16(t3:32[7:4] ^ t3:32[3:0]))[0:0]
+  if cf | zf goto bb2 else bb1
+bb1: # 0x532
+  t4:32 = mem32[rbp - 8]
+  t5:64 = sx64(t4:32) * 3
+  t6:1 = t5:64 != sx64(t5:64[31:0])
+  cf = t6:1
+  of = t6:1
+  havoc sf
+  havoc zf
+  havoc pf
+  rax = zx64(t5:64[31:0])
+  t7:32 = mem32[rbp - 0xc]
+  t8:32 = rax[31:0] + t7:32
+  cf = t8:32 <u rax[31:0]
+  of = ((rax[31:0] ^ t8:32) & (t7:32 ^ t8:32))[31:31]
+  zf = t8:32 == 0
+  sf = t8:32[31:31]
+  pf = (0x9669 >>u zx16(t8:32[7:4] ^ t8:32[3:0]))[0:0]
+  rax = zx64(t8:32)
+  mem32[rbp - 4] = rax[31:0]
+  goto bb3
+bb2: # 0x53e
+  t9:32 = mem32[rbp - 0xc]
+  rax = zx64(t9:32)
+  t10:32 = mem32[rbp - 8]
+  t11:32 = rax[31:0] - t10:32
+  cf = rax[31:0] <u t10:32
+  of = ((rax[31:0] ^ t10:32) & (rax[31:0] ^ t11:32))[31:31]
+  zf = t11:32 == 0
+  sf = t11:32[31:31]
+  pf = (0x9669 >>u zx16(t11:32[7:4] ^ t11:32[3:0]))[0:0]
+  rax = zx64(t11:32)
+  mem32[rbp - 4] = rax[31:0]
+  goto bb3
+bb3: # 0x547
+  t12:32 = mem32[rbp - 4]
+  rax = zx64(t12:32)
+  t13:64 = mem64[rsp]
+  rsp = rsp + 8
+  rbp = t13:64
+  t14:64 = mem64[rsp]
+  rsp = rsp + 8
+  ret t14:64
+}

@@ -1,0 +1,49 @@
+fn len @ 0x550 sysv {
+bb0: # 0x550
+  mem64[rsp - 8] = rbp
+  rsp = rsp - 8
+  rbp = rsp
+  mem64[rbp - 8] = rdi
+  mem64[rbp - 0x10] = 0
+  goto bb1
+bb1: # 0x560
+  t1:64 = mem64[rbp - 8]
+  rax = t1:64
+  goto bb2
+bb2: # 0x564
+  t2:64 = mem64[rbp - 0x10]
+  rcx = t2:64
+  goto bb3
+bb3: # 0x568
+  t3:8 = mem8[rax + rcx]
+  t4:8 = t3:8 - 0
+  cf = t3:8 <u 0
+  of = ((t3:8 ^ 0) & (t3:8 ^ t4:8))[7:7]
+  zf = t4:8 == 0
+  sf = t4:8[7:7]
+  pf = (0x9669 >>u zx16(t4:8[7:4] ^ t4:8[3:0]))[0:0]
+  goto bb4
+bb4: # 0x56c
+  if zf goto bb6 else bb5
+bb5: # 0x56e
+  t5:64 = mem64[rbp - 0x10]
+  rax = t5:64
+  t6:64 = rax + 1
+  cf = t6:64 <u rax
+  of = ((rax ^ t6:64) & (1 ^ t6:64))[63:63]
+  zf = t6:64 == 0
+  sf = t6:64[63:63]
+  pf = (0x9669 >>u zx16(t6:64[7:4] ^ t6:64[3:0]))[0:0]
+  rax = t6:64
+  mem64[rbp - 0x10] = rax
+  goto bb1
+bb6: # 0x57c
+  t7:64 = mem64[rbp - 0x10]
+  rax = t7:64
+  t8:64 = mem64[rsp]
+  rsp = rsp + 8
+  rbp = t8:64
+  t9:64 = mem64[rsp]
+  rsp = rsp + 8
+  ret t9:64
+}

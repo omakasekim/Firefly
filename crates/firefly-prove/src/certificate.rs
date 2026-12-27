@@ -89,7 +89,7 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
                 _ => made.questions.push(q),
             }
         }
-        frame |= !k.assumed.is_empty();
+        frame |= k.private;
         aligned |= k.t.used_alignment;
         constants.append(&mut k.constants);
     }

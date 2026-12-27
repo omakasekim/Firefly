@@ -1,0 +1,176 @@
+# Why a proof of Firefly means what it says
+
+`firefly-prove` compares an original function with a candidate. This text says what "proven" claims, why the claim
+follows from the answers of the solver, and what it rests on. It is about `kernel.rs`, `term.rs`, `mba.rs`, `proof.rs`,
+`solver.rs` and `certificate.rs`. Everything else in the crate (`search.rs`, `guess.rs`, `cover.rs`, `concrete.rs`) looks
+for proofs and counterexamples; an error there loses a proof but cannot make a false one.
+
+## The claim
+
+For every state at the entry for which the assumptions hold, the original and the candidate have the same behaviours.
+A behaviour is
+
+- the sequence of calls: the address that is called, the registers that can carry arguments (the integer and vector
+  arguments of the calling convention, and all of `rax` and `r10`), the arguments on the stack, and all memory outside
+  of the frame at that moment;
+- how the run ends: with a return, with a trap of a certain number, or never;
+- at a return, the address returned to, `rsp`, `rax`, the registers named as outputs (`rdx` and `xmm0` by default), the
+  registers that the convention preserves, and all memory outside of the frame;
+- at a trap, all memory outside of the frame. The registers at a trap are not compared.
+
+`Stmt::Havoc` is any value. A function that has it has a set of behaviours for one entry state, and the claim is that
+the two sets are equal.
+
+**The frame** is the memory from 1 MiB below the stack pointer at the entry (`sp`) up to it. At the return it is dead, and
+so are the return address and, on Windows, the 32 bytes above it that belong to the callee. What a function leaves there
+is not compared.
+
+## What a proof consists of
+
+1. **Two covers.** The nodes of a cover are copies of the blocks of a function; node 0 is the entry. For every way out of
+   a block, an edge says which copy comes next: always the same one, or one that depends on the value of a register or
+   of a place in the frame, or "never". Copies are how a flattened dispatcher becomes a loop again.
+2. **Cuts**: pairs of nodes, one of each side, each with a relation between the two states. The first cut is the entry,
+   whose relation says that both states are equal.
+3. **Pairs of calls** and **pairs of `Havoc` statements** that belong together.
+4. **The memory model** (below), and which questions are asked in normal form.
+
+`check_shape` refuses a proof unless every edge leads to a copy of the right block, node 0 is never a target, every cycle
+of each cover passes a cut, every definition of a relation refers to earlier ones only, and no `Havoc` is paired twice.
+
+## Why it suffices
+
+**Covers.** By induction over the steps of a run, a run of the function is a run through the cover: the edge that is
+taken leads to a copy of the block that the function goes to. An edge "never", also as the rest of an edge with cases,
+is a question of its own: it must be impossible from every cut.
+
+**Segments.** From each cut both sides are executed symbolically up to the next cut, call, return or trap. There is no
+cycle without a cut, so a segment is a finite graph without cycles; where ways join, the states are merged with
+if-then-else. This gives for each side a list of ends, each with a condition (the guard) and a state. The kernel then
+asks, for every pair of ends that fit together (two nodes that are a cut, two calls that are a pair, two returns, two
+equal traps), whether both guards can hold while what has to be the same differs; and for every end of the original
+whether any end of the candidate that does not fit can happen with it. The answer to all has to be `unsat`.
+
+**Induction.** Let the relation of a cut hold. The guards of the ends of one side cover all cases, so exactly one end of
+each side happens. The questions show that they fit, that everything observable there is equal, and that the relation of
+the next cut holds. So by induction over the cuts and calls that are passed, both runs make the same calls and end in the
+same way.
+
+**Termination.** Both sides go from cut to cut together. If one passes infinitely many, so does the other, and between two
+cuts there is no cycle. So one ends exactly if the other does.
+
+**Undefined values.** A pair of `Havoc` statements gives one unknown for both sides; a statement without a partner has its
+own. A segment has no cycle, so each statement is executed at most once in it, and the pairing is one to one. For each
+choice of values on one side there is therefore one on the other with the same behaviour, in both directions, and so the
+sets are equal. It would be wrong to choose the value of a `Havoc` in the candidate depending on what the original
+computes, and no question does.
+
+**Calls.** The target, the possible arguments and the memory outside of the frame are shown to be equal. The callee may then
+do whatever it wants with them, but it does the same on both sides. So afterwards `rax`, `rdx`, `xmm0`, `xmm1` and memory are
+new unknowns common to both. Any other register that a callee may change is common only if it was equal before: a callee
+could have left it as it was. What lies below the stack pointer is an unknown of each side of its own. The registers that
+the convention preserves, and `rsp`, keep their values.
+
+**Arguments on the stack.** Everything at or above `rsp` that one of the sides has written could be an argument, and is
+compared at the call. Only if the caller of the gate says how many bytes a callee takes, or allows the assumption with
+`StackArgs::AssumeNone`, is less compared, and then the result names the callee.
+
+## The three models of memory
+
+| Model | The frame | What is needed |
+|---|---|---|
+| `Split` | One variable for each byte. The rest is one array. | Every access to the frame has a constant distance from `sp`. |
+| `Private` | Part of one array for all memory. | An access whose address is computed from `sp`, but not at a constant distance, is allowed. |
+| `Flat` | Part of one array, and nothing is said about it. | Nothing. At calls all of the frame at or above `rsp` counts as memory that the callee may see. |
+
+`Split` and `Private` take for granted that a pointer from elsewhere does not point into the frame (`PrivateFrame`). Every
+value that was computed from `sp` is marked. If a marked value is stored outside of the frame or given to a callee, the
+frame is no longer private, and these two models are refused.
+
+The assumption is made for the accesses of the *original* only. That those of the candidate lie outside has to follow from
+it, as a question of its own. If it were assumed of both, a candidate with one more access through an odd pointer could
+make inputs disappear on which it is wrong.
+
+A number that a register was compared with is not marked, even if it was computed from `sp`: the relation then says that it
+is this number for every `sp`.
+
+## Constant memory
+
+Tables of jumps are read from memory that the program cannot write. If the caller gives its bytes, a load from there gives
+them. The assumption (`Constants`) says that this memory always has these bytes, is not on the stack, and that the
+original does not write there. That the candidate does not write there either is shown for each of its stores. Without
+that, a candidate could write to the table, read the old value according to the proof, and write the old value back.
+
+## The normal form for mixed arithmetic
+
+Solvers fail on equations such as `(x ^ y) + 2 * (x & y) = x + y` as soon as products are mixed in. `mba.rs` writes a term
+as a polynomial modulo 2^w whose variables are conjunctions of bits:
+
+- A function of bits of `n` terms is a sum of the 2^n conjunctions with whole coefficients, because at each bit it is
+  a function of `n` bits, and a sum over the bits with the weights 2^k keeps equations between them.
+- Sums, products by constants and products of polynomials modulo 2^w are those of the ring.
+- Shifts by constants, slices, extensions and concatenations are rewritten only where the identity holds for all
+  values; the tests compare each of them with the interpreter on random values.
+
+Two terms with the same polynomial are equal. In a question that is asked in this form, equal terms are replaced by one.
+This is a step that no solver has confirmed, so the certificate lists every equation used (`merges`), and
+`recheck_merges` asks a solver for each of them. It names those for which there is no answer in time.
+
+## Simplifications and the encoding
+
+The terms are simplified while they are built. A wrong rule would be a wrong proof, so nothing here rests on having read
+the code: 60,000 random expressions are compared with and without the rules on random values, random functions are run by
+the interpreter of `firefly-ir` and evaluated as terms, and the SMT-LIB text is compared with the terms by a solver.
+
+A division of extended operands is done in the narrower width. The cases in which that is not the same (by zero, and the
+smallest number by -1) are kept apart.
+
+## What the solver has to say
+
+A question counts as answered only if the first line of the output is exactly `unsat`. Everything else (`sat`, `unknown`,
+`timeout`, an error, nothing at all, a crash) is no proof. The search asks many questions that serve only to find
+the relations. At the end the kernel makes all questions from the finished proof again, and each has to be answered.
+
+## The certificate
+
+A certificate has both functions as text, the proof, and all questions as SMT-LIB files.
+
+- `recheck` asks a solver all questions. This needs no other part of Firefly: any solver that knows `QF_ABV` can do it by
+  hand, and it does not have to be the one that found the proof.
+- `verify` also makes the questions anew from the functions and the proof, and compares them with the stored ones.
+  Without this, one has to believe that the questions belong to the functions.
+
+## What is taken for granted
+
+The result names each of these that it needs.
+
+| Assumption | Meaning |
+|---|---|
+| `PrivateFrame` | No pointer from an argument, from memory or from a call leads into the frame of the original. |
+| `AlignedStack` | `rsp` is aligned at the entry as the convention says. Used where a function aligns it with `and`. |
+| `Callees` | Callees follow the calling convention, end or not depending only on what was compared, and do the same when they get the same. They do not look at the return address of the call, which differs if code moves. |
+| `NoStackArgs` | The callees that are named take no arguments, or no more than the given number of bytes, from the stack. |
+| `NotCompared` | The caller does not use these registers after the return. They may differ. |
+| `Constants` | See above. |
+| `NoHoles` | No run comes to a `trap 255`, the place of an instruction that could not be lifted. It is named only if the candidate has such a trap; otherwise it was shown that the original never comes to one. |
+| `Memory` | No access to memory faults, and no other thread, signal handler or device changes memory. A candidate may leave out a load, or load earlier. |
+
+Always taken for granted, whatever the result says:
+
+- The lifted functions mean what the machine code does. That is a matter of `firefly-lift`.
+- The bases of `fs` and `gs` do not change.
+- At most 1 MiB of stack is used by one frame.
+- Time, and everything a processor does that is not in the state (caches, flags of the floating-point unit), do not count.
+- The solver is right when it says `unsat`. A second one can be asked with `recheck`.
+
+## Refuted and bounded
+
+**Refuted** is said only for an input that the reference interpreter has run on both functions with different behaviour, and
+for functions with undefined values only if no choice of them makes the behaviour the same. An input on which the original
+reaches its own frame through a foreign pointer does not count.
+
+**Bounded** is no proof. After a failed proof, loops are unrolled a few times, and inputs for which one of the functions
+goes on longer are left out; or, if there are no loops, only small values in the registers are looked at. The result says
+which inputs were covered. There is no certificate for it, and a difference beyond the bound is possible.
+
+**Unknown** means unknown. It is never treated as a yes.

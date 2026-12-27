@@ -139,7 +139,8 @@ pub enum Assumption {
     NoStackArgs(Vec<String>),
     /// The caller does not look at these registers after the return. The functions may differ in them.
     NotCompared(Vec<Loc>),
-    /// This memory (address and size) always holds the bytes that were given.
+    /// This memory (address and size) always holds the bytes that were given: the original does not write to it, it
+    /// is not on the stack, and nobody else changes it.
     Constants(Vec<(u64, usize)>),
     /// Both functions have places that the lifter could not model (trap 255). Nothing is said of a run that reaches
     /// one.
@@ -168,7 +169,7 @@ impl fmt::Display for Assumption {
             Assumption::NotCompared(l) => write!(f, "the caller does not use {} after the return", list(l)),
             Assumption::Constants(c) => {
                 let c: Vec<String> = c.iter().map(|(a, n)| format!("{a:#x} ({n} bytes)")).collect();
-                write!(f, "read-only memory has the bytes of the file at {}", c.join(", "))
+                write!(f, "memory that is never written has the bytes of the file at {}", c.join(", "))
             }
             Assumption::NoHoles => f.write_str("no run reaches a place that the lifter could not model (trap 255)"),
             Assumption::Memory => f.write_str("no access to memory faults, and nothing else writes to it meanwhile"),

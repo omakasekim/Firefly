@@ -1,0 +1,142 @@
+fn crc @ 0x640 sysv {
+bb0: # 0x640
+  mem64[rsp - 8] = rbp
+  rsp = rsp - 8
+  rbp = rsp
+  mem64[rbp - 8] = rdi
+  mem64[rbp - 0x10] = rsi
+  mem32[rbp - 0x14] = 0xffffffff
+  mem64[rbp - 0x20] = 0
+  goto bb1
+bb1: # 0x65b
+  t1:64 = mem64[rbp - 0x20]
+  rax = t1:64
+  goto bb2
+bb2: # 0x65f
+  t2:64 = mem64[rbp - 0x10]
+  t3:64 = rax - t2:64
+  cf = rax <u t2:64
+  of = ((rax ^ t2:64) & (rax ^ t3:64))[63:63]
+  zf = t3:64 == 0
+  sf = t3:64[63:63]
+  pf = (0x9669 >>u zx16(t3:64[7:4] ^ t3:64[3:0]))[0:0]
+  goto bb3
+bb3: # 0x663
+  if ~cf goto bb9 else bb4
+bb4: # 0x665
+  t4:64 = mem64[rbp - 8]
+  rax = t4:64
+  t5:64 = mem64[rbp - 0x20]
+  rcx = t5:64
+  t6:8 = mem8[rax + rcx]
+  rax = zx64(zx32(t6:8))
+  t7:32 = mem32[rbp - 0x14]
+  t8:32 = rax[31:0] ^ t7:32
+  cf = 0
+  of = 0
+  zf = t8:32 == 0
+  sf = t8:32[31:31]
+  pf = (0x9669 >>u zx16(t8:32[7:4] ^ t8:32[3:0]))[0:0]
+  rax = zx64(t8:32)
+  mem32[rbp - 0x14] = rax[31:0]
+  mem32[rbp - 0x24] = 0
+  goto bb5
+bb5: # 0x67e
+  t9:32 = mem32[rbp - 0x24]
+  t10:32 = t9:32 - 8
+  cf = t9:32 <u 8
+  of = ((t9:32 ^ 8) & (t9:32 ^ t10:32))[31:31]
+  zf = t10:32 == 0
+  sf = t10:32[31:31]
+  pf = (0x9669 >>u zx16(t10:32[7:4] ^ t10:32[3:0]))[0:0]
+  goto bb6
+bb6: # 0x682
+  if sf == of goto bb8 else bb7
+bb7: # 0x684
+  t11:32 = mem32[rbp - 0x14]
+  rax = zx64(t11:32)
+  t12:32 = rax[31:0] >>u 1
+  t13:1 = rax[31:0][0:0]
+  cf = t13:1
+  of = rax[31:0][31:31]
+  zf = t12:32 == 0
+  sf = t12:32[31:31]
+  pf = (0x9669 >>u zx16(t12:32[7:4] ^ t12:32[3:0]))[0:0]
+  rax = zx64(t12:32)
+  t14:32 = mem32[rbp - 0x14]
+  rdx = zx64(t14:32)
+  t15:32 = rdx[31:0] & 1
+  cf = 0
+  of = 0
+  zf = t15:32 == 0
+  sf = t15:32[31:31]
+  pf = (0x9669 >>u zx16(t15:32[7:4] ^ t15:32[3:0]))[0:0]
+  rdx = zx64(t15:32)
+  cf = 0
+  of = 0
+  zf = 1
+  sf = 0
+  pf = 1
+  rcx = 0
+  t16:32 = rcx[31:0] - rdx[31:0]
+  cf = rcx[31:0] <u rdx[31:0]
+  of = ((rcx[31:0] ^ rdx[31:0]) & (rcx[31:0] ^ t16:32))[31:31]
+  zf = t16:32 == 0
+  sf = t16:32[31:31]
+  pf = (0x9669 >>u zx16(t16:32[7:4] ^ t16:32[3:0]))[0:0]
+  rcx = zx64(t16:32)
+  t17:32 = rcx[31:0] & 0xedb88320
+  cf = 0
+  of = 0
+  zf = t17:32 == 0
+  sf = t17:32[31:31]
+  pf = (0x9669 >>u zx16(t17:32[7:4] ^ t17:32[3:0]))[0:0]
+  rcx = zx64(t17:32)
+  t18:32 = rax[31:0] ^ rcx[31:0]
+  cf = 0
+  of = 0
+  zf = t18:32 == 0
+  sf = t18:32[31:31]
+  pf = (0x9669 >>u zx16(t18:32[7:4] ^ t18:32[3:0]))[0:0]
+  rax = zx64(t18:32)
+  mem32[rbp - 0x14] = rax[31:0]
+  t19:32 = mem32[rbp - 0x24]
+  rax = zx64(t19:32)
+  t20:32 = rax[31:0] + 1
+  cf = t20:32 <u rax[31:0]
+  of = ((rax[31:0] ^ t20:32) & (1 ^ t20:32))[31:31]
+  zf = t20:32 == 0
+  sf = t20:32[31:31]
+  pf = (0x9669 >>u zx16(t20:32[7:4] ^ t20:32[3:0]))[0:0]
+  rax = zx64(t20:32)
+  mem32[rbp - 0x24] = rax[31:0]
+  goto bb5
+bb8: # 0x6a9
+  t21:64 = mem64[rbp - 0x20]
+  rax = t21:64
+  t22:64 = rax + 1
+  cf = t22:64 <u rax
+  of = ((rax ^ t22:64) & (1 ^ t22:64))[63:63]
+  zf = t22:64 == 0
+  sf = t22:64[63:63]
+  pf = (0x9669 >>u zx16(t22:64[7:4] ^ t22:64[3:0]))[0:0]
+  rax = t22:64
+  mem64[rbp - 0x20] = rax
+  goto bb1
+bb9: # 0x6b9
+  t23:32 = mem32[rbp - 0x14]
+  rax = zx64(t23:32)
+  t24:32 = rax[31:0] ^ 0xffffffff
+  cf = 0
+  of = 0
+  zf = t24:32 == 0
+  sf = t24:32[31:31]
+  pf = (0x9669 >>u zx16(t24:32[7:4] ^ t24:32[3:0]))[0:0]
+  rax = zx64(t24:32)
+  t25:64 = mem64[rsp]
+  rsp = rsp + 8
+  rbp = t25:64
+  t26:64 = mem64[rsp]
+  rsp = rsp + 8
+  ret t26:64
+}

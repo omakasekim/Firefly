@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod mutate;
+pub mod oracle;
 pub mod random;
 
 use firefly_ir::{Function, text};

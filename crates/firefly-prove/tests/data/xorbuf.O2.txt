@@ -1,0 +1,61 @@
+fn xorbuf @ 0x200005d0 sysv {
+bb0: # 0x200005d0
+  mem64[rsp - 8] = rbp
+  rsp = rsp - 8
+  rbp = rsp
+  rax = rdi
+  t1:64 = rsi
+  cf = 0
+  of = 0
+  zf = t1:64 == 0
+  sf = t1:64[63:63]
+  pf = (0x9669 >>u zx16(t1:64[7:4] ^ t1:64[3:0]))[0:0]
+  if zf goto bb7 else bb1
+bb1: # 0x200005dc
+  rcx = zx64(zx32(rdx[7:0]))
+  cf = 0
+  of = 0
+  zf = 1
+  sf = 0
+  pf = 1
+  rdx = 0
+  goto bb2
+bb2: # 0x200005f0
+  rdi = zx64((rcx + rdx)[31:0])
+  goto bb3
+bb3: # 0x200005f3
+  t2:8 = mem8[rax + rdx]
+  t3:8 = t2:8 ^ rdi[7:0]
+  cf = 0
+  of = 0
+  zf = t3:8 == 0
+  sf = t3:8[7:7]
+  pf = (0x9669 >>u zx16(t3:8[7:4] ^ t3:8[3:0]))[0:0]
+  mem8[rax + rdx] = t3:8
+  goto bb4
+bb4: # 0x200005f7
+  t4:64 = rdx + 1
+  of = t4:64 == 0x8000000000000000
+  zf = t4:64 == 0
+  sf = t4:64[63:63]
+  pf = (0x9669 >>u zx16(t4:64[7:4] ^ t4:64[3:0]))[0:0]
+  rdx = t4:64
+  goto bb5
+bb5: # 0x200005fa
+  t5:64 = rsi - rdx
+  cf = rsi <u rdx
+  of = ((rsi ^ rdx) & (rsi ^ t5:64))[63:63]
+  zf = t5:64 == 0
+  sf = t5:64[63:63]
+  pf = (0x9669 >>u zx16(t5:64[7:4] ^ t5:64[3:0]))[0:0]
+  goto bb6
+bb6: # 0x200005fd
+  if ~zf goto bb2 else bb7
+bb7: # 0x200005ff
+  t6:64 = mem64[rsp]
+  rsp = rsp + 8
+  rbp = t6:64
+  t7:64 = mem64[rsp]
+  rsp = rsp + 8
+  ret t7:64
+}

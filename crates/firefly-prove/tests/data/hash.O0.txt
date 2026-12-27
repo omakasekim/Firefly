@@ -1,0 +1,65 @@
+fn hash @ 0x8c0 sysv {
+bb0: # 0x8c0
+  mem64[rsp - 8] = rbp
+  rsp = rsp - 8
+  rbp = rsp
+  mem64[rbp - 8] = rdi
+  mem32[rbp - 0xc] = 0x1505
+  goto bb1
+bb1: # 0x8cf
+  t1:64 = mem64[rbp - 8]
+  rax = t1:64
+  goto bb2
+bb2: # 0x8d3
+  t2:8 = mem8[rax]
+  t3:8 = t2:8 - 0
+  cf = t2:8 <u 0
+  of = ((t2:8 ^ 0) & (t2:8 ^ t3:8))[7:7]
+  zf = t3:8 == 0
+  sf = t3:8[7:7]
+  pf = (0x9669 >>u zx16(t3:8[7:4] ^ t3:8[3:0]))[0:0]
+  goto bb3
+bb3: # 0x8d6
+  if zf goto bb5 else bb4
+bb4: # 0x8d8
+  t4:32 = mem32[rbp - 0xc]
+  t5:64 = sx64(t4:32) * 0x21
+  t6:1 = t5:64 != sx64(t5:64[31:0])
+  cf = t6:1
+  of = t6:1
+  havoc sf
+  havoc zf
+  havoc pf
+  rax = zx64(t5:64[31:0])
+  t7:64 = mem64[rbp - 8]
+  rcx = t7:64
+  rdx = rcx
+  t8:64 = rdx + 1
+  cf = t8:64 <u rdx
+  of = ((rdx ^ t8:64) & (1 ^ t8:64))[63:63]
+  zf = t8:64 == 0
+  sf = t8:64[63:63]
+  pf = (0x9669 >>u zx16(t8:64[7:4] ^ t8:64[3:0]))[0:0]
+  rdx = t8:64
+  mem64[rbp - 8] = rdx
+  t9:8 = mem8[rcx]
+  rcx = zx64(zx32(t9:8))
+  t10:32 = rax[31:0] + rcx[31:0]
+  cf = t10:32 <u rax[31:0]
+  of = ((rax[31:0] ^ t10:32) & (rcx[31:0] ^ t10:32))[31:31]
+  zf = t10:32 == 0
+  sf = t10:32[31:31]
+  pf = (0x9669 >>u zx16(t10:32[7:4] ^ t10:32[3:0]))[0:0]
+  rax = zx64(t10:32)
+  mem32[rbp - 0xc] = rax[31:0]
+  goto bb1
+bb5: # 0x8f5
+  t11:32 = mem32[rbp - 0xc]
+  rax = zx64(t11:32)
+  t12:64 = mem64[rsp]
+  rsp = rsp + 8
+  rbp = t12:64
+  t13:64 = mem64[rsp]
+  rsp = rsp + 8
+  ret t13:64
+}

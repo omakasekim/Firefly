@@ -3,7 +3,7 @@
 mod common;
 
 use common::{f, options, proven, refused, refused_with, refuted, refuted_by_solver, run};
-use firefly_prove::{Assumption, Options, Verdict, check};
+use firefly_prove::{Assumption, Constant, Options, Verdict, check};
 
 const RET: &str = "t9:64 = mem64[rsp]\n rsp = rsp + 8\n ret t9:64";
 
@@ -199,4 +199,40 @@ fn mixed_arithmetic_with_products() {
     // The solver alone cannot do this, and the certificate says which step was not its own.
     assert!(!certificate.merges.is_empty());
     refuted(&a, &with_ret("bb0:\n rax = rdi * rsi + (rdi & 1)\n RET"));
+}
+
+const TABLE: &str = "bb0:\n t0:64 = zx64(mem8[0x8000 + (rdi & 3)])\n switch t0:64 { 1: bb1, 5: bb2, 9: bb3, else: bb4 }\nbb1:\n rax = 10\n RET\nbb2:\n rax = 20\n RET\nbb3:\n rax = 30\n RET\nbb4:\n trap 255";
+
+#[test]
+fn a_table_in_constant_memory() {
+    let a = with_ret(TABLE);
+    let b = with_ret("bb0:\n rax = ite(rdi[1:0] == 0:2, 10, ite(rdi[1:0] == 3:2, 30, 20))\n RET");
+    let table = |bytes: &[u8]| Options { constants: vec![Constant { addr: 0x8000, bytes: bytes.into() }], ..options() };
+    let r = run(&a, &b, &table(&[1, 5, 5, 9]));
+    let Verdict::Proven { assumptions, .. } = &r.verdict else { panic!("{:?}", r.verdict) };
+    assert!(assumptions.contains(&Assumption::Constants(vec![(0x8000, 4)])), "{assumptions:?}");
+    // The original comes to no trap 255, which had to be shown.
+    assert!(!assumptions.contains(&Assumption::NoHoles));
+    for o in [table(&[1, 5, 9, 9]), table(&[1, 5, 5]), table(&[1, 5, 5, 7]), options()] {
+        refused_with(&a, &b, &o);
+    }
+}
+
+#[test]
+fn constant_memory_is_not_written_for_a_moment() {
+    // The candidate changes a byte, reads it, and puts the old one back. A processor would stop at the first store,
+    // or read the new byte.
+    let o = Options { constants: vec![Constant { addr: 0x8000, bytes: vec![1, 2, 3, 4] }], ..options() };
+    let a = with_ret("bb0:\n rax = zx64(mem8[0x8001])\n RET");
+    let bad = with_ret("bb0:\n mem8[0x8001] = 7:8\n rax = zx64(mem8[0x8001])\n mem8[0x8001] = 2:8\n RET");
+    refused_with(&a, &bad, &o);
+    // Nor by a store that overlaps its end, or by a pointer that may lead there.
+    let end = with_ret("bb0:\n mem64[0x7ffc] = mem64[0x7ffc]\n rax = 2\n RET");
+    refused_with(&a, &end, &o);
+    let any = with_ret("bb0:\n mem8[rdi] = mem8[rdi]\n rax = 2\n RET");
+    refused_with(&a, &any, &o);
+    // What the original stores itself is assumed to be somewhere else.
+    let a = with_ret("bb0:\n mem8[rdi] = 1:8\n rax = zx64(mem8[0x8001])\n RET");
+    let b = with_ret("bb0:\n mem8[rdi] = 1:8\n rax = 2\n RET");
+    assert!(run(&a, &b, &o).verdict.proven());
 }

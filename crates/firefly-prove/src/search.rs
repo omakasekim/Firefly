@@ -17,7 +17,7 @@ use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
 use crate::guess::{Place, Sample, sort};
 use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, targets};
-use crate::proof::{Cover, Cut, Edge, Item, Memory, Pointer, Proof, Side, Site, Value};
+use crate::proof::{Constant, Cover, Cut, Edge, Item, Memory, Pointer, Proof, Side, Site, Value};
 use crate::solver::{Clock, Sat, Solver};
 use crate::term::{Node, T};
 use crate::{Assumption, Counterexample, Error, Input, Options, StackArgs, Tested, Verdict};
@@ -29,9 +29,10 @@ const BLOCKS: u64 = 1_000_000;
 const LONG: usize = 1200;
 /// So many inputs show where two loops are alike, for so many pairs of nodes.
 const LIKE: usize = 12;
-/// So many choices of meeting points are tried: the two at which most is the same, and between them the simplest.
+/// So many choices of meeting points are tried: blocks with the same address, those at which most is the same, the
+/// simplest, and the second best.
 const CHOICES: usize = 4;
-const PAIRS: usize = 40;
+const PAIRS: usize = 100;
 
 pub fn eyes(original: &Function, o: &Options) -> Eyes {
     Eyes {
@@ -470,7 +471,8 @@ impl<'a> Search<'a> {
         let mut seen: Vec<(u64, [Trace; 2])> = vec![];
         let start = cuts;
         let mut out: Vec<Meeting> = vec![];
-        for choice in 0..CHOICES {
+        let mut why = String::new();
+        'choice: for choice in 0..CHOICES {
             let mut cuts = start.clone();
             let mut chosen: BTreeSet<[usize; 2]> = BTreeSet::new();
             loop {
@@ -481,7 +483,10 @@ impl<'a> Search<'a> {
                 }
                 if in0.is_empty() || in1.is_empty() {
                     let who = if in0.is_empty() { "the candidate" } else { "the original" };
-                    return Err(format!("{who} has a loop that the other side has not"));
+                    {
+                        why = format!("{who} has a loop that the other side has not");
+                        continue 'choice;
+                    }
                 }
                 let (c0, c1) = (count(0, &in0), count(1, &in1));
                 let mut by: HashMap<&Vec<u32>, Vec<usize>> = HashMap::new();
@@ -520,11 +525,16 @@ impl<'a> Search<'a> {
                 }
                 let good: Vec<_> = pairs.iter().take(2000).filter(|(_, a, b)| fits(*a, *b)).take(PAIRS).collect();
                 let mut good: Vec<(i32, usize, usize)> = good.into_iter().copied().collect();
-                if choice != 1 {
+                if choice != 2 {
                     // The sort is stable, so the simple score decides between equals.
                     good.sort_by_key(|(_, a, b)| std::cmp::Reverse(alike(&seen, covers, facts, [*a, *b])));
                 }
-                match good.get(choice / 2).or(good.first()) {
+                if choice == 0 {
+                    // A rewrite often keeps what is left of the original's blocks where it was.
+                    let addr = |s: usize, n: usize| self.f[s].blocks[covers[s].nodes[n].block].addr;
+                    good.sort_by_key(|(_, a, b)| addr(0, *a).is_none() || addr(0, *a) != addr(1, *b));
+                }
+                match good.get(choice / 3).or(good.first()) {
                     Some((_, a, b)) => {
                         cuts[0].insert(*a);
                         cuts[1].insert(*b);
@@ -538,7 +548,10 @@ impl<'a> Search<'a> {
                 let of = |s: usize| t[s].iter().skip(1).copied().filter(|n| cuts[s].contains(n)).collect::<Vec<_>>();
                 let (x, y) = (of(0), of(1));
                 if x.len() != y.len() {
-                    return Err("the two functions do not go the same way through their loops and calls".into());
+                    {
+                        why = "the two functions do not go the same way through their loops and calls".into();
+                        continue 'choice;
+                    }
                 }
                 meet.extend(x.into_iter().zip(y).map(|(a, b)| [a, b]));
             }
@@ -548,7 +561,7 @@ impl<'a> Search<'a> {
                 out.push(m);
             }
         }
-        Ok(out)
+        if out.is_empty() { Err(why) } else { Ok(out) }
     }
 
     /// Undefined values that are used afterwards, paired in the order of the nodes.
@@ -588,6 +601,7 @@ impl<'a> Search<'a> {
             havoc: self.undefined(covers, facts),
             written: [0, 1].map(|s: usize| facts[s].written.clone()),
             normal: BTreeSet::new(),
+            constants: self.constants(),
             states: vec![vec![]],
         };
         for at in &meeting.cuts {
@@ -613,6 +627,12 @@ impl<'a> Search<'a> {
             w.sample(p);
         }
         self.weaken(w)
+    }
+
+    /// The constant memory that one of the functions names. The rest would only have to be shown untouched.
+    fn constants(&self) -> Vec<Constant> {
+        let named = concrete::bases(self.f);
+        self.o.constants.iter().filter(|c| named.iter().any(|a| c.holds(*a))).cloned().collect()
     }
 
     fn known_args(&self, covers: &[Cover; 2], call: [usize; 2]) -> Option<u32> {
@@ -810,6 +830,7 @@ impl<'a> Search<'a> {
                 }
                 Ok(Step::Stuck(format!("{first} is not shown to be the same")))
             }
+            To::Frame => Ok(Step::Stuck(format!("it is not shown {first}"))),
             _ => Ok(Step::Stuck(format!("{first} is not shown to be the same"))),
         }
     }
@@ -1022,6 +1043,7 @@ struct Work<'a> {
     havoc: Vec<(Site, Site)>,
     written: [Vec<(i64, u8)>; 2],
     normal: BTreeSet<(usize, usize)>,
+    constants: Vec<Constant>,
     /// The states that the runs had at each place: the entry stack pointer and both sides.
     states: Vec<Vec<(u64, State, State)>>,
 }
@@ -1169,7 +1191,7 @@ impl Work<'_> {
             calls: self.calls.clone(),
             havoc: self.havoc.clone(),
             outputs,
-            constants: o.constants.clone(),
+            constants: self.constants.clone(),
             normal: self.normal.iter().copied().collect(),
             written: self.written.clone(),
         }

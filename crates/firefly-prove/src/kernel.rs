@@ -170,6 +170,8 @@ pub struct Kernel<'a> {
     normal: Normal,
     /// Which of [`Proof::constants`] were used.
     pub constants: BTreeSet<usize>,
+    /// Whether the assumption about the frame was needed.
+    pub private: bool,
     /// Only in a check that is no proof.
     bound: Option<Bound>,
 }
@@ -297,8 +299,8 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
             }
         }
     }
-    if p.constants.iter().any(|c| c.bytes.is_empty() || c.bytes.len() > 1 << 16) {
-        return bad("constant memory is empty or too large".into());
+    if p.constants.len() > 64 || p.constants.iter().any(|c| c.bytes.is_empty() || c.bytes.len() > 1 << 16) {
+        return bad("constant memory is empty, too large or in too many pieces".into());
     }
     if p.cuts.first().is_none_or(|c| c.at != [0, 0]) {
         return bad("the first cut is not the entry".into());
@@ -409,6 +411,7 @@ impl<'a> Kernel<'a> {
             cuts,
             normal: Normal::new(),
             constants: BTreeSet::new(),
+            private: false,
             bound: None,
         };
         for (a, b) in &proof.havoc {
@@ -611,6 +614,7 @@ impl<'a> Kernel<'a> {
     /// The assumption about the frame, for an access of `n` bytes at an address that was not computed from the
     /// stack pointer.
     fn outside(&mut self, side: Side, a: T, n: u8, guard: T) {
+        self.private |= side == Side::Original;
         let sp = self.t.sp();
         let size = self.t.int(64, STACK.into());
         for k in [0, n - 1] {
@@ -759,7 +763,32 @@ impl<'a> Kernel<'a> {
         Refusal::Frame(format!("{} {how} an address of its frame", side_name(side)))
     }
 
+    /// Nothing is stored where memory is constant. This is assumed of the original; of the candidate it has to be
+    /// shown, or it could write there, read what was assumed, and restore the bytes in the end.
+    fn keeps_constants(&mut self, side: Side, a: T, n: u8, guard: T) {
+        let proof = self.proof;
+        if self.t.sp_offset(a).is_some_and(in_frame) || self.t.is_false(guard) {
+            return;
+        }
+        for c in &proof.constants {
+            let more = u64::from(n) - 1;
+            let start = self.t.int(64, c.addr.wrapping_sub(more).into());
+            let size = self.t.int(64, (c.bytes.len() as u64 + more).into());
+            let d = self.t.bin(BinOp::Sub, a, start);
+            let out = self.t.cmp(CmpOp::Ule, size, d);
+            let not = self.t.not(guard);
+            let fact = self.t.or(not, out);
+            if !self.t.is_true(fact) {
+                match side {
+                    Side::Original => self.assumed.push(fact),
+                    Side::Candidate => self.owed.push(fact),
+                }
+            }
+        }
+    }
+
     fn store(&mut self, side: Side, st: &mut State, a: T, n: u8, v: T, guard: T) -> Result<(), Refusal> {
+        self.keeps_constants(side, a, n, guard);
         let off = self.t.sp_offset(a);
         if let Some(off) = off {
             for k in 0..i64::from(n) {
@@ -1448,7 +1477,12 @@ impl<'a> Kernel<'a> {
         let mut goals: Vec<Goal> = vec![];
         for term in std::mem::take(&mut self.owed) {
             if !self.assumed.contains(&term) && !goals.iter().any(|g| g.term == term) {
-                goals.push(Goal { tag: Tag::Must, what: "an address outside the frame".into(), term, at: None });
+                goals.push(Goal {
+                    tag: Tag::Must,
+                    what: "that the candidate reads and writes outside of its frame and of constant memory".into(),
+                    term,
+                    at: None,
+                });
             }
         }
         let what = "no address that the candidate computes points into the frame by chance".to_string();

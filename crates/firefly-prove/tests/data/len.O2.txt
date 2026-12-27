@@ -1,0 +1,29 @@
+fn len @ 0x20000580 sysv {
+bb0: # 0x20000580
+  mem64[rsp - 8] = rbp
+  rsp = rsp - 8
+  rbp = rsp
+  rax = 0xffffffffffffffff
+  goto bb1
+bb1: # 0x20000590
+  t1:8 = mem8[rdi + rax + 1]
+  t2:8 = t1:8 - 0
+  cf = t1:8 <u 0
+  of = ((t1:8 ^ 0) & (t1:8 ^ t2:8))[7:7]
+  zf = t2:8 == 0
+  sf = t2:8[7:7]
+  pf = (0x9669 >>u zx16(t2:8[7:4] ^ t2:8[3:0]))[0:0]
+  goto bb2
+bb2: # 0x20000595
+  rax = rax + 1
+  goto bb3
+bb3: # 0x20000599
+  if ~zf goto bb1 else bb4
+bb4: # 0x2000059b
+  t3:64 = mem64[rsp]
+  rsp = rsp + 8
+  rbp = t3:64
+  t4:64 = mem64[rsp]
+  rsp = rsp + 8
+  ret t4:64
+}
