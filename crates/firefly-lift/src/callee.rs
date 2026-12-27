@@ -285,6 +285,8 @@ impl Explorer<'_> {
                         return true;
                     }
                     (FlowControl::UnconditionalBranch | FlowControl::Exception, _) => break,
+                    // A transaction that is given up goes on somewhere else.
+                    (FlowControl::XbeginXabortXend, _) => return true,
                     _ => {}
                 }
                 at = i.next_ip();

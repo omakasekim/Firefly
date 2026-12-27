@@ -550,6 +550,8 @@ mod tests {
             &[0xff, 0x20],
             // call 1016, int3. 1016: pop rcx, ret, and that is to the caller of the function.
             &[0xe8, 1, 0, 0, 0, 0xcc, 0x59, 0xc3],
+            // xbegin 1018; jmp 1016. 1018: ret. The first interrupt ends the transaction, and then it comes back.
+            &[0xc7, 0xf8, 2, 0, 0, 0, 0xeb, 0xfe, 0xc3],
             // Nothing that can be read.
             &[0x06],
         ] {
