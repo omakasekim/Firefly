@@ -1,0 +1,25 @@
+name: Something does not work
+description: A crash, a wrong result, a command that does not do what it says
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+      description: With the command. If it is about one function, the output of `firefly lift FILE FUNCTION` helps most. Please attach no malware.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: macOS 26.2 on an M2, or Ubuntu 24.04 x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: What `firefly doctor` says
+      render: text
+    validations:
+      required: true

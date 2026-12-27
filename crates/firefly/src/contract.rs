@@ -51,8 +51,9 @@ The language of the functions:
   (the location gets an unknown value).
 - Each block ends with exactly one of: `goto bbN`, `if CONDITION goto bbN else bbM`,
   `switch EXPRESSION { VALUE: bbN, ..., else: bbM }`, `call TARGET then bbN`, `ret TARGET`, `trap NUMBER`.
-- Locations: the 64-bit registers rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15; the 1-bit flags cf, pf, zf, sf,
-  df, of; xmm0 to xmm15 of 128 bits; temporaries tN:W with W bits, such as t0:32.
+- Locations: the 64-bit registers rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15; the 1-bit flags cf, zf, sf, of
+  and pf; xmm0 to xmm15 of 128 bits; temporaries tN:W with W bits, such as t0:32;
+  fsbase and gsbase, which are only read.
 - Operators, from the weakest: `== != <u <=u <s <=s >u >=u >s >=s`, `|`, `^`, `&`, `<< >>u >>s`, `+ -`,
   `* /u %u /s %s`, then `~ -` in front and `[hi:lo]` behind, which takes bits. u is unsigned, s is signed.
 - Functions: `zxN(e)` and `sxN(e)` widen to N bits with zeros or with the sign, `ite(c, a, b)` chooses,

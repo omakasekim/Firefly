@@ -1,0 +1,32 @@
+# The folder of an analysis
+
+`firefly run sample.bin` makes the folder `sample.bin.firefly`. It is all there is: no other place is written to.
+
+| File | Content |
+|---|---|
+| `report.html` | the report in one file, without scripts and without anything from the network |
+| `report.md`, `report.json` | the same for other readers and for programs (`firefly-report/1`) |
+| `verification.log` | one line for each function and each claim: proven, bounded, tested, guess, refused |
+| `callgraph.dot` | the call graph for Graphviz, coloured by result |
+| `transcript.jsonl` | every question to an agent and its answer |
+| `functions/ADDRESS_NAME/` | `original.ffir`, `simplified.ffir`, `change.diff`, and `proof/` with the certificate and its questions as SMT-LIB |
+| `MANIFEST.json` | the sample's hash and the SHA-256 of all files above (`firefly-manifest/1`) |
+| `session.db` | the analysis itself, an SQLite database. All others are made from it by `firefly report` |
+
+## Stopping and going on
+
+Every piece of work ends in one transaction. A run can be stopped with Ctrl-C, killed, or lose power at any moment: the same
+command goes on with what is missing. A second run in the same folder at the same time is refused.
+
+The exit code is 3 when work is left. `firefly status` says how much. If the program ended three times during the same piece of
+work, one run leaves it out and writes the report without it; the next one tries it again.
+
+`firefly run --again` simplifies again what is there, for example with more time or a newer version.
+
+## Checking somebody else's analysis
+
+`firefly verify FOLDER` compares all files with the manifest and every simplified function with its certificate, and gives each
+question to the solver again. With `--sample FILE` it also compares the hash of the sample, and lifts each function again. Do
+that: without the sample, an analysis only proves something about the functions that stand in it.
+
+The folder holds pieces of the sample as text, but never the sample itself.
