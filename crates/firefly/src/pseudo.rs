@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 
-use firefly_ir::{Abi, BinOp, CmpOp, Expr, Function, Loc, REGS, RSP, Stmt, Term, UnOp, Width};
+use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Function, Loc, REGS, RSP, Stmt, Term, UnOp, Width};
 use firefly_simplify::{dominators, loops, order};
 
 /// What is known of the functions that are called.
@@ -107,8 +107,49 @@ struct Writer<'a> {
 const LEAVES: [&str; 5] = ["return", "break;", "continue;", "goto ", "__builtin_trap"];
 const MARK: &str = "\u{1}";
 
+/// Puts a last block that only hands over the result behind each block that goes to it: `return x;` in every
+/// branch reads better than a variable that is set there and returned below.
+fn return_early(f: &Function) -> Option<Function> {
+    let short = |b: &Block| {
+        let rax = b.stmts.iter().filter(|s| matches!(s, Stmt::Set(Loc::Reg(0), _))).count();
+        let rsp = b.stmts.iter().filter(|s| matches!(s, Stmt::Set(Loc::Reg(RSP), _))).count();
+        matches!(b.term, Some(Term::Ret(_))) && rax == 1 && rax + rsp == b.stmts.len()
+    };
+    let mut new = f.clone();
+    let mut any = false;
+    for b in &mut new.blocks {
+        let Some(Term::Goto(t)) = b.term else { continue };
+        let last = &f.blocks[t];
+        if !short(last) {
+            continue;
+        }
+        any = true;
+        b.term.clone_from(&last.term);
+        for s in &last.stmts {
+            let mut s = s.clone();
+            // The value itself, if it was put into a temporary just before.
+            if let (Stmt::Set(Loc::Reg(0), e), Some(Stmt::Set(t @ Loc::Tmp(..), v))) = (&s, b.stmts.last())
+                && once(e, *t)
+            {
+                s = Stmt::Set(Loc::Reg(0), firefly_simplify::put(e, *t, v));
+                b.stmts.pop();
+            }
+            b.stmts.push(s);
+        }
+    }
+    any.then_some(new)
+}
+
+fn once(e: &Expr, l: Loc) -> bool {
+    let mut n = 0;
+    e.visit(&mut |e| n += usize::from(*e == Expr::Loc(l)));
+    n == 1
+}
+
 /// The function as text.
 pub fn pseudo_c(f: &Function, names: &Names) -> String {
+    let early = return_early(f);
+    let f = early.as_ref().unwrap_or(f);
     let n = f.blocks.len();
     let next = |b: usize| f.blocks[b].term.iter().flat_map(Term::targets).collect::<Vec<_>>();
     let order = order(n, next);
@@ -217,12 +258,11 @@ impl Writer<'_> {
         s
     }
 
-    /// Whether some return sets rax, or a call before it left something there.
+    /// Whether something puts a value into rax: a statement or a call.
     fn returns_value(&self) -> bool {
-        let ends = |b: &firefly_ir::Block| matches!(b.term, Some(Term::Ret(_)));
-        let sets = |b: &firefly_ir::Block| b.stmts.iter().any(|s| matches!(s, Stmt::Set(Loc::Reg(0), _)));
+        let sets = |b: &Block| b.stmts.iter().any(|s| matches!(s, Stmt::Set(Loc::Reg(0), _)));
         let calls = self.f.blocks.iter().any(|b| matches!(b.term, Some(Term::Call(..))));
-        calls || self.f.blocks.iter().any(|b| ends(b) && sets(b))
+        calls || self.f.blocks.iter().any(sets)
     }
 
     fn line(&mut self, text: &str) {
@@ -788,6 +828,24 @@ mod tests {
     const RET: &str = "rsp = rsp + 8 ret mem64[rsp - 8]";
 
     #[test]
+    fn every_way_returns_its_value() {
+        let text = c(&format!(
+            "bb0: switch rdi {{ 0: bb1, 1: bb2, else: bb3 }}
+             bb1: t0:32 = rsi[31:0] + 1 goto bb4 bb2: t0:32 = mem32[rsi] goto bb4 bb3: rax = 0 rsp = rsp + 8 ret mem64[rsp - 8]
+             bb4: rax = zx64(t0:32) {RET}"
+        ));
+        for want in ["u64 f(", "return (u64)((u32)rsi + 1);", "return (u64)*(u32 *)(rsi);", "return 0;"] {
+            assert!(text.contains(want), "{text}");
+        }
+        assert!(!text.contains("break") && !text.contains("rax"), "{text}");
+        // A value that is set far from the return is returned too.
+        let text = c(
+            "bb0: rax = 7 if rdi == 0 goto bb1 else bb2 bb1: mem8[rsi] = 0 goto bb2 bb2: rsp = rsp + 8 ret mem64[rsp - 8]",
+        );
+        assert!(text.starts_with("u64 f(") && text.contains("return rax;"), "{text}");
+    }
+
+    #[test]
     fn parts_of_values() {
         for (e, want) in [
             ("zx64(rdi[31:3])", "(u64)((u32)rdi >> 3)"),
@@ -844,7 +902,7 @@ mod tests {
         let text = c(&format!(
             "bb0: if rsi != 0 goto bb1 else bb2
              bb1: rdi = rdi + 1 call 0x2000 then bb3
-             bb2: mem8[rdi] = 7 goto bb4
+             bb2: mem8[rdi] = 7 t0:64 = 1 goto bb4
              bb3: t0:64 = rax * 2 goto bb4
              bb4: rax = t0:64 {RET}"
         ));
@@ -852,15 +910,12 @@ mod tests {
             text,
             "u64 f(u64 rdi, u64 rsi)
 {
-    u64 v0;
-
     if (rsi != 0) {
         rax = sub_2000(rdi + 1);
-        v0 = rax * 2;
-    } else {
-        *(u8 *)(rdi) = 7;
+        return rax * 2;
     }
-    return v0;
+    *(u8 *)(rdi) = 7;
+    return 1;
 }
 "
         );
