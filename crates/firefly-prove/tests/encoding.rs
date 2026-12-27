@@ -253,6 +253,7 @@ fn simplifications_keep_the_value() {
             let by: BTreeMap<T, u128> = vars.values().copied().collect();
             let got = t.eval(&[v], &|x| by[&x], &|_, _| 0)[0];
             assert_eq!(got, s.eval(&e).1 & mask(w), "{e}");
+            assert!(got.trailing_zeros() >= t.low_zeros(v).min(w.into()) || got == 0, "{e}");
         }
         // Whatever is left, constants are never hidden in an operator of two constants.
         if let Term::Bin(_, a, b) = t.node(v) {

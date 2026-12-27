@@ -57,6 +57,8 @@ pub struct Search<'a> {
     settled: HashSet<String>,
     /// Questions that got no answer.
     hopeless: HashSet<String>,
+    /// Whether constant memory is used in the next attempts.
+    tables: bool,
     /// Inputs whose runs take different ways.
     inputs: Vec<Input>,
     /// Differences that depend on undefined values.
@@ -96,6 +98,7 @@ impl<'a> Search<'a> {
             questions: 0,
             settled: HashSet::new(),
             hopeless: HashSet::new(),
+            tables: true,
             inputs: vec![],
             witness: None,
         }
@@ -335,6 +338,27 @@ impl<'a> Search<'a> {
     }
 
     fn prove(&mut self) -> Result<Verdict, Error> {
+        // Tables make questions large. Where they decide what is executed, nothing goes without them; elsewhere it
+        // is mostly enough that both sides read the same places.
+        let decides = |f: &Function| f.blocks.iter().any(|b| matches!(b.term, Some(firefly_ir::Term::Switch(..))));
+        self.tables = self.f.iter().any(|f| decides(f));
+        if self.tables || self.constants().is_empty() {
+            return self.prove_once();
+        }
+        let whole = self.clock;
+        self.clock = Clock::new(u64::try_from(whole.left().as_millis()).unwrap_or(u64::MAX) / 3 * 2);
+        let v = self.prove_once()?;
+        self.clock = whole;
+        self.tables = true;
+        let Verdict::Unknown { why } = &v else { return Ok(v) };
+        match self.prove_once()? {
+            // The first reason was found with more time.
+            Verdict::Unknown { .. } => Ok(Verdict::Unknown { why: why.clone() }),
+            v => Ok(v),
+        }
+    }
+
+    fn prove_once(&mut self) -> Result<Verdict, Error> {
         let (Some(a), Some(b)) = (cover::facts(self.f[0]), cover::facts(self.f[1])) else {
             return Ok(Verdict::Unknown { why: "the functions are too large".into() });
         };
@@ -619,7 +643,7 @@ impl<'a> Search<'a> {
             havoc: self.undefined(covers, facts),
             written: [0, 1].map(|s: usize| facts[s].written.clone()),
             ways: BTreeMap::new(),
-            constants: self.constants(),
+            constants: if self.tables { self.constants() } else { vec![] },
             states: vec![vec![]],
         };
         for at in &meeting.cuts {

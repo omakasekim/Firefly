@@ -712,8 +712,13 @@ impl<'a> Kernel<'a> {
             return Ok(word((at - c.addr) as usize).map_or(v, |w| self.t.int(n * 8, w)));
         }
         let mut r = v;
+        // An index times the size of an entry does not lead between two entries.
+        let step = base.map_or(0, |b| self.t.low_zeros(b)).min(6);
         for o in 0..c.bytes.len() {
             let Some(w) = word(o) else { break };
+            if (c.addr.wrapping_add(o as u64) ^ at) & ((1 << step) - 1) != 0 {
+                continue;
+            }
             let place = self.t.int(64, c.addr.wrapping_add(o as u64).into());
             let (is, w) = (self.t.eq(a, place), self.t.int(n * 8, w));
             r = self.t.ite(is, w, r);

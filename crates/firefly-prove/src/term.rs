@@ -386,6 +386,38 @@ impl Terms {
         Some(self.ite(odd, value, r))
     }
 
+    /// So many low bits are zero whatever the variables are.
+    pub fn low_zeros(&self, x: T) -> u32 {
+        let mut least = u32::MAX;
+        // Sums and what cannot take a low zero away are looked through, but not without end.
+        let mut todo = vec![(x, 0u32)];
+        let mut steps = 0;
+        while let Some((x, more)) = todo.pop() {
+            steps += 1;
+            if steps > 64 {
+                return 0;
+            }
+            match self.node(x) {
+                Node::Const(_, 0) => {}
+                Node::Const(_, v) => least = least.min(v.trailing_zeros() + more),
+                Node::Bin(BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor, a, b) | Node::Ite(_, a, b) => {
+                    todo.extend([(a, more), (b, more)]);
+                }
+                Node::Bin(BinOp::Shl, a, k) => match self.as_int(k) {
+                    Some(k) => todo.push((a, more.saturating_add(k.min(128) as u32))),
+                    None => least = least.min(more),
+                },
+                Node::Bin(BinOp::Mul, a, k) => match self.as_int(k) {
+                    Some(k) if k != 0 => todo.push((a, more.saturating_add(k.trailing_zeros()))),
+                    _ => least = least.min(more),
+                },
+                Node::Zext(_, a) | Node::Sext(_, a) | Node::Extract(_, 0, a) => todo.push((a, more)),
+                _ => least = least.min(more),
+            }
+        }
+        least.min(self.width(x).into())
+    }
+
     /// `sp + k` with only its lowest bits, or without them, if the alignment of `sp` tells what they are.
     fn align(&mut self, a: T, c: u128) -> Option<T> {
         let off = self.sp_offset(a)? as u64;

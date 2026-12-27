@@ -87,6 +87,8 @@ pub struct Normal {
     /// The term that is made of the normal form.
     canon: HashMap<T, T>,
     steps: usize,
+    /// Questions inside of questions.
+    depth: u8,
 }
 
 /// Two terms that the normal form found to be equal: what was there, and what took its place.
@@ -212,8 +214,17 @@ impl Normal {
                         let c = combine(&a, &b, |x, y| eval::bin(op, w, x, y))?;
                         self.sum(t, &c, w)
                     }
+                    BinOp::UDiv => self.divided(t, a, t.as_int(b)?, w)?,
+                    BinOp::URem => {
+                        let d = t.as_int(b)?;
+                        let q = self.divided(t, a, d, w)?;
+                        self.poly(t, a).plus(&q, d.wrapping_neg())
+                    }
                     BinOp::LShr => {
                         let k = u8::try_from(t.as_int(b)?).ok().filter(|k| *k < w)?;
+                        if let Some(q) = self.quotient(t, x, k, w) {
+                            return Some(q);
+                        }
                         let a = self.bits(t, a)?;
                         let n = t.int(w, k.into());
                         self.moved(t, &a, w, &|t, a| t.bin(BinOp::LShr, a, n), &|m| m >> k)?
@@ -245,10 +256,16 @@ impl Normal {
                 p
             }
             Node::Extract(hi, lo, a) => {
+                if let Some(q) = self.quotient(t, x, lo, w) {
+                    return Some(q);
+                }
                 let a = self.bits(t, kids[&a])?;
                 self.moved(t, &a, w, &|t, a| t.extract(hi, lo, a), &|m| m >> lo & mask(w))?
             }
             Node::Zext(_, a) => {
+                if let Some(p) = self.remainder(t, kids[&a], w) {
+                    return Some(p);
+                }
                 let a = self.bits(t, kids[&a])?;
                 self.moved(t, &a, w, &|t, a| t.zext(w, a), &|m| m)?
             }
@@ -269,6 +286,152 @@ impl Normal {
     }
 
     /// The normal form of a small term that was just made from terms in normal form.
+    /// The quotient of a term and a constant, in `w` bits.
+    fn divided(&mut self, t: &mut Terms, x: T, d: u128, w: Width) -> Option<Poly> {
+        if d < 2 || d.is_power_of_two() {
+            return None;
+        }
+        let (mut x, mut d) = (x, d);
+        let mut n = bits(possible(t, x));
+        // Dividing by 2^k first and by d then is dividing by 2^k * d.
+        loop {
+            let (y, k, most) = match t.node(x) {
+                Node::Zext(_, y) => (y, 0, n),
+                Node::Extract(h, k, y) => (y, k, h + 1),
+                Node::Bin(BinOp::LShr, y, k) => {
+                    let Ok(k) = u8::try_from(t.as_int(k)?) else { break };
+                    (y, k, n.saturating_add(k).min(t.width(y)))
+                }
+                _ => break,
+            };
+            let more = d << (k & 127);
+            if k > 127 || more >> k != d {
+                return Some(Poly::int(w, 0));
+            }
+            (x, d) = (y, more);
+            n = most.min(bits(possible(t, y))).min(n.saturating_add(k));
+        }
+        if n == 0 || d > mask(n) {
+            return Some(Poly::int(w, 0));
+        }
+        let low = t.extract(n - 1, 0, x);
+        let low = self.known(t, low)?;
+        let by = t.int(n, d);
+        let q = t.bin(BinOp::UDiv, low, by);
+        self.canon.entry(q).or_insert(q);
+        let q = if w >= n { t.zext(w, q) } else { t.extract(w - 1, 0, q) };
+        let q = self.known(t, q)?;
+        Some(self.poly(t, q))
+    }
+
+    /// The extension of `u - d * (u / d)`. It lies between 0 and `d`, so it is the same in more bits.
+    fn remainder(&mut self, t: &mut Terms, a: T, w: Width) -> Option<Poly> {
+        let from = t.width(a);
+        let p = self.polys.get(&a)?.clone();
+        for (m, c) in &p.terms {
+            let [Gen { atoms, .. }] = m.as_slice() else { continue };
+            let [atom] = atoms.as_slice() else { continue };
+            let q = if let Node::Zext(_, q) = t.node(*atom) { q } else { *atom };
+            let Node::Bin(BinOp::UDiv, u, d) = t.node(q) else { continue };
+            let Some(d) = t.as_int(d) else { continue };
+            if d == 0 || *c != d.wrapping_neg() & mask(from) {
+                continue;
+            }
+            let (whole, part) = (t.zext(from, u), t.zext(from, q));
+            let (whole, part) = (self.known(t, whole)?, self.known(t, part)?);
+            let expected = self.poly(t, whole).plus(&self.poly(t, part), d.wrapping_neg());
+            if self.tidy(t, expected) != p {
+                continue;
+            }
+            let (whole, part) = (t.zext(w, u), t.zext(w, q));
+            let (whole, part) = (self.known(t, whole)?, self.known(t, part)?);
+            return Some(self.poly(t, whole).plus(&self.poly(t, part), d.wrapping_neg()));
+        }
+        None
+    }
+
+    /// Compilers divide by a constant with a product and a shift. For `x < 2^n` and `0 <= m * d - 2^s <= 2^(s - n)`,
+    /// `x * m / 2^s` is `x / d` plus less than `1 / d`, so both have the same whole part.
+    ///
+    /// `y` is a shift or a slice that starts at bit `k`.
+    fn quotient(&mut self, t: &mut Terms, y: T, k: u8, w: Width) -> Option<Poly> {
+        let (Node::Bin(BinOp::LShr, a, _) | Node::Extract(_, _, a)) = t.node(y) else { return None };
+        let (x, m, s) = match self.scaled(t, a) {
+            Some((x, m)) => (x, m, u32::from(k)),
+            None => {
+                let (x, m, s) = self.averaged(t, a)?;
+                (x, m, s + u32::from(k))
+            }
+        };
+        let n = u32::from(bits(possible(t, x)));
+        if s < n || s > 126 || m < 2 || m.is_power_of_two() {
+            return None;
+        }
+        let d = (1u128 << s).div_ceil(m);
+        let over = m.checked_mul(d)? - (1 << s);
+        if over > 1 << (s - n) {
+            return None;
+        }
+        self.divided(t, x, d, w)
+    }
+
+    /// `x * m` as the two factors, if the product does not leave the width.
+    fn scaled(&mut self, t: &mut Terms, a: T) -> Option<(T, u128)> {
+        let a = *self.canon.get(&a)?;
+        let p = self.poly(t, a);
+        let (one, m) = p.terms.first_key_value()?;
+        let ([g], 1) = (one.as_slice(), p.terms.len()) else { return None };
+        if g.atoms.len() != 1 || g.mask.checked_mul(*m)? > mask(p.w) {
+            return None;
+        }
+        let x = Poly { w: p.w, terms: BTreeMap::from([(one.clone(), 1)]) };
+        let m = *m;
+        Some((self.build(t, x), m))
+    }
+
+    /// `q + (x - q) / 2` with `q = x * m / 2^j`: the way around a factor that has one bit too many. This is
+    /// `x * (2^j + m) / 2^(j + 1)`. Returns `x`, `2^j + m` and `j + 1`.
+    fn averaged(&mut self, t: &mut Terms, a: T) -> Option<(T, u128, u32)> {
+        let Node::Bin(BinOp::Add, p, q) = t.node(a) else { return None };
+        for (q, half) in [(p, q), (q, p)] {
+            let inner = |t: &Terms, x: T| match t.node(x) {
+                Node::Zext(_, y) => y,
+                _ => x,
+            };
+            let rest = match t.node(inner(t, half)) {
+                Node::Bin(BinOp::LShr, r, k) if t.as_int(k) == Some(1) => r,
+                Node::Extract(h, 1, r) if h + 1 == t.width(r) => r,
+                _ => continue,
+            };
+            let (product, j, top) = match t.node(inner(t, q)) {
+                Node::Bin(BinOp::LShr, r, k) => (r, u8::try_from(t.as_int(k)?).ok()?, t.width(r) - 1),
+                Node::Extract(h, j, r) => (r, j, h),
+                _ => continue,
+            };
+            let Some((x, m)) = self.scaled(t, product) else { continue };
+            // The quotient is not above x, so it fits if x does.
+            let n = bits(possible(t, x));
+            if j > 100 || j > top || m > 1 << j || n > t.width(rest) || n > t.width(a) || top - j + 1 < n {
+                continue;
+            }
+            let low =
+                |t: &mut Terms, x: T, w: Width| if t.width(x) > w { t.extract(w - 1, 0, x) } else { t.zext(w, x) };
+            let w = t.width(rest);
+            let (x_low, q_low) = (low(t, x, w), low(t, q, w));
+            let expected = t.bin(BinOp::Sub, x_low, q_low);
+            if self.depth > 4 {
+                return None;
+            }
+            self.depth += 1;
+            let same = self.equal(t, expected, rest);
+            self.depth -= 1;
+            if same {
+                return Some((x, (1 << j) + m, u32::from(j) + 1));
+            }
+        }
+        None
+    }
+
     fn known(&mut self, t: &mut Terms, x: T) -> Option<T> {
         if let Some(c) = self.canon.get(&x) {
             return Some(*c);
@@ -561,6 +724,11 @@ fn unshift(t: &Terms, atoms: &[T]) -> Option<(Vec<T>, u32)> {
 }
 
 /// The bits of a term that can be 1.
+/// How many bits a number that fits the mask may have.
+fn bits(mask: u128) -> Width {
+    (128 - mask.leading_zeros()) as Width
+}
+
 fn possible(t: &Terms, x: T) -> u128 {
     let w = t.width(x);
     match t.node(x) {
@@ -573,6 +741,7 @@ fn possible(t: &Terms, x: T) -> u128 {
             Some(k) if k < u128::from(w) => mask(w) << k & mask(w),
             _ => mask(w),
         },
+        Node::Bin(BinOp::And, _, b) => t.as_int(b).unwrap_or(mask(w)),
         _ => mask(w),
     }
 }
@@ -789,6 +958,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn divisions_by_constants() {
+        // As clang and gcc write x / 3, x / 10, x / 7, x / 14 and x % 10 for 32 bits, and x / 1000 for 16.
+        for (a, b) in [
+            ("(zx64(rax[31:0]) * 0xaaaaaaab) >>u 33", "zx64(rax[31:0] /u 3)"),
+            ("zx64(((zx64(rax[31:0]) * 0xcccccccd) >>u 35)[31:0])", "zx64(rax[31:0]) /u 10"),
+            ("zx64(rax[31:0]) - 10 * ((zx64(rax[31:0]) * 0xcccccccd) >>u 35)", "zx64(rax[31:0]) %u 10"),
+            ("zx64(rax[31:0] - 10 * ((zx64(rax[31:0]) * 0xcccccccd) >>u 35)[31:0])", "zx64(rax[31:0] %u 10)"),
+            (
+                "zx64(((zx64(rax[31:0]) * 0x24924925)[63:32] + ((rax[31:0] - (zx64(rax[31:0]) * 0x24924925)[63:32]) >>u 1)) >>u 2)",
+                "zx64(rax[31:0] /u 7)",
+            ),
+            ("(zx64(rax[31:1]) * 0x92492493) >>u 34", "zx64(rax[31:0] /u 14)"),
+            ("(zx64(rax[15:0]) * 0x10625) >>u 26", "zx64(rax[15:0] /u 1000)"),
+            ("(rax /u 6) /u 5", "(rax /u 6) /u 5"),
+        ] {
+            assert!(fixture(64).same(a, b, 64), "{a} = {b}");
+        }
+        for (a, b) in [
+            // One too small, one too large, a shift too far, and a product that leaves the width.
+            ("(zx64(rax[31:0]) * 0xaaaaaaaa) >>u 33", "zx64(rax[31:0] /u 3)"),
+            ("(zx64(rax[31:0]) * 0x24924925) >>u 32", "zx64(rax[31:0] /u 7)"),
+            ("(zx64(rax[31:0]) * 0xaaaaaaab) >>u 34", "zx64(rax[31:0] /u 3)"),
+            ("(rax * 0xaaaaaaab) >>u 33", "zx64(rax[31:0] /u 3)"),
+            (
+                "zx64(((zx64(rax[31:0]) * 0x24924925)[63:32] + ((rax[31:0] - (zx64(rax[31:0]) * 0x24924925)[63:32]) >>u 1)) >>u 3)",
+                "zx64(rax[31:0] /u 7)",
+            ),
+        ] {
+            assert!(!fixture(64).same(a, b, 64), "{a} is not {b}");
+        }
+    }
+
+    /// Every factor and shift for every number of 6 bits, whether it is a division or not.
+    #[test]
+    fn every_small_product_and_shift() {
+        let mut divisions = 0;
+        for m in 0..256u128 {
+            for s in 1..16u128 {
+                let mut f = fixture(16);
+                let x = f.t.extract(5, 0, f.v[0]);
+                let x = f.t.zext(16, x);
+                let (m1, s1) = (f.t.int(16, m), f.t.int(16, s));
+                let product = f.t.bin(BinOp::Mul, x, m1);
+                let plain = f.t.bin(BinOp::LShr, product, s1);
+                let rest = f.t.bin(BinOp::Sub, x, plain);
+                let one = f.t.int(16, 1);
+                let half = f.t.bin(BinOp::LShr, rest, one);
+                let sum = f.t.bin(BinOp::Add, plain, half);
+                let two = f.t.int(16, 2);
+                let average = f.t.bin(BinOp::LShr, sum, two);
+                let ten = f.t.int(16, 10);
+                let rem = f.t.bin(BinOp::URem, plain, ten);
+                for e in [plain, average, rem] {
+                    let y = f.n.of(&mut f.t, e);
+                    let divides = |t: &Terms, x: T| {
+                        t.reachable(&[x]).iter().any(|x| matches!(t.node(*x), Node::Bin(BinOp::UDiv, ..)))
+                    };
+                    divisions += u32::from(e != rem && divides(&f.t, y));
+                    for v in 0..64 {
+                        let got = f.t.eval(&[e, y], &|_| v, &|_, _| 0);
+                        assert_eq!(got[0], got[1], "{v} * {m} >> {s}");
+                    }
+                }
+            }
+        }
+        assert!(divisions > 300, "{divisions}");
+    }
+
     /// The form of a term, and what `shrink` makes of it, have the values of the term.
     #[test]
     fn the_form_has_the_same_values() {
@@ -823,6 +1061,7 @@ mod tests {
                         let (x, y) = (f.t.extract(w - 1, w / 2, a), f.t.extract(w / 2 - 1, 0, b));
                         f.t.concat(x, y)
                     }
+                    5 => f.t.bin([BinOp::UDiv, BinOp::URem][next() as usize % 2], a, small),
                     _ => f.t.bin(ops[next() as usize % 6], a, b),
                 };
                 all.push(x);

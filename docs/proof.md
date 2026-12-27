@@ -112,6 +112,11 @@ as a polynomial modulo 2^w whose variables are conjunctions of bits:
 - Shifts by constants, slices, extensions and concatenations are rewritten only where the identity holds for all
   values; the tests compare each of them with the interpreter on random values.
 
+- Compilers divide by a constant `d` with a product and a shift. If `x < 2^n` and `0 <= m * d - 2^s <= 2^(s - n)`, then
+  `x * m / 2^s = x / d + x * (m * d - 2^s) / (d * 2^s)`, and the second part is below `1 / d`. So the whole parts are the
+  same, and both are written as one division of `n` bits. The condition is checked with exact numbers; the product must
+  fit its width. The tests try every factor up to 256 and every shift for all numbers of 6 bits.
+
 Two terms with the same polynomial are equal. In a question that is asked in this form, equal terms are replaced by one.
 This is a step that no solver has confirmed, so the certificate lists every equation used (`merges`), and
 `recheck_merges` asks a solver for each of them. It names those for which there is no answer in time.
@@ -130,6 +135,10 @@ smallest number by -1) are kept apart.
 A question counts as answered only if the first line of the output is exactly `unsat`. Everything else (`sat`, `unknown`,
 `timeout`, an error, nothing at all, a crash) is no proof. The search asks many questions that serve only to find
 the relations. At the end the kernel makes all questions from the finished proof again, and each has to be answered.
+
+A hard question may be put in another way: each goal alone, in normal form, or without some of the conditions. To leave a
+condition out is always allowed, as what follows from less follows from more. The proof says how each question is put, so
+the certificate has the questions that were really answered.
 
 ## The certificate
 
