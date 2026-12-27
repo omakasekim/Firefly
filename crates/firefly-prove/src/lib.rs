@@ -135,11 +135,16 @@ impl Options {
 /// Something that a proof takes for granted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Assumption {
-    /// The original never reaches its own stack frame by an address that it did not compute from the stack pointer.
+    /// The original never reaches its own stack frame by an address that it did not compute from the stack pointer, and
+    /// neither do its callees. The frame ends above the return address, on Windows above the 32 bytes behind it.
     PrivateFrame,
+    /// The original finds so many bytes of arguments on the stack, and like its frame they are its own: no address from
+    /// elsewhere leads there.
+    OwnArgs(u32),
     /// The stack pointer is aligned at the entry as the calling convention says.
     AlignedStack,
-    /// Callees follow the calling convention, and do the same when they get the same.
+    /// Callees follow the calling convention, and do the same when they get the same. No return address is among what
+    /// they get, neither their own nor that of the original.
     Callees,
     /// The original does not look at what a callee has left in its own part of the stack (below the stack pointer of its
     /// call and, on Windows, in the 32 bytes from it on). No callee takes such bytes for its arguments, or bytes above
@@ -153,6 +158,9 @@ pub enum Assumption {
     NoStackArgs(Vec<String>),
     /// The caller does not look at these registers after the return. The functions may differ in them.
     NotCompared(Vec<Loc>),
+    /// The caller does not look at so many bytes of arguments that it has put on the stack after the return. The functions
+    /// may leave something else there.
+    SpentArgs(u32),
     /// In these blocks the candidate may read or write memory that the original does not use at that time, and this does
     /// not fault. It is what a simplification does that loads a value before the test whether there is one.
     MoreAccesses(Vec<usize>),
@@ -160,7 +168,7 @@ pub enum Assumption {
     /// is not on the stack, and nobody else changes it.
     Constants(Vec<(u64, usize)>),
     /// Both functions have places that the lifter could not model (trap 255). Nothing is said of a run that reaches
-    /// one.
+    /// one. If only one of them has such places, it was shown that no run reaches them.
     NoHoles,
     /// No access of the original to memory faults, and nothing else changes memory meanwhile.
     Memory,
@@ -172,14 +180,18 @@ impl fmt::Display for Assumption {
         match self {
             Assumption::PrivateFrame => f.write_str(
                 "no fixed or thread-local address and no pointer from an argument, from memory or from a call leads \
-                 into the original's own stack frame",
+                 into the original's own stack frame, to its return address or, on Windows, to the 32 bytes above that",
             ),
             Assumption::AlignedStack => {
                 f.write_str("the stack pointer is aligned at the entry as the calling convention says")
             }
+            Assumption::OwnArgs(n) => write!(
+                f,
+                "the original finds {n} bytes of arguments on the stack, and no address from elsewhere leads there"
+            ),
             Assumption::Callees => f.write_str(
-                "callees follow the calling convention and depend only on their arguments and on memory, but not on the \
-                 return address and on what lies below the stack pointer",
+                "callees follow the calling convention and depend only on their arguments and on memory, but on no \
+                 return address (neither their own nor the original's) and not on what lies below the stack pointer",
             ),
             Assumption::DeadStack => f.write_str(
                 "the original does not look at what callees leave in their own part of the stack, and no callee has \
@@ -188,13 +200,16 @@ impl fmt::Display for Assumption {
             Assumption::KeptArgs(c) => {
                 write!(f, "arguments that {} may have got on the stack are the same after the call", c.join(", "))
             }
-            Assumption::StackTests => {
-                f.write_str("no address in the original's own stack frame is pieced together from tests of the stack pointer")
-            }
+            Assumption::StackTests => f.write_str(
+                "no address in the original's own stack frame is pieced together from tests of the stack pointer",
+            ),
             Assumption::NoStackArgs(c) => {
                 write!(f, "no arguments on the stack are taken, or changed, by {}", c.join(", "))
             }
             Assumption::NotCompared(l) => write!(f, "the caller does not use {} after the return", list(l)),
+            Assumption::SpentArgs(n) => {
+                write!(f, "the caller does not use the {n} bytes of arguments on the stack after the return")
+            }
             Assumption::MoreAccesses(b) => {
                 let b: Vec<String> = b.iter().map(|b| format!("bb{b}")).collect();
                 write!(
@@ -209,7 +224,9 @@ impl fmt::Display for Assumption {
                 write!(f, "memory that is never written has the bytes of the file at {}", c.join(", "))
             }
             Assumption::NoHoles => f.write_str("no run reaches a place that the lifter could not model (trap 255)"),
-            Assumption::Memory => f.write_str("no access to memory by the original faults, and nothing else writes to memory meanwhile"),
+            Assumption::Memory => {
+                f.write_str("no access to memory by the original faults, and nothing else writes to memory meanwhile")
+            }
         }
     }
 }

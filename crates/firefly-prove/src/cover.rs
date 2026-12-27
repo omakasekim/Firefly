@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use firefly_ir::{BinOp, Expr, Flag, Function, Loc, RSP, Stmt, Term, eval, mask};
 
-use crate::kernel::{arguments, home, kept, locs, preserved, targets};
+use crate::kernel::{MOST_ARGS, arguments, frame_end, home, kept, locs, preserved, targets};
 use crate::proof::{Case, Cover, Edge, Item, Node, STACK};
 
 /// A value may be one of so many numbers.
@@ -535,10 +535,44 @@ const NODES: usize = 3000;
 /// So many nodes for a cover that tells more apart. A counter without a small bound soon needs more.
 const COPIES: usize = 1000;
 
-pub fn facts(f: &Function) -> Option<Facts> {
-    let limit = NODES.max(f.blocks.len() * 2 + 2);
+fn limit(f: &Function) -> usize {
+    NODES.max(f.blocks.len() * 2 + 2)
+}
+
+/// How many bytes of arguments a function finds on the stack, as far as it says so itself: it reads or writes them at a
+/// constant distance.
+pub fn own_args(f: &Function) -> u32 {
+    let Some((plain, envs)) = explore(f, &[], limit(f), false) else { return 0 };
+    let from = frame_end(f.abi, 0);
+    let last = ranges(f, &plain, &envs).0.iter().map(|(off, n)| off.saturating_add((*n).into())).max();
+    let n = u32::try_from(last.unwrap_or(from).saturating_sub(from).max(0)).unwrap_or(u32::MAX);
+    if n > MOST_ARGS { 0 } else { n }
+}
+
+/// Whether a function calls another, or writes anywhere but to its frame without arguments.
+pub fn writes(f: &Function) -> bool {
+    let Some((plain, envs)) = explore(f, &[], limit(f), false) else { return true };
+    let own = -(STACK as i64)..frame_end(f.abi, 0);
+    plain.nodes.iter().zip(&envs).any(|(node, env)| {
+        let b = &f.blocks[node.block];
+        let mut env = env.clone();
+        let mut out = matches!(b.term, Some(Term::Call(..)));
+        for s in &b.stmts {
+            if let Stmt::Store { bytes, addr, .. } = s {
+                let inside = |o: i64| own.contains(&o) && own.contains(&(o + i64::from(*bytes) - 1));
+                out |= !matches!(env.eval(addr), Known::Sp(o) if inside(o));
+            }
+            env.step(s);
+        }
+        out
+    })
+}
+
+/// `args` is how many bytes of arguments on the stack belong to the frame.
+pub fn facts(f: &Function, args: u32) -> Option<Facts> {
+    let (limit, end) = (limit(f), frame_end(f.abi, args));
     let (mut plain, mut envs) = explore(f, &[], limit, false)?;
-    let open = gives_away(f, &plain, &envs);
+    let open = gives_away(f, &plain, &envs, end);
     if open {
         (plain, envs) = explore(f, &[], limit, true)?;
     }
@@ -638,8 +672,8 @@ pub fn facts(f: &Function) -> Option<Facts> {
         }
     }
     finer.extend(best.filter(|c| !finer.contains(c)));
-    let (live, written, pieces) = liveness(f, &plain, &envs, true);
-    let (read, ..) = liveness(f, &plain, &envs, false);
+    let (live, written, pieces) = liveness(f, &plain, &envs, end, true);
+    let (read, ..) = liveness(f, &plain, &envs, end, false);
     let mut ends: Vec<BTreeSet<Option<i64>>> = vec![BTreeSet::new(); f.blocks.len()];
     for (node, env) in plain.nodes.iter().zip(&envs) {
         let mut env = env.clone();
@@ -652,7 +686,7 @@ pub fn facts(f: &Function) -> Option<Facts> {
     Some(Facts { plain, finer, live, read, rsp, written, pieces, compared, numbers, loads, exprs: exprs(f), open })
 }
 
-fn gives_away(f: &Function, plain: &Cover, envs: &[Env]) -> bool {
+fn gives_away(f: &Function, plain: &Cover, envs: &[Env], end: i64) -> bool {
     plain.nodes.iter().zip(envs).any(|(node, env)| {
         let b = &f.blocks[node.block];
         if !matches!(b.term, Some(Term::Call(..))) {
@@ -660,7 +694,7 @@ fn gives_away(f: &Function, plain: &Cover, envs: &[Env]) -> bool {
         }
         let mut env = env.clone();
         b.stmts.iter().for_each(|s| env.step(s));
-        arguments(f.abi).into_iter().any(|l| matches!(env.item(Item::Loc(l)), Known::Sp(o) if o < 0))
+        arguments(f.abi).into_iter().any(|l| matches!(env.item(Item::Loc(l)), Known::Sp(o) if o < end))
     })
 }
 
@@ -752,13 +786,12 @@ fn uses(e: &Expr, env: &Env, f: &mut impl FnMut(Item)) {
 /// What is live at the start of each block, what is written, and all pieces.
 type Frame = (Vec<BTreeSet<Item>>, Vec<(i64, u8)>, BTreeSet<(i64, u8)>);
 
-/// With `args` everything on the stack at a call that could be an argument is used by it.
-fn liveness(f: &Function, plain: &Cover, envs: &[Env], args: bool) -> Frame {
-    let frame = |off: i64| (-(STACK as i64)..0).contains(&off);
-    // The pieces of the frame: cut wherever an access begins or ends.
-    let mut edges: BTreeSet<i64> = BTreeSet::new();
-    let mut ranges: BTreeSet<(i64, u8)> = BTreeSet::new();
-    let mut written: BTreeSet<(i64, u8)> = BTreeSet::new();
+/// Accesses to the frame: where they begin, and how many bytes they have.
+type Ranges = BTreeSet<(i64, u8)>;
+
+/// The bytes that a function uses at a constant distance from the stack pointer, and among them those that it writes.
+fn ranges(f: &Function, plain: &Cover, envs: &[Env]) -> (Ranges, Ranges) {
+    let (mut ranges, mut written) = (Ranges::new(), Ranges::new());
     for (n, node) in plain.nodes.iter().enumerate() {
         let mut env = envs[n].clone();
         let b = &f.blocks[node.block];
@@ -790,14 +823,22 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env], args: bool) -> Frame {
             });
         }
     }
+    (ranges, written)
+}
+
+/// Up to `end` it is the frame. With `given` everything on the stack at a call that could be an argument is used by it.
+fn liveness(f: &Function, plain: &Cover, envs: &[Env], end: i64, given: bool) -> Frame {
+    let frame = |off: i64| (-(STACK as i64)..end).contains(&off);
+    let (ranges, written) = ranges(f, plain, envs);
+    // The pieces of the frame: cut wherever an access begins or ends.
+    let mut edges = BTreeSet::from([0, end]);
     for (off, n) in &ranges {
         edges.extend([*off, off + i64::from(*n)]);
     }
-    edges.insert(0);
     let pieces = |off: i64, n: u8| -> Vec<Item> {
-        let end = off + i64::from(n);
-        let mut at: Vec<i64> = edges.range(off..=end).copied().collect();
-        at.retain(|a| *a <= 0);
+        let last = off + i64::from(n);
+        let mut at: Vec<i64> = edges.range(off..=last).copied().collect();
+        at.retain(|a| *a <= end);
         at.windows(2).filter(|w| frame(w[0])).map(|w| Item::Slot(w[0], (w[1] - w[0]) as u8)).collect()
     };
     let mut live: Vec<BTreeSet<Item>> = vec![BTreeSet::new(); f.blocks.len()];
@@ -837,6 +878,11 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env], args: bool) -> Frame {
                 }
             };
             let regs = |rs: &[u8]| rs.iter().map(|r| Item::Loc(Loc::Reg(*r))).collect::<Vec<_>>();
+            if matches!(term, Term::Ret(_) | Term::Trap(_)) {
+                // What the function leaves in its own arguments.
+                let own = written.iter().filter(|w| w.0 + i64::from(w.1) > frame_end(f.abi, 0));
+                own.for_each(|(off, n)| add(&mut out, Item::Slot(*off, *n)));
+            }
             match term {
                 Term::Ret(_) => {
                     out.extend(preserved(f.abi).map(Item::Loc));
@@ -855,7 +901,9 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env], args: bool) -> Frame {
                         // What is read afterwards below this is what the callee has left.
                         let own = rsp.saturating_add(home(f.abi));
                         out.retain(|i| !matches!(i, Item::Slot(off, _) if *off < own));
-                        for (off, n) in written.iter().filter(|w| args && w.0 >= own) {
+                        // No argument lies at the return address or above it, unless that is off the stack.
+                        let could = |w: &&(i64, u8)| given && w.0 >= own && (w.0 < 0 || rsp > 0);
+                        for (off, n) in written.iter().filter(could) {
                             add(&mut out, Item::Slot(*off, *n));
                         }
                     }

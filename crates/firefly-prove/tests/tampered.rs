@@ -263,12 +263,12 @@ fn a_callee_that_is_said_to_leave_nothing() {
     let looks = ARRAY.replace("rax = rax + mem64", "rax = rax + mem64[rsp - 0x20] + mem64");
     let (a, b) = (f(&r(&looks)), f(&r(&other(&looks))));
     let mut p = certificate.proof.clone();
-    assert_eq!(p.dead, Some(-0x38));
+    assert_eq!(p.calls[0].dead, Some(-0x38));
     assert!(open(&a, &b, &p, &solver).is_some_and(|n| n > 0));
-    p.dead = Some(0);
+    p.calls[0].dead = Some(0);
     assert!(open(&a, &b, &p, &solver).is_some_and(|n| n > 0));
     for dead in [None, Some(-0x39), Some(i64::MIN)] {
-        p.dead = dead;
+        p.calls[0].dead = dead;
         assert!(make([&a, &b], &p, 100_000).is_err());
     }
 }
@@ -305,7 +305,9 @@ fn altered_certificates() {
     refused("an edge into nothing", &|c| {
         c.proof.covers[1].nodes[0].next[0] = firefly_prove::proof::Edge::To(usize::MAX);
     });
-    refused("a call that is none", &|c| c.proof.calls.push(Call { at: [usize::MAX, 0], args: None, kept: false }));
+    refused("a call that is none", &|c| {
+        c.proof.calls.push(Call { at: [usize::MAX, 0], args: None, kept: false, dead: None })
+    });
     refused("no room", &|c| c.max_terms = 3);
 }
 

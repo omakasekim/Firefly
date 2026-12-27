@@ -10,8 +10,8 @@ use firefly_ir::{Abi, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, eval, mas
 use serde::{Deserialize, Serialize};
 
 use crate::HOLE;
-use crate::kernel::{arguments, dead_above, home, kept, preserved, results};
-use crate::proof::{Constant, STACK, hex};
+use crate::kernel::{arguments, frame_end, home, kept, preserved, results};
+use crate::proof::{Constant, STACK, hex, none};
 
 /// The value of a register, a flag or an undefined value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -44,6 +44,9 @@ pub struct Input {
     /// How many bytes of arguments callees take from the stack, where it is known. They write to all of them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub callee_args: BTreeMap<u64, u32>,
+    /// So many bytes of arguments on the stack belong to the functions themselves, so no callee writes there.
+    #[serde(default, skip_serializing_if = "none")]
+    pub args: u32,
     /// Makes the other bytes of memory: see [`State::fill`].
     pub fill: u64,
     /// The callees, in the order of the calls. If there are more calls, `seed` makes up what they do.
@@ -211,7 +214,8 @@ impl<W: FnMut(usize, &State) -> bool> World for Outside<'_, W> {
         let low = self.sp.wrapping_sub(STACK);
         s.mem.retain(|a, _| a.wrapping_sub(low) >= own.wrapping_sub(low));
         // Nothing of the frame is left if the callee's part of the stack goes beyond it.
-        let frame = u64::try_from(self.sp.wrapping_sub(own) as i64).unwrap_or(0);
+        let end = self.sp.wrapping_add(frame_end(self.abi, self.input.args) as u64);
+        let frame = u64::try_from(end.wrapping_sub(own) as i64).unwrap_or(0);
         if let Some(f) = e.fill
             && frame <= 1 << 16
         {
@@ -275,6 +279,8 @@ pub struct Eyes {
     pub callee_args: BTreeMap<u64, u32>,
     /// Memory that never changes. A run of the original that writes other bytes there does not count.
     pub constants: Vec<Constant>,
+    /// So many bytes of arguments on the stack belong to the functions. A caller has no use for them afterwards.
+    pub args: u32,
 }
 
 fn memory(a: &State, b: &State, hidden: impl Fn(u64) -> bool) -> Option<String> {
@@ -297,7 +303,8 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
     if !a.calls.iter().map(|e| &e.state).chain([&a.state]).all(kept) {
         return None;
     }
-    let low = sp.wrapping_sub(STACK);
+    // Nobody else looks into the frame.
+    let frame = |a: u64| a.wrapping_sub(sp.wrapping_sub(STACK)) < STACK + frame_end(eyes.abi, eyes.args) as u64;
     for (n, (x, y)) in a.calls.iter().zip(&b.calls).enumerate() {
         let n = n + 1;
         if x.target != y.target {
@@ -305,7 +312,7 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
         }
         let (s, t) = (&x.state, &y.state);
         let d = arguments(eyes.abi).into_iter().find_map(|l| loc(l, s, t));
-        let d = d.or_else(|| memory(s, t, |a| a.wrapping_sub(low) < STACK)).or_else(|| {
+        let d = d.or_else(|| memory(s, t, frame)).or_else(|| {
             let bytes = *eyes.callee_args.get(&x.target)?;
             let at = |s: &State, k: u32| {
                 s.byte((s.get(Loc::Reg(RSP)) as u64).wrapping_add(home(eyes.abi) as u64).wrapping_add(k.into()))
@@ -343,15 +350,12 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
             let mut locs = vec![Loc::Reg(0)];
             locs.extend(&eyes.outputs);
             locs.extend(preserved(eyes.abi));
-            let dead = STACK + dead_above(eyes.abi);
             locs.into_iter()
                 .find_map(|l| loc(l, s, t))
-                .or_else(|| memory(s, t, |a| a.wrapping_sub(low) < dead))
+                .or_else(|| memory(s, t, frame))
                 .map(|d| format!("at the return, {d}"))
         }
-        (Stop::Trapped(x), Stop::Trapped(y)) if x == y => {
-            memory(s, t, |a| a.wrapping_sub(low) < STACK).map(|d| format!("at the trap, {d}"))
-        }
+        (Stop::Trapped(x), Stop::Trapped(y)) if x == y => memory(s, t, frame).map(|d| format!("at the trap, {d}")),
         (Stop::Loops, Stop::Loops) => None,
         _ => Some(format!("the original {}, the candidate {}", text(a), text(b))),
     }
@@ -360,7 +364,9 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
 /// Whether the original, on this input, touches its frame by an address that it did not compute from the stack
 /// pointer, although the frame's address has not left it. Such an input does not count where the frame is private.
 pub fn meets_frame(f: &Function, input: &mut Input, steps: usize) -> bool {
-    let mut t = Taints { sp: input.sp(), locs: BTreeSet::from([Loc::Reg(RSP)]), mem: BTreeSet::new(), hit: false };
+    let size = STACK + frame_end(f.abi, input.args) as u64;
+    let mut t =
+        Taints { sp: input.sp(), size, locs: BTreeSet::from([Loc::Reg(RSP)]), mem: BTreeSet::new(), hit: false };
     let mut escaped = false;
     run(f, 0, input, None, steps, |b, s| {
         let b = &f.blocks[b];
@@ -410,6 +416,8 @@ pub fn meets_frame(f: &Function, input: &mut Input, steps: usize) -> bool {
 
 struct Taints {
     sp: u64,
+    /// Of the frame.
+    size: u64,
     locs: BTreeSet<Loc>,
     mem: BTreeSet<u64>,
     hit: bool,
@@ -417,7 +425,7 @@ struct Taints {
 
 impl Taints {
     fn inside(&self, a: u64) -> bool {
-        a.wrapping_sub(self.sp.wrapping_sub(STACK)) < STACK
+        a.wrapping_sub(self.sp.wrapping_sub(STACK)) < self.size
     }
 
     fn mark(&mut self, l: Loc, dirty: bool) {
@@ -644,7 +652,8 @@ impl Dice {
 
 /// Input number `n`: a mixture of corners, numbers from the functions, pointers that may be near each other, and
 /// random values.
-pub fn input(seed: u64, n: u64, words: &[u128], aligned: bool) -> Input {
+/// `args` is where the function finds arguments on the stack, as distances from the stack pointer.
+pub fn input(seed: u64, n: u64, words: &[u128], aligned: bool, args: std::ops::Range<i64>) -> Input {
     let mut d = Dice(mix(seed ^ mix(n)));
     let mut sp = 0x7ffc_0000_0000 + (d.next() & 0xf_ffff_fff0) + 8;
     if !aligned {
@@ -688,6 +697,10 @@ pub fn input(seed: u64, n: u64, words: &[u128], aligned: bool) -> Input {
     {
         let value = if l == Loc::Reg(RSP) { sp.into() } else { value(l.width(), &mut d) };
         regs.push(Val { loc: l, value });
+    }
+    for at in args.step_by(8).take(16) {
+        let bytes = (value(64, &mut d) as u64).to_le_bytes();
+        memory.extend((0..).zip(bytes).map(|(k, b)| (sp.wrapping_add(at as u64).wrapping_add(k), b)));
     }
     let (fill, seed) = (d.next(), d.next());
     Input { regs, memory: memory.into_iter().collect(), fill, seed, ..Input::default() }

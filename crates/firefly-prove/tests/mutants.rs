@@ -7,7 +7,7 @@
 mod common;
 
 use common::mutate::{KEY, hidden, mutant};
-use common::oracle::{differ, difference, more_with};
+use common::oracle::{Granted, differ, difference, more_with};
 use common::random::Rng;
 use common::{ARRAY, f, options};
 use firefly_ir::{Function, text};
@@ -57,6 +57,18 @@ fn written() -> Vec<(&'static str, Function, Function)> {
     let calls = windows(
         "bb0:\n mem64[rsp + 8] = rcx\n rsp = rsp - 0x48\n mem64[rsp + 0x38] = rdi\n mem128[rsp + 0x20] = xmm6\n rdi = rdx\n xmm6 = zx128(rcx)\n rdx = 5\n call 0x4000 then bb1\nbb1:\n rcx = rax + rdi\n rdx = xmm6[63:0]\n call 0x5000 then bb2\nbb2:\n rax = rax ^ rdi\n xmm6 = mem128[rsp + 0x20]\n rdi = mem64[rsp + 0x38]\n rsp = rsp + 0x48\n RET",
     );
+    let saves = windows(
+        "bb0:\n mem64[rsp + 8] = rbx\n mem64[rsp + 0x10] = rsi\n rsp = rsp - 0x28\n rbx = rcx\n rsi = 0\n goto bb1\nbb1:\n if rsi <u zx64(rdx[3:0]) goto bb2 else bb3\nbb2:\n mem64[rbx + rsi * 8] = mem64[rbx + rsi * 8] ^ 0x5a\n rsi = rsi + 1\n goto bb1\nbb3:\n rcx = rbx\n rdx = rsi\n call 0x4000 then bb4\nbb4:\n rax = rax + rsi\n rbx = mem64[rsp + 0x30]\n rsi = mem64[rsp + 0x38]\n rsp = rsp + 0x28\n RET",
+    );
+    let seventh = r(
+        "bb0:\n rcx = 0\n mem64[rsp + 8] = mem64[rsp + 8] + rdx\n goto bb1\nbb1:\n if rcx <u zx64(rsi[3:0]) goto bb2 else bb3\nbb2:\n mem64[rdi + rcx * 8] = mem64[rsp + 8]\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = mem64[rsp + 8] * 3\n RET",
+    );
+    let once = r(
+        "bb0:\n rcx = 0\n t0:64 = mem64[rsp + 8] + rdx\n goto bb1\nbb1:\n if rcx <u zx64(rsi[3:0]) goto bb2 else bb3\nbb2:\n mem64[rdi + rcx * 8] = t0:64\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = t0:64 * 3\n RET",
+    );
+    let jump = f(
+        "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 8] = rbx\n rbx = rdi\n call 0x4000 then bb1\nbb1:\n rdi = rax + rbx\n mem64[rsp + 0x20] = mem64[rsp + 0x20] ^ rbx\n rbx = mem64[rsp + 8]\n rsp = rsp + 0x18\n t0:64 = mem64[rsp]\n rsp = rsp + 8\n call 0x5000 then bb2\nbb2:\n ret t0:64",
+    );
     let bytes = r("bb0:\n mem32[rdi] = esi\n mem8[rdi + 2] = rdx[7:0]\n rax = mem64[rdi]\n mem16[rdi + 6] = rax[31:16]\n xmm0 = xmm0 ^ mem128[rdi]\n RET".replace("esi", "rsi[31:0]").as_str());
     vec![
         ("two calls", frame.clone(), frame),
@@ -67,6 +79,10 @@ fn written() -> Vec<(&'static str, Function, Function)> {
         ("an array in the frame", array.clone(), array),
         ("a local that is given away", local.clone(), local),
         ("two calls on Windows", calls.clone(), calls),
+        ("registers above the return address", saves.clone(), saves),
+        ("an argument on the stack", seventh.clone(), seventh.clone()),
+        ("an argument that is read once", seventh, once),
+        ("a jump to a function", jump.clone(), jump),
     ]
 }
 
@@ -97,12 +113,12 @@ fn hunt(pairs: &[(&str, Function, Function)], n: u64, o: &Options, hide: bool) {
         match check(a, &g, o).unwrap().verdict {
             Verdict::Proven { certificate, assumptions } => {
                 count[0] += 1;
-                let leaves = !assumptions.contains(&Assumption::DeadStack);
-                if let Some(d) = differ(a, &g, &fixed, &o.outputs, &mut r, 400, leaves) {
+                let granted = Granted::by(&assumptions);
+                if let Some(d) = differ(a, &g, &fixed, &o.outputs, &mut r, 400, granted) {
                     panic!("{name}: called proven, but\n{d}\n{a}\n{g}");
                 }
                 let named = assumptions.iter().any(|a| matches!(a, Assumption::MoreAccesses(_)));
-                if !named && let Some(d) = more_with(a, &g, &fixed, &mut r, 200) {
+                if !named && let Some(d) = more_with(a, &g, &fixed, &mut r, 200, granted) {
                     panic!("{name}: the candidate uses more memory, and nobody says so:\n{d}\n{a}\n{g}");
                 }
                 certificate.verify(&o.solver).unwrap();

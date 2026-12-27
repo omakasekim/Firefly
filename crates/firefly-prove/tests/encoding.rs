@@ -24,9 +24,11 @@ fn plain(f: &Function) -> Cover {
     Cover { nodes: f.blocks.iter().enumerate().map(node).collect() }
 }
 
+/// Every byte of the frame that could be written. The last ones are the return address.
+const FRAME: std::ops::Range<i64> = -24..8;
+
 fn proof(f: &Function, memory: Memory) -> Proof {
-    // Every byte that could be written.
-    let written: Vec<(i64, u8)> = (-24..0).map(|o| (o, 1)).collect();
+    let written: Vec<(i64, u8)> = FRAME.map(|o| (o, 1)).collect();
     Proof {
         memory,
         aligned: true,
@@ -38,7 +40,7 @@ fn proof(f: &Function, memory: Memory) -> Proof {
         ways: vec![],
         constants: vec![],
         written: [written.clone(), written],
-        dead: None,
+        args: 0,
     }
 }
 
@@ -52,7 +54,7 @@ fn input(r: &mut Rng, f: &Function) -> Input {
     let sp = 0x7fff_0000_0008 + u128::from(r.next() & 0xfff0);
     regs.insert(Loc::Reg(RSP), sp);
     // Pointers that are near each other and near what lies above the frame.
-    let base = if r.below(2) == 0 { sp } else { 0x5000 };
+    let base = if r.below(2) == 0 { sp + FRAME.end as u128 } else { 0x5000 };
     regs.insert(Loc::Reg(6), base + r.below(12) as u128);
     regs.insert(Loc::Reg(7), base + r.below(12) as u128);
     let regs = regs.into_iter().map(|(loc, value)| Val { loc, value }).collect();
@@ -100,7 +102,7 @@ fn agree(f: &Function, memory: Memory, r: &mut Rng, runs: usize) -> usize {
         places.extend((0..40).map(|x| sp.wrapping_sub(24).wrapping_add(x)));
         for a in places {
             let off = a.wrapping_sub(sp) as i64;
-            let t = if memory == Memory::Split && (-24..0).contains(&off) {
+            let t = if memory == Memory::Split && FRAME.contains(&off) {
                 k.item(Side::Original, &end.state, firefly_prove::proof::Item::Slot(off, 1))
             } else {
                 let at = k.t.int(64, a.into());

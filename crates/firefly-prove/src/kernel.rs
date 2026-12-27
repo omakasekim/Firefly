@@ -24,8 +24,9 @@ pub enum Refusal {
     Taint(usize, Tainted),
     /// A write to the frame that [`Proof::written`] does not name.
     Unwritten(Side, i64, u8),
-    /// A call whose callee may write up to this offset, and [`Proof::dead`] does not say so.
-    Dead(i64),
+    /// A call, as a number in [`Proof::calls`], whose callee may write up to this offset, and [`Call::dead`] does not
+    /// say so.
+    Dead(usize, i64),
     /// The proof does not fit the functions.
     Shape(String),
     TooLarge,
@@ -43,7 +44,7 @@ impl fmt::Display for Refusal {
             Refusal::Frame(s) | Refusal::Shape(s) => f.write_str(s),
             Refusal::Taint(c, _) => write!(f, "cut {c} hides that a value depends on the stack pointer"),
             Refusal::Unwritten(_, off, n) => write!(f, "a write of {n} bytes at sp + {off} that the proof leaves out"),
-            Refusal::Dead(off) => write!(f, "a call that leaves the stack up to sp + {off} to the callee, unnamed"),
+            Refusal::Dead(_, off) => write!(f, "a call that leaves the stack up to sp + {off} to the callee, unnamed"),
             Refusal::TooLarge => f.write_str("the formulas become too large"),
         }
     }
@@ -105,6 +106,9 @@ pub enum Claim {
     /// What the candidate reads and writes in this block, the original reads or writes too, between the same two cuts.
     /// So it does not fault there if the original does not.
     Access(usize),
+    /// So many bytes of arguments that the function has got on the stack are the same at the end. They belong to it, so
+    /// nobody promises this either.
+    Args(u32),
 }
 
 /// An access to memory: the address, the number of bytes, whether it writes, and the block if that matters.
@@ -200,6 +204,10 @@ pub struct Kernel<'a> {
     pub constants: BTreeSet<usize>,
     /// Whether the assumption about the frame was needed.
     pub private: bool,
+    /// Whether it matters that the function has got as many bytes of arguments as [`Proof::args`] says.
+    pub own_args: bool,
+    /// Where the frame ends, see [`frame_end`].
+    end: i64,
     /// Below this offset callees may have left something before the segment begins.
     dead: Option<i64>,
     /// Whether [`crate::Assumption::DeadStack`] was needed.
@@ -226,16 +234,15 @@ const ALIKE: usize = 40;
 /// So many parts has a term at most that [`Kernel::value_of`] tells.
 const LONGEST: usize = 40;
 
-fn in_frame(off: i64) -> bool {
-    (-WINDOW..0).contains(&off)
-}
+/// The return address stands in the first bytes from the stack pointer at the entry on.
+const RETURN: i64 = 8;
+/// A proof may claim no more bytes of arguments on the stack than this.
+pub const MOST_ARGS: u32 = 4096;
 
-/// The bytes below the entry stack pointer, the return address, and on Windows the home space of the arguments.
-pub fn dead_above(abi: Abi) -> u64 {
-    match abi {
-        Abi::SysV => 8,
-        Abi::Windows => 40,
-    }
+/// Where the frame of a function ends, counted from the stack pointer at the entry. The return address belongs to it, on
+/// Windows the 32 bytes above it, and so many bytes of its arguments as are given.
+pub fn frame_end(abi: Abi, args: u32) -> i64 {
+    RETURN + home(abi) + i64::from(args)
 }
 
 /// Bytes at the stack pointer of a call that belong to the callee: it may write there, and they hold no argument.
@@ -332,6 +339,10 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
     if f[0].abi != f[1].abi {
         return bad("the calling conventions differ".into());
     }
+    if p.args > MOST_ARGS {
+        return bad("the function has too many arguments".into());
+    }
+    let end = frame_end(f[0].abi, p.args);
     for (f, c) in f.iter().zip(&p.covers) {
         if c.nodes.first().is_none_or(|n| n.block != 0) {
             return bad("a cover does not start at block 0".into());
@@ -352,7 +363,7 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
                         Edge::Never => break,
                         Edge::To(m) if ok(m) => break,
                         Edge::By(i, cases, rest) if !matches!(i, Item::At(..)) && cases.iter().all(|c| ok(&c.to)) => {
-                            check_item(*i)?;
+                            check_item(*i, end)?;
                             e = rest;
                         }
                         _ => return bad(format!("an edge of node {n} goes to a copy of the wrong block")),
@@ -372,7 +383,7 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
         if !pairs.insert(c.at) || c.at[0] >= p.covers[0].nodes.len() || c.at[1] >= p.covers[1].nodes.len() {
             return bad("a cut is there twice or nowhere".into());
         }
-        check_relation(&c.relation)?;
+        check_relation(&c.relation, end)?;
     }
     let mut calls = BTreeSet::new();
     for Call { at: c, .. } in &p.calls {
@@ -407,22 +418,23 @@ fn site(f: &Function, p: &Proof, side: usize, s: Site) -> Option<u8> {
     }
 }
 
-fn check_item(i: Item) -> Result<(), Refusal> {
+/// `end` is where the frame ends.
+fn check_item(i: Item, end: i64) -> Result<(), Refusal> {
     match i {
-        Item::Slot(off, n) if !matches!(n, 1..=16) || !in_frame(off) || off + i64::from(n) > 0 => {
+        Item::Slot(off, n) if !matches!(n, 1..=16) || !(-WINDOW..=end - i64::from(n)).contains(&off) => {
             Err(Refusal::Shape(format!("{i} is not in the frame")))
         }
         Item::At(p, _, n) => {
             if !matches!(n, 1 | 2 | 4 | 8 | 16) || p.item().width() != 64 {
                 return Err(Refusal::Shape(format!("{i} is not a place in memory")));
             }
-            check_item(p.item())
+            check_item(p.item(), end)
         }
         _ => Ok(()),
     }
 }
 
-fn check_relation(r: &Relation) -> Result<(), Refusal> {
+fn check_relation(r: &Relation, end: i64) -> Result<(), Refusal> {
     let bad = |s: String| Err(Refusal::Shape(s));
     let mut seen: BTreeSet<(Side, Item)> = BTreeSet::new();
     let mut bytes = BTreeSet::new();
@@ -432,7 +444,7 @@ fn check_relation(r: &Relation) -> Result<(), Refusal> {
         ok
     };
     for d in &r.defs {
-        check_item(d.item)?;
+        check_item(d.item, end)?;
         if let Some(v) = &d.is
             && (v.width() != Some(d.item.width()) || !known(v, &seen))
         {
@@ -492,6 +504,8 @@ impl<'a> Kernel<'a> {
             normal: Normal::new(),
             constants: BTreeSet::new(),
             private: false,
+            own_args: false,
+            end: frame_end(f[0].abi, proof.args),
             dead: None,
             dead_stack: false,
             kept_args: BTreeSet::new(),
@@ -551,10 +565,32 @@ impl<'a> Kernel<'a> {
         })
     }
 
+    /// Up to which offset a callee may have left something before a run comes to a cut: what the calls say from which
+    /// the cut can be reached on both sides.
+    fn dead_before(&self, cut: usize) -> Option<i64> {
+        let proof = self.proof;
+        let from = [0, 1].map(|s: usize| {
+            let nodes = &proof.covers[s].nodes;
+            let mut before = vec![vec![]; nodes.len()];
+            for (n, node) in nodes.iter().enumerate() {
+                node.next.iter().for_each(|e| targets(e, &mut |t| before[t].push(n)));
+            }
+            let mut from = BTreeSet::new();
+            let mut todo = vec![proof.cuts[cut].at[s]];
+            while let Some(n) = todo.pop() {
+                todo.extend(before[n].iter().filter(|p| from.insert(**p)));
+            }
+            from
+        });
+        let comes = |c: &&Call| from[0].contains(&c.at[0]) && from[1].contains(&c.at[1]);
+        proof.calls.iter().filter(comes).filter_map(|c| c.dead).max()
+    }
+
     /// The states of both sides at a cut, and the facts there.
-    pub fn at_cut(&mut self, r: &Relation) -> ([State; 2], Vec<T>) {
+    fn at_cut(&mut self, cut: usize) -> ([State; 2], Vec<T>) {
+        let r = &self.proof.cuts[cut].relation;
         let mem = self.t.mem("memory");
-        self.dead = self.proof.dead;
+        self.dead = self.dead_before(cut);
         let mut states = Side::BOTH.map(|s| {
             let locs = self
                 .all_locs(s)
@@ -807,7 +843,7 @@ impl<'a> Kernel<'a> {
             Item::Slot(off, n) => {
                 let sp = self.t.sp();
                 let a = self.t.add_int(sp, off as u64 as u128);
-                self.t.load(st.mem, a, n, st.frame_tainted)
+                self.at_offset(st, a, off, n, st.frame_tainted)
             }
             Item::At(p, off, n) => {
                 let a = self.item(side, st, p.item());
@@ -817,13 +853,23 @@ impl<'a> Kernel<'a> {
         }
     }
 
-    /// The byte at an address is not one of the frame.
-    fn not_in_frame(&mut self, a: T) -> T {
+    /// Whether a byte at this distance from the stack pointer at the entry belongs to the frame.
+    fn in_frame(&self, off: i64) -> bool {
+        (-WINDOW..self.end).contains(&off)
+    }
+
+    /// The byte at an address is one of the frame.
+    fn is_in_frame(&mut self, a: T) -> T {
         let sp = self.t.sp();
         let d = self.t.bin(BinOp::Sub, a, sp);
         let d = self.t.add_int(d, STACK.into());
-        let size = self.t.int(64, STACK.into());
-        self.t.cmp(CmpOp::Ule, size, d)
+        let size = self.t.int(64, STACK as u128 + self.end as u128);
+        self.t.cmp(CmpOp::Ult, d, size)
+    }
+
+    fn not_in_frame(&mut self, a: T) -> T {
+        let inside = self.is_in_frame(a);
+        self.t.not(inside)
     }
 
     /// The assumption about the frame, for an access of `n` bytes at an address that was not computed from the
@@ -898,16 +944,18 @@ impl<'a> Kernel<'a> {
         self.stack_tests |= side == Side::Original && self.proof.memory != Memory::Flat && open && self.t.tainted(c);
     }
 
-    /// The frame, the return address and the function's own space above it are always there.
-    fn mine(&self, off: i64) -> bool {
-        (-WINDOW..dead_above(self.f[0].abi) as i64).contains(&off)
-    }
-
-    /// Takes note of an access, unless everybody may make it.
+    /// Takes note of an access. The frame is there for everybody.
     fn access(&mut self, side: Side, a: T, n: u8, store: bool, guard: T) {
-        let mine = |off: i64| (0..n.into()).all(|k| self.mine(off.wrapping_add(k)));
-        if self.t.is_false(guard) || self.t.sp_offset(a).is_some_and(mine) {
+        if self.t.is_false(guard) {
             return;
+        }
+        if let Some(off) = self.t.sp_offset(a) {
+            let last = off.wrapping_add(i64::from(n) - 1);
+            // That there are arguments is assumed, see [`crate::Assumption::OwnArgs`].
+            self.own_args |= side == Side::Candidate && self.in_frame(last) && last >= frame_end(self.f[0].abi, 0);
+            if self.in_frame(off) && self.in_frame(last) {
+                return;
+            }
         }
         let block = if side == Side::Candidate { self.block } else { 0 };
         let old = self.accesses[i(side)].get(&(a, n, store, block)).copied();
@@ -937,7 +985,7 @@ impl<'a> Kernel<'a> {
             let mut all = self.t.bool(true);
             let place = self.t.sp_offset(a);
             for k in 0..u64::from(n) {
-                let mine = place.is_some_and(|off| self.mine(off.wrapping_add(k as i64)));
+                let mine = place.is_some_and(|off| self.in_frame(off.wrapping_add(k as i64)));
                 let mut one = self.t.bool(mine);
                 for (d, m, writes, g) in near.get(&base).into_iter().flatten() {
                     if (*writes || !store) && c.wrapping_add(k).wrapping_sub(*d) < u64::from(*m) {
@@ -950,6 +998,7 @@ impl<'a> Kernel<'a> {
             let mut term = self.t.or(not, all);
             if self.t.tainted(a) && !self.t.is_true(term) {
                 // In the frame, wherever that is.
+                self.own_args = true;
                 for k in [0, n - 1] {
                     let at = self.t.add_int(a, k.into());
                     let out = self.not_in_frame(at);
@@ -1042,20 +1091,8 @@ impl<'a> Kernel<'a> {
         }
         let off = self.t.sp_offset(a);
         let memory = self.proof.memory;
-        if let (Some(off), true) = (off, memory != Memory::Split)
-            && (0..n.into()).any(|k| self.left(off.wrapping_add(k)))
-        {
-            let mut v = None;
-            for k in 0..n {
-                let b = if self.left(off.wrapping_add(k.into())) {
-                    self.t.var(8, "left_by_callee", true)
-                } else {
-                    let a = self.t.add_int(a, k.into());
-                    self.t.select(st.mem, a, st.frame_tainted)
-                };
-                v = Some(v.map_or(b, |v| self.t.concat(b, v)));
-            }
-            return v.ok_or_else(|| Refusal::Shape("a load of no bytes".into()));
+        if let (Some(off), true) = (off, memory != Memory::Split) {
+            return Ok(self.at_offset(st, a, off, n, memory == Memory::Private && st.frame_tainted));
         }
         if off.is_none() && self.dead.is_some() && side == Side::Original {
             // It could lead there.
@@ -1067,7 +1104,7 @@ impl<'a> Kernel<'a> {
                 let mut r = None;
                 for k in 0..n {
                     let at = off.wrapping_add(k.into());
-                    let b = if in_frame(at) {
+                    let b = if self.in_frame(at) {
                         self.slot(side, st, at)
                     } else {
                         let a = self.t.add_int(a, k.into());
@@ -1092,13 +1129,31 @@ impl<'a> Kernel<'a> {
     /// Whether a callee may have left something in this byte of the frame, and neither side writes it at a constant
     /// distance. Where all is one memory, this has to be told apart: there the byte is the same on both sides.
     fn left(&self, off: i64) -> bool {
-        self.dead.is_some_and(|d| off < d) && in_frame(off) && !self.written.iter().any(|w| w.contains(&off))
+        self.dead.is_some_and(|d| off < d) && self.in_frame(off) && !self.written.iter().any(|w| w.contains(&off))
+    }
+
+    /// What is in memory at a constant distance from the stack pointer, where the frame is a part of the one memory.
+    fn at_offset(&mut self, st: &State, a: T, off: i64, n: u8, tainted: bool) -> T {
+        if !(0..n.into()).any(|k| self.left(off.wrapping_add(k))) {
+            return self.t.load(st.mem, a, n, tainted);
+        }
+        let mut v = None;
+        for k in 0..n {
+            let b = if self.left(off.wrapping_add(k.into())) {
+                self.t.var(8, "left_by_callee", true)
+            } else {
+                let a = self.t.add_int(a, k.into());
+                self.t.select(st.mem, a, tainted)
+            };
+            v = Some(v.map_or(b, |v| self.t.concat(b, v)));
+        }
+        v.unwrap_or_else(|| self.t.int(n * 8, 0))
     }
 
     /// Whether a callee that looks at the frame from one offset up to another could find a byte that no side has
     /// written and an earlier callee may have.
     fn leftovers(&self, from: i64, to: i64) -> bool {
-        let to = to.min(self.dead.unwrap_or(i64::MIN)).min(0);
+        let to = to.min(self.dead.unwrap_or(i64::MIN)).min(self.end);
         let from = from.max(-WINDOW);
         from < to && self.gaps(from, to)
     }
@@ -1121,7 +1176,8 @@ impl<'a> Kernel<'a> {
     /// shown, or it could write there, read what was assumed, and restore the bytes in the end.
     fn keeps_constants(&mut self, side: Side, a: T, n: u8, guard: T) {
         let proof = self.proof;
-        if self.t.sp_offset(a).is_some_and(in_frame) || self.t.is_false(guard) {
+        let inside = |o: i64| self.in_frame(o) && self.in_frame(o.wrapping_add(i64::from(n) - 1));
+        if self.t.sp_offset(a).is_some_and(inside) || self.t.is_false(guard) {
             return;
         }
         for c in &proof.constants {
@@ -1148,7 +1204,7 @@ impl<'a> Kernel<'a> {
         if let Some(off) = off {
             for k in 0..i64::from(n) {
                 let at = off.wrapping_add(k);
-                if in_frame(at) && !self.written[i(side)].contains(&at) {
+                if self.in_frame(at) && !self.written[i(side)].contains(&at) {
                     return Err(Refusal::Unwritten(side, off, n));
                 }
             }
@@ -1159,7 +1215,7 @@ impl<'a> Kernel<'a> {
                 for k in 0..n {
                     let at = off.wrapping_add(k.into());
                     let b = self.t.extract(8 * k + 7, 8 * k, v);
-                    if in_frame(at) {
+                    if self.in_frame(at) {
                         st.slots.insert(at, b);
                     } else {
                         if self.t.tainted(b) {
@@ -1174,7 +1230,7 @@ impl<'a> Kernel<'a> {
             (Memory::Split, None) if self.t.tainted(a) => return Err(self.address(side)),
             (Memory::Private, _) if self.t.tainted(a) => {
                 if self.t.tainted(v) {
-                    let inside = off.is_some_and(|o| in_frame(o) && o + i64::from(n) <= 0);
+                    let inside = off.is_some_and(|o| self.in_frame(o) && self.in_frame(o + i64::from(n) - 1));
                     if !inside {
                         return Err(self.escapes(side, "stores"));
                     }
@@ -1437,14 +1493,14 @@ impl<'a> Kernel<'a> {
     }
 
     /// All memory is the same at the end, but for `except`, a condition on the address.
-    fn same_memory(&mut self, goals: &mut Vec<Goal>, what: &str, m: [T; 2], except: impl FnOnce(&mut Terms, T) -> T) {
+    fn same_memory(&mut self, goals: &mut Vec<Goal>, what: &str, m: [T; 2], except: impl FnOnce(&mut Self, T) -> T) {
         if m[0] == m[1] {
             return;
         }
         let at = self.t.var(64, "address", false);
         let (a, b) = (self.t.select(m[0], at, false), self.t.select(m[1], at, false));
         let same = self.t.eq(a, b);
-        let except = except(&mut self.t, at);
+        let except = except(self, at);
         let term = self.t.or(except, same);
         if !self.t.is_true(term) {
             goals.push(Goal { tag: Tag::Must, what: what.into(), term, at: Some(at) });
@@ -1452,7 +1508,8 @@ impl<'a> Kernel<'a> {
     }
 
     /// Whether an address is one of these bytes of the frame.
-    fn one_of(t: &mut Terms, at: T, bytes: &BTreeSet<i64>) -> T {
+    fn one_of(&mut self, at: T, bytes: &BTreeSet<i64>) -> T {
+        let t = &mut self.t;
         let sp = t.sp();
         let d = t.bin(BinOp::Sub, at, sp);
         let mut r = t.bool(false);
@@ -1470,12 +1527,28 @@ impl<'a> Kernel<'a> {
         r
     }
 
-    fn below(t: &mut Terms, at: T, above: u64) -> T {
-        let sp = t.sp();
-        let d = t.bin(BinOp::Sub, at, sp);
-        let d = t.add_int(d, STACK.into());
-        let size = t.int(64, (STACK + above).into());
-        t.cmp(CmpOp::Ult, d, size)
+    /// That the arguments which the function has got on the stack are the same when both sides end.
+    fn own_args_goals(&mut self, st: [&State; 2]) -> Vec<Goal> {
+        let mut goals = vec![];
+        let from = frame_end(self.f[0].abi, 0);
+        if from >= self.end {
+            return goals;
+        }
+        if self.proof.memory == Memory::Split {
+            // What nobody has written is as it was at the entry, or as a callee has left it for both.
+            let both = self.written[0].union(&self.written[1]).copied();
+            for off in both.filter(|o| (from..self.end).contains(o)).collect::<Vec<i64>>() {
+                let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Slot(off, 1)));
+                self.goal(&mut goals, Tag::Must, format!("the argument at sp + {off:#x}"), a, b);
+            }
+        } else {
+            let args: BTreeSet<i64> = (from..self.end).collect();
+            self.same_memory(&mut goals, "the arguments on the stack", st.map(|s| s.mem), |k, at| {
+                let is = k.one_of(at, &args);
+                k.t.not(is)
+            });
+        }
+        goals
     }
 
     /// What must be the same when both sides return.
@@ -1500,15 +1573,13 @@ impl<'a> Kernel<'a> {
         if !self.t.is_true(term) {
             goals.push(Goal { tag: Tag::Must, what: "the frame is released at the return".into(), term, at: None });
         }
-        self.same_memory(&mut goals, "memory at the return", st.map(|s| s.mem), |t, at| {
-            Self::below(t, at, dead_above(abi))
-        });
+        self.same_memory(&mut goals, "memory at the return", st.map(|s| s.mem), Self::is_in_frame);
         goals
     }
 
     pub fn trap_goals(&mut self, st: [&State; 2]) -> Vec<Goal> {
         let mut goals = vec![];
-        self.same_memory(&mut goals, "memory at the trap", st.map(|s| s.mem), |t, at| Self::below(t, at, 0));
+        self.same_memory(&mut goals, "memory at the trap", st.map(|s| s.mem), Self::is_in_frame);
         goals
     }
 
@@ -1521,7 +1592,9 @@ impl<'a> Kernel<'a> {
     ) -> Result<(Vec<Goal>, [State; 2], After), Refusal> {
         let mut goals = vec![];
         let abi = self.f[0].abi;
-        let (limit, keep) = self.proof.calls.get(number).map_or((None, false), |c| (c.args, c.kept));
+        let Some(&Call { args: limit, kept: keep, dead, .. }) = self.proof.calls.get(number) else {
+            return Err(Refusal::Shape("a call that the proof does not have".into()));
+        };
         let memory = self.proof.memory;
         self.goal(&mut goals, Tag::Must, "the address that is called", target[0], target[1]);
         for l in arguments(abi) {
@@ -1538,7 +1611,11 @@ impl<'a> Kernel<'a> {
         if memory != Memory::Split {
             self.goal(&mut goals, Tag::Must, "rsp at a call", rsp[0], rsp[1]);
         }
-        let both: BTreeSet<i64> = self.written[0].union(&self.written[1]).copied().filter(|o| in_frame(*o)).collect();
+        // Bytes of the frame that can be different, and those that somebody asks for afterwards.
+        let both = self.written[0].union(&self.written[1]).copied();
+        let both: BTreeSet<i64> = both.filter(|o| self.in_frame(*o)).collect();
+        let named = self.asked[0].union(&self.asked[1]).copied();
+        let named: BTreeSet<i64> = named.filter(|o| self.in_frame(*o)).chain(both.iter().copied()).collect();
         let mut after = st.map(Clone::clone);
         let mem = self.t.mem("memory_after");
         let home = home(abi);
@@ -1548,23 +1625,23 @@ impl<'a> Kernel<'a> {
                 self.dead_stack = true;
                 continue;
             };
-            if self.proof.dead.is_none_or(|d| d < own) {
-                return Err(Refusal::Dead(own));
+            if dead.is_none_or(|d| d < own) {
+                return Err(Refusal::Dead(number, own));
             }
-            self.dead_stack |= own > 0;
+            self.dead_stack |= own > self.end;
         }
         match (memory, off) {
             (Memory::Flat, off) => {
                 // The callee may have the address of the frame: all of it counts, but for what is the callee's own.
                 let gone: BTreeSet<i64> = match off {
                     [Some(a), Some(b)] if a == b => {
-                        both.iter().copied().filter(|o| *o < a.saturating_add(home)).collect()
+                        named.iter().copied().filter(|o| *o < a.saturating_add(home)).collect()
                     }
                     _ => BTreeSet::new(),
                 };
-                self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |t, at| Self::one_of(t, at, &gone));
+                self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |k, at| k.one_of(at, &gone));
                 if let Some(a) = off[0] {
-                    self.dead_stack |= self.leftovers(a.saturating_add(home), 0);
+                    self.dead_stack |= self.leftovers(a.saturating_add(home), self.end);
                 }
                 for s in &mut after {
                     s.mem = mem;
@@ -1576,35 +1653,34 @@ impl<'a> Kernel<'a> {
             }
             (_, [Some(a), Some(b)]) => {
                 let off = [a, b];
+                // What is in the frame may be different, so the callee must not find a way there.
+                self.private = true;
                 if memory == Memory::Split {
-                    self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |t, _| t.bool(false));
+                    self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |k, _| k.t.bool(false));
                 } else {
-                    self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |t, at| {
-                        Self::one_of(t, at, &both)
-                    });
+                    self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |k, at| k.one_of(at, &both));
                 }
-                let places = self.stack_args(&mut goals, number, limit, st, off)?;
+                let end = self.end_of_args(limit, off[0])?;
+                let places = self.stack_args(&mut goals, number, end, st, off)?;
                 // The bytes of each side that somebody could ask for, by their distance from its stack pointer.
                 let bytes = Side::BOTH.map(|s| -> BTreeSet<i64> {
                     let s = i(s);
                     let away = |o: &i64| o - off[s];
                     if memory == Memory::Split {
                         let known = st[s].slots.keys().chain(&self.written[s]).chain(&self.asked[s]);
-                        known.filter(|o| in_frame(**o)).map(away).collect()
+                        known.filter(|o| self.in_frame(**o)).map(away).collect()
                     } else {
-                        both.iter().map(away).collect()
+                        named.iter().map(away).collect()
                     }
                 });
-                // Up to here it may be an argument.
-                let end = limit.map_or(i64::MAX, |n| home + i64::from(n));
                 let keep = keep && limit.is_none();
-                let mut changed: BTreeMap<i64, [T; 2]> = BTreeMap::new();
+                let mut changed: BTreeMap<i64, [Option<T>; 2]> = BTreeMap::new();
                 for k in bytes[0].union(&bytes[1]).filter(|k| (home..end).contains(k)) {
                     if keep {
                         self.kept_args.insert(number);
                         break;
                     }
-                    changed.insert(*k, self.argument_after(st, off.map(|o| o.saturating_add(*k)), places.contains(k)));
+                    changed.insert(*k, self.argument_after(st, off, *k, places.contains(k)));
                 }
                 for s in Side::BOTH {
                     let new = &mut after[i(s)];
@@ -1614,8 +1690,8 @@ impl<'a> Kernel<'a> {
                         let at = off[i(s)] + *k;
                         let v = if *k < home {
                             self.t.var(8, "left_by_callee", true)
-                        } else if let Some(v) = changed.get(k) {
-                            v[i(s)]
+                        } else if let Some(v) = changed.get(k).and_then(|v| v[i(s)]) {
+                            v
                         } else {
                             self.item(s, st[i(s)], Item::Slot(at, 1))
                         };
@@ -1650,30 +1726,53 @@ impl<'a> Kernel<'a> {
         Ok((goals, after, After { locs, others, mem }))
     }
 
+    /// Where the arguments of a callee end, counted from the stack pointer of its call. They lie below the return address
+    /// of the original, which no callee uses. If the original has given up its frame, as before a jump to another
+    /// function, they are among its own arguments, and the frame ends where these end.
+    fn end_of_args(&self, limit: Option<u32>, off: i64) -> Result<i64, Refusal> {
+        let room = if off < RETURN { off.min(0).saturating_neg() } else { self.end.saturating_sub(off) };
+        match limit.map(|n| (n, home(self.f[0].abi) + i64::from(n))) {
+            None => Ok(room),
+            Some((1.., end)) if off < RETURN && end > room => {
+                Err(Refusal::Frame("a callee has the return address of the original among its arguments".into()))
+            }
+            Some((_, end)) => Ok(end),
+        }
+    }
+
+    /// Whether a side can have an argument of a callee in the byte at a distance from the stack pointer of the call.
+    fn for_args(&self, off: i64, k: i64) -> bool {
+        let at = off.saturating_add(k);
+        self.in_frame(at) && (at < 0 || off >= RETURN)
+    }
+
     /// What both sides find after a call in a byte that the callee may take for an argument. If it was the same, the
-    /// callee has done the same with it. Otherwise nobody knows whether it has done anything.
-    fn argument_after(&mut self, st: [&State; 2], at: [i64; 2], same: bool) -> [T; 2] {
+    /// callee has done the same with it. Otherwise nobody knows whether it has done anything. Nothing where a side has
+    /// no place for arguments.
+    fn argument_after(&mut self, st: [&State; 2], off: [i64; 2], k: i64, same: bool) -> [Option<T>; 2] {
         if same {
             // This is one of the goals at the call.
-            return [self.t.var(8, "argument_after", false); 2];
+            return [Some(self.t.var(8, "argument_after", false)); 2];
         }
-        if !at.into_iter().all(in_frame) {
-            return Side::BOTH.map(|_| self.t.var(8, "argument_after", true));
+        if !off.iter().all(|o| self.for_args(*o, k)) {
+            // Nobody has written there, so it is no argument, see [`crate::Assumption::DeadStack`].
+            self.dead_stack = true;
+            return off.map(|o| self.for_args(o, k).then(|| self.t.var(8, "argument_after", true)));
         }
-        let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Slot(at[i(s)], 1)));
+        let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Slot(off[i(s)] + k, 1)));
         let (same, tainted) = (self.t.eq(a, b), self.t.tainted(a) || self.t.tainted(b));
         let v = self.t.var(8, "argument_after", tainted);
         let other = self.t.var(8, "argument_after", true);
-        [v, self.t.ite(same, v, other)]
+        [Some(v), Some(self.t.ite(same, v, other))]
     }
 
-    /// Everything that a side has put on the stack at or above the stack pointer could be an argument. Returns the
-    /// distances of these bytes from the stack pointer.
+    /// Everything that a side has put on the stack at or above the stack pointer could be an argument, up to `end`.
+    /// Returns the distances of these bytes from the stack pointer.
     fn stack_args(
         &mut self,
         goals: &mut Vec<Goal>,
         number: usize,
-        limit: Option<u32>,
+        end: i64,
         st: [&State; 2],
         off: [i64; 2],
     ) -> Result<BTreeSet<i64>, Refusal> {
@@ -1681,21 +1780,28 @@ impl<'a> Kernel<'a> {
         if off[0] != off[1] && off.iter().any(|o| *o >= 0) {
             return Err(Refusal::Frame("the stack pointers at a call differ above the frame".into()));
         }
-        let top = off[0].min(off[1]).saturating_neg();
-        if top > WINDOW {
+        if off.iter().any(|o| *o < -WINDOW) {
             return Err(Refusal::Frame("the frame at a call is too large".into()));
         }
-        let end = limit.map_or(top, |n| home + i64::from(n));
         let mut places: BTreeSet<i64> = BTreeSet::new();
+        // Bytes that nobody has written are the same on both sides only if they are the same bytes, and no callee has
+        // left something there.
+        let mut others = off[0] != off[1];
         for s in [0, 1] {
             places.extend(self.written[s].iter().map(|o| o - off[s]).filter(|k| (home..end).contains(k)));
-            self.dead_stack |= self.leftovers(off[s].saturating_add(home), off[s].saturating_add(end));
+            others |= self.leftovers(off[s].saturating_add(home), off[s].saturating_add(end));
         }
-        // Bytes that nobody has written are the same on both sides only if they are the same bytes.
-        self.dead_stack |= off[0] != off[1] && i64::try_from(places.len()).is_ok_and(|n| n < end - home);
+        if others && i64::try_from(places.len()).is_ok_and(|n| n < end - home) {
+            if self.proof.calls[number].args.is_some() {
+                // The callee is known to take them.
+                let what = "an argument of a callee that nobody has written".into();
+                goals.push(Goal { tag: Tag::StackArg(number), what, term: self.t.bool(false), at: None });
+            }
+            self.dead_stack = true;
+        }
         for k in &places {
             let what = format!("the byte at rsp + {k:#x} at a call, which may be an argument");
-            if !off.iter().all(|o| in_frame(o + k)) {
+            if !off.iter().all(|o| self.for_args(*o, *k)) {
                 // One side has something else there, like its return address, and the callee could change it.
                 goals.push(Goal { tag: Tag::StackArg(number), what, term: self.t.bool(false), at: None });
                 continue;
@@ -1757,7 +1863,7 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
-        self.same_memory(&mut goals, "memory at a cut", st.map(|s| s.mem), |t, at| Self::one_of(t, at, &open));
+        self.same_memory(&mut goals, "memory at a cut", st.map(|s| s.mem), |k, at| k.one_of(at, &open));
         // These come last, because they are a question of their own.
         for (n, v) in r.far.iter().enumerate() {
             let a = self.value(v, &known);
@@ -1801,7 +1907,7 @@ impl<'a> Kernel<'a> {
     pub fn obligations(&mut self, cut: usize) -> Result<Vec<Obligation>, Refusal> {
         let proof = self.proof;
         let from = &proof.cuts[cut];
-        let (states, mut facts) = if cut == 0 { (self.entry(), vec![]) } else { self.at_cut(&from.relation) };
+        let (states, mut facts) = if cut == 0 { (self.entry(), vec![]) } else { self.at_cut(cut) };
         if let (0, Some(Bound { bits: Some(bits), .. })) = (cut, self.bound) {
             for (l, v) in self.inputs.clone() {
                 if l.width() >= 64 && l.width() > bits && l != Loc::Reg(RSP) && !matches!(l, Loc::Base(_)) {
@@ -1822,6 +1928,17 @@ impl<'a> Kernel<'a> {
             }
         }
         let ends = ends.map(|e| e.into_iter().filter(|e| !self.left_out(&e.stop)).collect::<Vec<End>>());
+        // What nobody promises at the end, but somebody might look at.
+        let extra = |claim: Claim, what: String, given: &[T], goals: Vec<Goal>| Obligation {
+            to: To::Extra(claim),
+            what,
+            given: given.to_vec(),
+            assume: false,
+            goals,
+            values: vec![],
+            ways: vec![],
+        };
+        let args = Claim::Args(proof.args);
         for x in ends[0].iter().filter(|e| !matches!(e.stop, Stop::Never)) {
             let mut others = self.t.bool(false);
             let mut ways = vec![];
@@ -1855,16 +1972,10 @@ impl<'a> Kernel<'a> {
                             let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
                             let mut goals = vec![];
                             self.goal(&mut goals, Tag::Must, format!("{l} at the return"), a, b);
-                            out.push(Obligation {
-                                to: To::Extra(Claim::Same(l)),
-                                what: format!("{l} at the return"),
-                                given: given.clone(),
-                                assume: false,
-                                goals,
-                                values: vec![],
-                                ways: vec![],
-                            });
+                            out.push(extra(Claim::Same(l), format!("{l} at the return"), &given, goals));
                         }
+                        let left = self.own_args_goals(st);
+                        out.push(extra(args, "the function's own arguments at the return".into(), &given, left));
                         let what = "both return the same".to_string();
                         out.push(Obligation {
                             to: To::Ret,
@@ -1877,6 +1988,8 @@ impl<'a> Kernel<'a> {
                         });
                     }
                     (Stop::Trap(a), Stop::Trap(b)) if a == b => {
+                        let left = self.own_args_goals(st);
+                        out.push(extra(args, format!("the function's own arguments at trap {a}"), &given, left));
                         let goals = self.trap_goals(st);
                         let what = format!("both stop with trap {a}");
                         out.push(Obligation {

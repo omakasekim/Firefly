@@ -21,9 +21,12 @@ A behaviour is
 `Stmt::Havoc` is any value. A function that has it has a set of behaviours for one entry state, and the claim is that
 the two sets are equal.
 
-**The frame** is the memory from 1 MiB below the stack pointer at the entry (`sp`) up to it. At the return it is dead,
-and so are the return address and, on Windows, the 32 bytes above it that belong to the callee. What a function leaves
-there is not compared.
+**The frame** is the memory from 1 MiB below the stack pointer at the entry (`sp`) up to the end of the return address,
+which stands at `sp`. On Windows the 32 bytes above it belong to the frame too: a caller leaves them to the function, and
+compilers save registers there. When the function ends, the frame is dead, and what is left there is not compared.
+
+**The function's own arguments on the stack** come next. The calling convention gives them to the function, and compilers
+use them like local variables. But this is not taken for granted without a word: see below.
 
 ## What a proof consists of
 
@@ -78,10 +81,11 @@ preserves (on Windows `xmm6` to `xmm15` are among them), and `rsp`, keep their v
 
 **What a callee leaves.** A callee saves registers on its part of the stack, and those need not be the same on both
 sides. In `Split` every byte there is an unknown of each side of its own, as said above. In the other two models the
-frame is part of one memory that both sides share, so there it needs more care. The proof names an offset that no
-callee's part reaches beyond (`Proof::dead`), and the kernel refuses a proof with a call for which that is not so. A
-byte below this offset that neither side writes at a constant distance is, when it is read at a constant distance, a new
-unknown for each read.
+frame is part of one memory that both sides share, so there it needs more care. The proof names for each call an offset
+that the callee's part does not reach beyond (`Call::dead`), and the kernel refuses a proof with a call for which that is
+not so. Before a cut, the calls count from which the cut can be reached in both covers. A byte below the largest of their
+offsets that neither side writes at a constant distance is, when it is read at a constant distance, a new unknown for
+each read.
 
 What an address leads to that is not at a constant distance is not known, so it could be such a byte. Then the encoding
 gives both sides the same byte, and the result names `DeadStack`: what the original does, does not depend on these
@@ -99,6 +103,12 @@ of the stack reaches beyond the frame of its caller.
 compared at the call. Only if the caller of the gate says how many bytes a callee takes, or allows the assumption with
 `StackArgs::AssumeNone`, is less compared, and then the result names the callee.
 
+The arguments of a callee end below the return address of the original: no callee takes a return address for an argument
+(`Callees`), and arguments have no gaps. So what lies further away is neither compared nor changed. Before a jump to
+another function the original has given up its frame, and the return address is off the stack. Then the arguments of the
+callee are where those of the function were. If the caller of the gate says that a callee takes more than there is place
+for in the frame of the original, `Split` and `Private` are refused.
+
 The arguments belong to the callee, and compilers do make use of that: a callee may change them in place. So each of the
 bytes that were compared is a new unknown after the call. It is the same on both sides, as what a callee puts there
 depends on nothing but what it was given. Where both functions keep the same things at the same places, for example a
@@ -113,9 +123,26 @@ be there, and may write there. If the byte was the same on both sides before the
 afterwards, and otherwise one for each. So what a function has read there before the call is not known to be there after
 it.
 
-If the frames have different sizes, the byte at one distance from `rsp` can lie in the frame of one side, while on the
-other side it is the return address or something of the caller. A callee that changes its argument would change
-something else there. So such a byte counts as different if one side has written it, whatever it holds.
+If the frames have different sizes, the byte at one distance from `rsp` can lie in the frame of the original, while in the
+candidate it is the return address or something above it. A callee that changes its argument would change something else
+there. So such a byte counts as different if one side has written it, whatever it holds.
+
+## The arguments of the function itself
+
+A function that has got arguments on the stack may read them again and again, and it may change them. A candidate that
+reads an argument once, before a store through some pointer, is right only if the pointer does not lead to the argument.
+And if the original has changed an argument in place, a candidate that has done without leaves other bytes there.
+
+The first attempt makes no difference between these arguments and other memory of the caller. If it fails, there is a
+second one in which so many bytes above the frame belong to it (`Proof::args`) as the original itself uses at a constant
+distance. Two things are named in the result then, each only if it is needed:
+
+- `OwnArgs`: the original has got these arguments, and no address from elsewhere leads there, nor does a callee look at
+  them.
+- `SpentArgs`: the caller does not look at them after the return. Whether the bytes are the same at the end of both sides
+  is a question of its own, and only if it has no answer is this taken for granted.
+
+What the original does not use itself is never taken for one of its arguments. A candidate that writes there is wrong.
 
 ## The three models of memory
 
@@ -126,8 +153,9 @@ something else there. So such a byte counts as different if one side has written
 | `Flat` | Part of one array, and nothing is said about it. | Nothing. At calls all of the frame at or above `rsp` counts as memory that the callee may see. |
 
 `Split` and `Private` take for granted that a pointer from elsewhere does not point into the frame (`PrivateFrame`).
-Every value that was computed from `sp` is marked. If a marked value is stored outside of the frame or given to a
-callee, the frame is no longer private, and these two models are refused.
+That is needed wherever the original uses such a pointer, and at every call, since the frames may differ there and the
+callee must not find its way into them. Every value that was computed from `sp` is marked. If a marked value is stored
+outside of the frame or given to a callee, the frame is no longer private, and these two models are refused.
 
 The assumption is made for the accesses of the *original* only. That those of the candidate lie outside has to follow
 from it, as a question of its own. If it were assumed of both, a candidate with one more access through an odd pointer
@@ -158,9 +186,8 @@ loads a value before the test whether the pointer is null is wrong for a null po
 
 So in each segment every access of the candidate is compared with those of the original: whenever the candidate reads a
 byte there, the original reads or writes it in the same segment, and what the candidate writes, the original writes.
-Between the cuts there is no call, so nobody can see which of them comes first. The frame, the return address and, on
-Windows, the 32 bytes above it are there for every function, and so are bytes that the caller of the gate has given as
-constants.
+Between the cuts there is no call, so nobody can see which of them comes first. The frame is there for every function, and
+so are bytes that the caller of the gate has given as constants.
 
 A proof does not fail if this cannot be shown. Then the result names the blocks of the candidate in `MoreAccesses`. That
 happens also if the original does make the access, but in another segment, for example once before a loop. Where the
@@ -247,7 +274,7 @@ All of this runs with the tests. Where a variable is named, a larger number in i
   `recheck` with another one finds it out.
 - **Hard cases by hand** (the other files in `tests`): functions that differ for one input only, only in memory, only in
   whether they end, only in a flag, through two pointers to one place, through a frame whose address escapes, in the
-  return address, in undefined values, or in what a callee does with the stack.
+  return address, in undefined values, in what a callee does with the stack, or in arguments that they have got there.
 - **The encoding** (`tests/encoding.rs`) is compared with the interpreter, and the text for the solver with the terms.
 
 ## What is taken for granted
@@ -256,16 +283,18 @@ The result names each of these that it needs.
 
 | Assumption | Meaning |
 |---|---|
-| `PrivateFrame` | No fixed or thread-local address and no pointer from an argument, from memory or from a call leads into the frame of the original. |
+| `PrivateFrame` | No fixed or thread-local address and no pointer from an argument, from memory or from a call leads into the frame of the original. The return address belongs to it, and on Windows the 32 bytes above. |
+| `OwnArgs` | The original has got so many bytes of arguments on the stack, and no address from elsewhere leads there. |
 | `StackTests` | The original does not put an address in its frame together from tests of its stack pointer. |
 | `AlignedStack` | `rsp` is aligned at the entry as the convention says. Used where a function aligns it with `and`. |
-| `Callees` | Callees follow the calling convention, end or not depending only on what was compared, and do the same when they get the same. They do not look at the return address of the call, which differs if code moves, and not at what lies below the stack pointer. |
+| `Callees` | Callees follow the calling convention, end or not depending only on what was compared, and do the same when they get the same. They do not look at the return address of the call, which differs if code moves, nor at that of the original, and not at what lies below the stack pointer. |
 | `DeadStack` | The original does not look at what a callee has left in its own part of the stack. No callee takes such bytes for its arguments, or bytes at or above `rsp` that neither function has written. |
 | `KeptArgs` | The callees that are named leave what they may have got as arguments on the stack as it was. |
 | `NoStackArgs` | The callees that are named take no arguments, or no more than the given number of bytes, from the stack, and write to no others. |
 | `NotCompared` | The caller does not use these registers after the return. They may differ. |
+| `SpentArgs` | The caller does not use so many bytes of arguments, which it has put on the stack, after the return. They may differ. |
 | `Constants` | See above. |
-| `NoHoles` | No run comes to a `trap 255`, the place of an instruction that could not be lifted. It is named only if the candidate has such a trap; otherwise it was shown that the original never comes to one. |
+| `NoHoles` | No run comes to a `trap 255`, the place of an instruction that could not be lifted. It is named only if both functions have such a trap; otherwise it was shown that the one that has it never comes there. |
 | `Memory` | No access of the original to memory faults, and no other thread, signal handler or device changes memory. A candidate may leave out an access, or make it earlier. |
 | `MoreAccesses` | In the blocks that are named the candidate may use memory that the original does not use between the same cuts, and this does not fault. |
 
@@ -274,6 +303,8 @@ Always taken for granted, whatever the result says:
 - The lifted functions mean what the machine code does. That is a matter of `firefly-lift`.
 - The bases of `fs` and `gs` do not change.
 - At most 1 MiB of stack is used by one frame.
+- A callee returns, or it never comes back. An exception that passes through the function, and somebody who walks the
+  stack or looks at registers meanwhile, are not covered.
 - Time, and everything a processor does that is not in the state (caches, flags of the floating-point unit), do not count.
 - The solver is right when it says `unsat`. A second one can be asked with `recheck`.
 
@@ -282,7 +313,8 @@ Always taken for granted, whatever the result says:
 **Refuted** is said only for an input that the reference interpreter has run on both functions with different behaviour,
 and for functions with undefined values only if no choice of them makes the behaviour the same. An input on which the
 original reaches its own frame through a foreign pointer does not count. Neither does one that leads to a place that
-could not be lifted (`trap 255`), unless the two differ before that: nobody knows what the original does there.
+could not be lifted (`trap 255`), unless the two differ before that: nobody knows what the original does there. What the
+functions leave in their own arguments on the stack is no reason to call a candidate refuted.
 
 **Bounded** is no proof. After a failed proof, loops are unrolled a few times, and inputs for which one of the functions
 goes on longer are left out; or, if there are no loops, only small values in the registers are looked at. The result

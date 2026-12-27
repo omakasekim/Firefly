@@ -62,7 +62,7 @@ pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, 
 pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Option<Bound>) -> Result<Made, Refusal> {
     check_shape(f, proof)?;
     let mut made = Made { questions: vec![], extras: vec![], assumptions: vec![], merges: vec![] };
-    let (mut frame, mut aligned, mut dead, mut tests) = (false, false, false, false);
+    let (mut frame, mut args, mut aligned, mut dead, mut tests) = (false, false, false, false, false);
     let (mut constants, mut kept) = (BTreeSet::new(), BTreeSet::new());
     for cut in 0..proof.cuts.len() {
         let mut k = Kernel::new(f, proof, max_terms).bounded(bound);
@@ -104,6 +104,7 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
             }
         }
         frame |= k.private;
+        args |= k.private || k.own_args;
         aligned |= k.t.used_alignment;
         dead |= k.dead_stack;
         tests |= k.stack_tests;
@@ -112,6 +113,9 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
     }
     if frame {
         made.assumptions.push(Assumption::PrivateFrame);
+    }
+    if args && proof.args > 0 {
+        made.assumptions.push(Assumption::OwnArgs(proof.args));
     }
     if tests {
         made.assumptions.push(Assumption::StackTests);
@@ -150,8 +154,9 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
     if !named.is_empty() {
         made.assumptions.push(Assumption::NoStackArgs(named));
     }
-    // Without a hole in the candidate, the proof has shown that the original reaches none.
-    if f[1].blocks.iter().any(|b| b.term == Some(firefly_ir::Term::Trap(crate::HOLE))) {
+    // If one of them has no hole, the proof has shown that the other reaches none.
+    let holed = |f: &Function| f.blocks.iter().any(|b| b.term == Some(firefly_ir::Term::Trap(crate::HOLE)));
+    if holed(f[0]) && holed(f[1]) {
         made.assumptions.push(Assumption::NoHoles);
     }
     if f.iter().any(|f| touches_memory(f)) {
@@ -239,6 +244,7 @@ pub fn with_open(mut a: Vec<Assumption>, open: &BTreeSet<Claim>) -> Vec<Assumpti
     if !same.is_empty() {
         a.push(Assumption::NotCompared(same));
     }
+    a.extend(open.iter().filter_map(|c| if let Claim::Args(n) = c { Some(Assumption::SpentArgs(*n)) } else { None }));
     if !access.is_empty() {
         a.push(Assumption::MoreAccesses(access));
     }

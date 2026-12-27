@@ -37,7 +37,7 @@ fn proven(a: &str, b: &str) {
 fn refuted(a: &str, b: &str) {
     let v = report(a, b, &options()).verdict;
     assert_eq!(v.word(), "refuted", "{v:?}\n{a}\n{b}");
-    let v = report(a, b, &Options { runs: 0, ..options() }).verdict;
+    let v = report(a, b, &Options { runs: 0, total_ms: 30_000, ..options() }).verdict;
     assert!(!v.proven(), "without test runs this is called proven:\n{a}\n{b}");
 }
 
@@ -70,12 +70,18 @@ fn the_space_of_the_callee() {
     let b = "bb0:\n rax = rcx + 1\n RET";
     proven(a, b);
     proven(b, a);
-    // Elsewhere this memory is the caller's.
-    assert_eq!(sysv(a, b).word(), "refuted");
+    // Elsewhere these would be arguments on the stack, and that the caller does not look at them again is not taken for
+    // granted without a word. A candidate that writes there although the original does not use them is wrong.
+    let spent = |v: Verdict, n: u32| match v {
+        Verdict::Proven { assumptions, .. } => assert!(assumptions.contains(&Assumption::SpentArgs(n))),
+        v => panic!("{v:?}"),
+    };
+    spent(sysv(a, b), 32);
+    assert_eq!(sysv(b, a).word(), "refuted");
     // The byte behind it is the first argument on the stack.
     let c = "bb0:\n mem8[rsp + 0x28] = rcx[7:0]\n rax = rcx + 1\n RET";
     refuted(b, c);
-    refuted(c, b);
+    spent(report(c, b, &options()).verdict, 1);
 }
 
 /// The callee may write into its 32 bytes, so nothing can be kept there while it runs.
@@ -170,4 +176,64 @@ fn a_call_without_space_for_the_callee() {
     if let Verdict::Proven { assumptions, .. } = &v {
         assert!(assumptions.contains(&Assumption::DeadStack), "{assumptions:?}");
     }
+}
+
+/// Compilers save registers in the 32 bytes above the return address. Nobody else has an address that leads there, and
+/// nobody looks at them afterwards.
+#[test]
+fn registers_saved_above_the_return_address() {
+    let a = "bb0:\n mem64[rsp + 8] = rbx\n mem64[rsp + 0x10] = rsi\n rsp = rsp - 8\n mem64[rsp] = rdi\n rsp = rsp - 0x20\n rbx = rcx\n rsi = 0\n rdi = rdx\n goto bb1\nbb1:\n if rsi <u zx64(rdi[3:0]) goto bb2 else bb3\nbb2:\n mem8[rbx + rsi] = mem8[rbx + rsi] ^ 0x5a:8\n rsi = rsi + 1\n goto bb1\nbb3:\n rax = rsi\n rbx = mem64[rsp + 0x30]\n rsi = mem64[rsp + 0x38]\n rsp = rsp + 0x20\n rdi = mem64[rsp]\n rsp = rsp + 8\n RET";
+    let b = "bb0:\n rax = 0\n goto bb1\nbb1:\n if rax <u zx64(rdx[3:0]) goto bb2 else bb3\nbb2:\n mem8[rcx + rax] = mem8[rcx + rax] ^ 0x5a:8\n rax = rax + 1\n goto bb1\nbb3:\n RET";
+    for (a, b) in [(a, b), (b, a)] {
+        let Verdict::Proven { assumptions, .. } = report(a, b, &options()).verdict else { panic!("{a}\n{b}") };
+        assert!(assumptions.contains(&Assumption::PrivateFrame), "{assumptions:?}");
+        let flat = report(a, b, &Options { private_frame: false, ..options() }).verdict;
+        assert!(!flat.proven(), "{flat:?}");
+    }
+    for wrong in [
+        a.replace("rsi = mem64[rsp + 0x38]", "rsi = mem64[rsp + 0x30]"),
+        a.replace("rbx = mem64[rsp + 0x30]\n", ""),
+        a.replace("mem64[rsp + 0x10] = rsi", "mem64[rsp + 0xf] = rsi"),
+        a.replace("mem64[rsp + 0x10] = rsi", "mem64[rsp + 0x10] = rsi\n mem64[rsp + 0x28] = rsi"),
+    ] {
+        refuted(b, &wrong);
+        refuted(a, &wrong);
+    }
+}
+
+/// They stay there while a callee runs, and are not taken for its arguments.
+#[test]
+fn registers_saved_above_the_return_address_of_a_caller() {
+    let above = "bb0:\n mem64[rsp + 8] = rbx\n rsp = rsp - 0x28\n rbx = rcx\n rcx = rdx\n call 0x4000 then bb1\nbb1:\n rax = rax + rbx\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x28\n RET";
+    let below = "bb0:\n rsp = rsp - 0x38\n mem64[rsp + 0x30] = rbx\n rbx = rcx\n rcx = rdx\n call 0x4000 then bb1\nbb1:\n rax = rax + rbx\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x38\n RET";
+    proven(above, above);
+    proven(above, &above.replace("rax + rbx", "rbx + rax"));
+    // Of two callers that may give a fifth argument, only the second has written something where that would be.
+    let Verdict::Proven { assumptions, .. } = report(above, below, &options()).verdict else { panic!("{below}") };
+    assert!(assumptions.contains(&Assumption::DeadStack), "{assumptions:?}");
+    assert!(!report(below, above, &options()).verdict.proven());
+    let o = Options { stack_args: StackArgs::AssumeNone, ..options() };
+    for (a, b) in [(above, below), (below, above)] {
+        assert!(report(a, b, &o).verdict.proven());
+        assert_eq!(report(a, &b.replace("rcx = rdx", "rcx = rdx + 1"), &o).verdict.word(), "refuted");
+        assert!(!report(a, &b.replace("mem64[rsp + 0x30]\n", "mem64[rsp + 0x18]\n"), &o).verdict.proven());
+    }
+}
+
+/// Before a jump to another function the 32 bytes are its own.
+#[test]
+fn a_jump_to_another_function() {
+    let above = "bb0:\n mem64[rsp + 8] = rbx\n rsp = rsp - 0x28\n rbx = rcx\n call 0x4000 then bb1\nbb1:\n rcx = rbx\n rdx = rax\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x28\n t0:64 = mem64[rsp]\n rsp = rsp + 8\n call 0x5000 then bb2\nbb2:\n ret t0:64";
+    let below = "bb0:\n rsp = rsp - 0x38\n mem64[rsp + 0x30] = rbx\n rbx = rcx\n call 0x4000 then bb1\nbb1:\n rcx = rbx\n rdx = rax\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x38\n t0:64 = mem64[rsp]\n rsp = rsp + 8\n call 0x5000 then bb2\nbb2:\n ret t0:64";
+    let o = Options { stack_args: StackArgs::AssumeNone, ..options() };
+    for (a, b) in [(above, below), (below, above), (above, above)] {
+        assert!(report(a, b, &o).verdict.proven());
+        assert_eq!(report(a, &b.replace("rcx = rbx", "rcx = rbx + 1"), &o).verdict.word(), "refuted");
+    }
+    // A fifth argument for it.
+    let fifth = |s: &str| above.replace(" rcx = rbx\n", &format!(" rcx = rbx\n mem64[rsp + 0x50] = {s}\n"));
+    proven(&fifth("rbx"), &fifth("rcx"));
+    let known = Options { callee_args: [(0x5000, 8)].into(), ..options() };
+    assert_eq!(report(&fifth("rbx"), &fifth("rbx + 1"), &known).verdict.word(), "refuted");
+    assert!(!report(&fifth("rbx"), &fifth("rbx + 1"), &options()).verdict.proven());
 }

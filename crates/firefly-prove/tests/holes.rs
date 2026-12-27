@@ -56,7 +56,7 @@ fn a_hole_that_no_run_reaches() {
     let plain = r("bb0:\n rax = rdi + 1\n RET");
     // It was shown that nobody gets there, so nothing has to be assumed.
     assert_eq!(named(&run(&a, &plain, &options()).verdict), Some(false));
-    assert_ne!(named(&run(&plain, &a, &options()).verdict), None);
+    assert_eq!(named(&run(&plain, &a, &options()).verdict), Some(false));
 }
 
 /// Calls before the hole are compared, and the hole is not taken for an end.

@@ -365,6 +365,10 @@ pub struct Call {
     /// Takes for granted that the callee leaves its arguments on the stack as they were. They belong to it, so
     /// otherwise nothing is known of them after the call.
     pub kept: bool,
+    /// The callee may leave something in every byte of the stack below this offset, and in none from it on. Nothing if
+    /// the stack pointer is not at a constant distance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,12 +388,15 @@ pub struct Proof {
     pub ways: Vec<Way>,
     /// Assumed to be in memory whenever it is read.
     pub constants: Vec<Constant>,
+    /// So many bytes of the function's own arguments on the stack belong to its frame.
+    #[serde(default, skip_serializing_if = "none")]
+    pub args: u32,
     /// Bytes of the frame that a side writes at constant distances.
     pub written: [Vec<(i64, u8)>; 2],
-    /// No call at a constant distance leaves the callee a byte of the stack at or above this offset. Nothing if there
-    /// is none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dead: Option<i64>,
+}
+
+pub(crate) fn none(n: &u32) -> bool {
+    *n == 0
 }
 
 /// 128-bit numbers do not survive every JSON reader, so they are written as text.

@@ -16,7 +16,7 @@ use crate::certificate::{self, Certificate, with_open};
 use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
 use crate::guess::{Place, Sample, sort};
-use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, home, targets};
+use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, frame_end, home, targets};
 use crate::proof::{
     Call, Constant, Cover, Cut, Edge, How, Item, Memory, Pointer, Proof, Relation, Side, Site, Value, Way,
 };
@@ -42,6 +42,7 @@ pub fn eyes(original: &Function, o: &Options) -> Eyes {
         outputs: o.outputs.clone(),
         callee_args: o.callee_args.clone(),
         constants: o.constants.clone(),
+        args: cover::own_args(original),
     }
 }
 
@@ -61,6 +62,8 @@ pub struct Search<'a> {
     hopeless: HashMap<String, u64>,
     /// Whether constant memory is used in the next attempts.
     tables: bool,
+    /// How many bytes of its arguments on the stack belong to the function in the next attempts.
+    args: u32,
     /// Inputs whose runs take different ways.
     inputs: Vec<Input>,
     /// Why an input said nothing.
@@ -101,6 +104,15 @@ const VISITS: usize = 64;
 /// Two traces up to their cuts: the nodes, and the states there.
 type Trace = Vec<(usize, State)>;
 
+/// Why nothing was found when the time is over.
+fn late(last: &str) -> String {
+    if last.is_empty() || last.starts_with("out of time") {
+        "out of time".into()
+    } else {
+        format!("out of time; last: {last}")
+    }
+}
+
 impl<'a> Search<'a> {
     pub fn new(f: [&'a Function; 2], o: &'a Options) -> Search<'a> {
         Search {
@@ -115,6 +127,7 @@ impl<'a> Search<'a> {
             settled: HashSet::new(),
             hopeless: HashMap::new(),
             tables: true,
+            args: 0,
             inputs: vec![],
             witness: None,
         }
@@ -258,9 +271,11 @@ impl<'a> Search<'a> {
             if !self.alive()? || (blocks > BLOCKS && n >= 64) {
                 break;
             }
-            let mut input = concrete::input(self.o.seed, n.into(), &words, self.o.aligned_stack);
+            let args = frame_end(self.eyes.abi, 0)..frame_end(self.eyes.abi, self.eyes.args);
+            let mut input = concrete::input(self.o.seed, n.into(), &words, self.o.aligned_stack, args);
             input.constants.clone_from(&self.o.constants);
             input.callee_args.clone_from(&self.o.callee_args);
+            input.args = self.eyes.args;
             let same = match self.look(&input) {
                 Look::Differ(c) => return Ok(Some(*c)),
                 Look::Skipped => continue,
@@ -319,6 +334,7 @@ impl<'a> Search<'a> {
         };
         let mut s = Search::new([&a, &b], self.o);
         s.real = self.real;
+        s.eyes.clone_from(&self.eyes);
         s.clock = self.clock;
         for i in &self.inputs {
             let mut input = i.clone();
@@ -378,7 +394,26 @@ impl<'a> Search<'a> {
         blocks.into_iter().filter_map(name).collect()
     }
 
+    /// First without any claim about the arguments that the function has got on the stack. If that fails, they belong to
+    /// the function, provided that this can make a difference: somebody writes to them, or could.
     fn prove(&mut self) -> Result<Verdict, Error> {
+        self.args = 0;
+        let own = self.eyes.args;
+        if own == 0 || !self.f.iter().any(|f| cover::writes(f)) {
+            return self.prove_with_args();
+        }
+        let whole = self.clock;
+        self.clock = Clock::new(u64::try_from(whole.left().as_millis()).unwrap_or(u64::MAX) / 2);
+        let v = self.prove_with_args()?;
+        self.clock = whole;
+        if !matches!(v, Verdict::Unknown { .. }) {
+            return Ok(v);
+        }
+        self.args = own;
+        self.prove_with_args()
+    }
+
+    fn prove_with_args(&mut self) -> Result<Verdict, Error> {
         // Tables make questions large. Where they decide what is executed, nothing goes without them; elsewhere it
         // is mostly enough that both sides read the same places.
         let decides = |f: &Function| f.blocks.iter().any(|b| matches!(b.term, Some(firefly_ir::Term::Switch(..))));
@@ -400,7 +435,7 @@ impl<'a> Search<'a> {
     }
 
     fn prove_once(&mut self) -> Result<Verdict, Error> {
-        let (Some(a), Some(b)) = (cover::facts(self.f[0]), cover::facts(self.f[1])) else {
+        let (Some(a), Some(b)) = (cover::facts(self.f[0], self.args), cover::facts(self.f[1], self.args)) else {
             return Ok(Verdict::Unknown { why: "the functions are too large".into() });
         };
         let facts = [a, b];
@@ -421,7 +456,7 @@ impl<'a> Search<'a> {
         let mut why = String::new();
         'plans: for covers in &plans {
             if !self.alive()? {
-                why = format!("out of time; last: {why}");
+                why = late(&why);
                 break;
             }
             let meetings = match self.align(covers, &facts) {
@@ -452,7 +487,7 @@ impl<'a> Search<'a> {
                     first = false;
                 }
                 if self.clock.over() {
-                    why = format!("out of time; last: {why}");
+                    why = late(&why);
                     break 'plans;
                 }
             }
@@ -770,7 +805,7 @@ impl<'a> Search<'a> {
             keep,
             havoc: self.undefined(covers, facts),
             written: [0, 1].map(|s: usize| facts[s].written.clone()),
-            dead: None,
+            args: self.args,
             ways: BTreeMap::new(),
             constants: if self.tables { self.constants() } else { vec![] },
             states: vec![vec![]],
@@ -810,15 +845,18 @@ impl<'a> Search<'a> {
     /// How a call is treated. The second part says that the candidate reads something after it where the arguments of
     /// the callee could be, and the original does not. This is no place to keep a value.
     fn call(&self, covers: &[Cover; 2], facts: &[Facts; 2], at: [usize; 2], keep: bool) -> (Call, bool) {
-        let mut c = Call { at, args: self.known_args(covers, at), kept: false };
+        let rsp = [0, 1].map(|s: usize| facts[s].rsp[covers[s].nodes[at[s]].block]);
+        let dead = rsp.iter().flatten().map(|o| o.saturating_add(home(self.f[0].abi))).max();
+        let mut c = Call { at, args: self.known_args(covers, at), kept: false, dead };
         // The bytes that are read after the call, by their distance from the first argument.
         let read = |s: usize| -> Option<BTreeSet<i64>> {
             let b = covers[s].nodes[at[s]].block;
-            let first = facts[s].rsp[b]?.saturating_add(home(self.f[s].abi));
+            let first = rsp[s]?.saturating_add(home(self.f[s].abi));
             let next = self.f[s].blocks[b].term.as_ref()?.targets();
             let slot = |i: &Item| match i {
-                Item::Slot(off, n) => Some((off - first..).take(usize::from(*n))),
-                Item::Loc(_) | Item::At(..) => None,
+                // What is at the return address or above it is no argument while the function has a frame.
+                Item::Slot(off, n) if *off < 0 || rsp[s] > Some(0) => Some((off - first..).take(usize::from(*n))),
+                Item::Slot(..) | Item::Loc(_) | Item::At(..) => None,
             };
             let all = next.iter().flat_map(|t| &facts[s].read[*t]).filter_map(slot).flatten();
             Some(all.filter(|k| *k >= 0).collect())
@@ -864,7 +902,8 @@ impl<'a> Search<'a> {
             // What is known of the frame is the same for all, and where more is claimed than before, all that leads there
             // has to be looked at again.
             let far = proof.cuts.iter().map(|c| c.relation.far.len()).collect::<Vec<_>>();
-            let claims = (proof.written.clone(), proof.dead, far);
+            let dead = proof.calls.iter().map(|c| c.dead).collect::<Vec<_>>();
+            let claims = (proof.written.clone(), dead, far);
             if frame.as_ref() != Some(&claims) {
                 done = Default::default();
                 frame = Some(claims);
@@ -895,8 +934,8 @@ impl<'a> Search<'a> {
                         changed = true;
                         break;
                     }
-                    Err(Refusal::Dead(off)) => {
-                        w.dead = w.dead.max(Some(off));
+                    Err(Refusal::Dead(call, off)) => {
+                        w.calls[call].dead = w.calls[call].dead.max(Some(off));
                         changed = true;
                         break;
                     }
@@ -1204,6 +1243,7 @@ impl<'a> Search<'a> {
                 regs: inputs.iter().map(|(l, t)| concrete::Val { loc: *l, value: value(*t) }).collect(),
                 constants: self.o.constants.clone(),
                 callee_args: self.o.callee_args.clone(),
+                args: self.eyes.args,
                 memory: memory.iter().map(|(a, b)| (*a, *b)).collect(),
                 fill: seed,
                 seed,
@@ -1477,7 +1517,8 @@ struct Work<'a> {
     keep: bool,
     havoc: Vec<(Site, Site)>,
     written: [Vec<(i64, u8)>; 2],
-    dead: Option<i64>,
+    /// See [`Proof::args`].
+    args: u32,
     /// How each question was answered, if not in the plain way.
     ways: BTreeMap<(usize, usize, Option<usize>), How>,
     constants: Vec<Constant>,
@@ -1670,8 +1711,8 @@ impl Work<'_> {
             outputs,
             constants: self.constants.clone(),
             ways: vec![],
+            args: self.args,
             written: self.written.clone(),
-            dead: self.dead,
         }
     }
 
