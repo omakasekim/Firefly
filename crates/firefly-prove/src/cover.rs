@@ -4,11 +4,13 @@
 //! All of this only guesses. A cover that is wrong gives a proof that fails.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
 
 use firefly_ir::{BinOp, Expr, Flag, Function, Loc, RSP, Stmt, Term, eval, mask};
 
 use crate::kernel::{MOST_ARGS, arguments, frame_end, home, kept, locs, preserved, targets};
 use crate::proof::{Case, Cover, Edge, Item, Node, STACK};
+use crate::solver::Clock;
 
 /// A value may be one of so many numbers.
 const NUMBERS: usize = 64;
@@ -17,14 +19,14 @@ const NUMBERS: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Known {
     /// One of these numbers.
-    Num(BTreeSet<u128>),
+    Num(Rc<BTreeSet<u128>>),
     /// The stack pointer at the entry plus this.
     Sp(i64),
     Any,
 }
 
 fn one(v: u128) -> Known {
-    Known::Num(BTreeSet::from([v]))
+    Known::Num(Rc::new(BTreeSet::from([v])))
 }
 
 fn numbers(it: impl Iterator<Item = u128>) -> Known {
@@ -35,36 +37,39 @@ fn numbers(it: impl Iterator<Item = u128>) -> Known {
             return Known::Any;
         }
     }
-    Known::Num(s)
+    Known::Num(Rc::new(s))
 }
 
-/// What is known at a point. What is missing is not known.
+/// A value of the frame that a byte is a part of, and which byte of how many.
+type Byte = (Known, u8, u8);
+
+/// What is known at a point. What is missing is not known. There are many of these with little difference between them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Env {
-    locs: BTreeMap<Loc, Known>,
-    /// For each byte of the frame the value that it is a part of, and which byte of how many.
-    slots: BTreeMap<i64, (Known, u8, u8)>,
+    locs: Rc<BTreeMap<Loc, Known>>,
+    /// By the distance from the stack pointer at the entry.
+    slots: Rc<BTreeMap<i64, Byte>>,
     /// A callee may have the address of something in the frame.
     open: bool,
 }
 
 impl Env {
     fn entry(f: &Function, open: bool) -> Env {
-        let mut e = Env { open, ..Env::default() };
-        e.locs.insert(Loc::Reg(RSP), Known::Sp(0));
-        for l in locs(f) {
-            if matches!(l, Loc::Tmp(..)) {
-                e.locs.insert(l, one(0));
-            }
-        }
-        e
+        let temporaries = locs(f).into_iter().filter(|l| matches!(l, Loc::Tmp(..))).map(|l| (l, one(0)));
+        let locs = temporaries.chain([(Loc::Reg(RSP), Known::Sp(0))]).collect();
+        Env { locs: Rc::new(locs), slots: Rc::default(), open }
     }
 
     fn set(&mut self, l: Loc, v: Known) {
-        if v == Known::Any {
-            self.locs.remove(&l);
-        } else {
-            self.locs.insert(l, v);
+        // A map that others have too is copied only if something changes.
+        let old = self.locs.get(&l).unwrap_or(&Known::Any);
+        if *old != v {
+            let locs = Rc::make_mut(&mut self.locs);
+            if v == Known::Any {
+                locs.remove(&l)
+            } else {
+                locs.insert(l, v)
+            };
         }
     }
 
@@ -74,7 +79,7 @@ impl Env {
         match v {
             _ if !all || n > len => Known::Any,
             v if n == len => v,
-            Known::Num(s) => numbers(s.into_iter().map(|v| v & mask(n * 8))),
+            Known::Num(s) => numbers(s.iter().map(|v| v & mask(n * 8))),
             _ => Known::Any,
         }
     }
@@ -83,9 +88,11 @@ impl Env {
         for k in 0..n {
             let at = off + i64::from(k);
             if v == Known::Any {
-                self.slots.remove(&at);
-            } else {
-                self.slots.insert(at, (v.clone(), k, n));
+                if self.slots.contains_key(&at) {
+                    Rc::make_mut(&mut self.slots).remove(&at);
+                }
+            } else if self.slots.get(&at).is_none_or(|b| (&b.0, b.1, b.2) != (&v, k, n)) {
+                Rc::make_mut(&mut self.slots).insert(at, (v.clone(), k, n));
             }
         }
     }
@@ -108,27 +115,51 @@ impl Env {
 
     /// Takes in what is known on another way here. Returns whether something was lost.
     fn join(&mut self, o: &Env) -> bool {
-        let mut changed = false;
-        let mut both = |a: &Known, b: Option<&Known>| -> Option<Known> {
-            let new = match (a, b) {
-                (a, Some(b)) if a == b => return Some(a.clone()),
-                (Known::Num(a), Some(Known::Num(b))) => numbers(a.union(b).copied()),
-                _ => Known::Any,
-            };
-            changed |= new != *a;
-            (new != Known::Any).then_some(new)
+        // All bytes of a value have the same two sets.
+        let mut last: Option<(Known, Known, Known)> = None;
+        let mut both = |a: &Known, b: Option<&Known>| -> Known {
+            let (Known::Num(x), Some(b @ Known::Num(y))) = (a, b) else { return Known::Any };
+            if let Some((p, q, new)) = &last
+                && (p, q) == (a, b)
+            {
+                return new.clone();
+            }
+            let new = if y.is_subset(x) { a.clone() } else { numbers(x.union(y).copied()) };
+            last = Some((a.clone(), b.clone(), new.clone()));
+            new
         };
-        let locs = self.locs.iter().filter_map(|(l, v)| Some((*l, both(v, o.locs.get(l))?))).collect();
-        let slots = self
-            .slots
-            .iter()
-            .filter_map(|(k, (v, i, n))| {
-                let other = o.slots.get(k).filter(|s| (s.1, s.2) == (*i, *n)).map(|s| &s.0);
-                Some((*k, (both(v, other)?, *i, *n)))
-            })
-            .collect();
-        self.locs = locs;
-        self.slots = slots;
+        let mut changed = false;
+        if !Rc::ptr_eq(&self.locs, &o.locs) {
+            let new = |(l, v): (&Loc, &Known)| {
+                let other = o.locs.get(l);
+                (other != Some(v)).then(|| (*l, both(v, other))).filter(|x| x.1 != *v)
+            };
+            let new: Vec<(Loc, Known)> = self.locs.iter().filter_map(new).collect();
+            changed |= !new.is_empty();
+            new.into_iter().for_each(|(l, v)| self.set(l, v));
+        }
+        if !Rc::ptr_eq(&self.slots, &o.slots) {
+            let new = |(at, b): (&i64, &Byte)| {
+                let other = o.slots.get(at);
+                if other == Some(b) {
+                    return None;
+                }
+                let same = other.filter(|s| (s.1, s.2) == (b.1, b.2)).map(|s| &s.0);
+                Some((*at, both(&b.0, same))).filter(|x| x.1 != b.0)
+            };
+            let new: Vec<(i64, Known)> = self.slots.iter().filter_map(new).collect();
+            if !new.is_empty() {
+                changed = true;
+                let slots = Rc::make_mut(&mut self.slots);
+                for (at, v) in new {
+                    if v == Known::Any {
+                        slots.remove(&at);
+                    } else if let Some(b) = slots.get_mut(&at) {
+                        b.0 = v;
+                    }
+                }
+            }
+        }
         changed
     }
 
@@ -142,7 +173,7 @@ impl Env {
                 _ => Known::Any,
             },
             Expr::Un(op, a) => match self.eval(a) {
-                Known::Num(s) => numbers(s.into_iter().map(|v| eval::un(*op, wide(a), v))),
+                Known::Num(s) => numbers(s.iter().map(|v| eval::un(*op, wide(a), *v))),
                 _ => Known::Any,
             },
             Expr::Bin(op, a, b) => {
@@ -191,11 +222,11 @@ impl Env {
                 _ => Known::Any,
             },
             Expr::Sext(w, a) => match self.eval(a) {
-                Known::Num(s) => numbers(s.into_iter().map(|v| eval::signed(wide(a), v) as u128 & mask(*w))),
+                Known::Num(s) => numbers(s.iter().map(|v| eval::signed(wide(a), *v) as u128 & mask(*w))),
                 _ => Known::Any,
             },
             Expr::Extract(hi, lo, a) => match self.eval(a) {
-                Known::Num(s) => numbers(s.into_iter().map(|v| v >> lo & mask(hi - lo + 1))),
+                Known::Num(s) => numbers(s.iter().map(|v| v >> lo & mask(hi - lo + 1))),
                 _ => Known::Any,
             },
             Expr::Concat(a, b) => match (self.eval(a), self.eval(b)) {
@@ -226,12 +257,11 @@ impl Env {
 
     fn call(&mut self, f: &Function) {
         let rsp = self.item(Item::Loc(Loc::Reg(RSP)));
-        self.locs.retain(|l, _| kept(f.abi, *l) || matches!(l, Loc::Tmp(..)));
-        if let Known::Sp(rsp) = rsp {
-            self.slots.retain(|k, _| *k >= rsp.saturating_add(home(f.abi)));
-        }
+        Rc::make_mut(&mut self.locs).retain(|l, _| kept(f.abi, *l) || matches!(l, Loc::Tmp(..)));
         if self.open {
-            self.slots.clear();
+            self.slots = Rc::default();
+        } else if let Known::Sp(rsp) = rsp {
+            Rc::make_mut(&mut self.slots).retain(|k, _| *k >= rsp.saturating_add(home(f.abi)));
         }
     }
 
@@ -246,7 +276,7 @@ impl Env {
             Term::Switch(e, cases, _) => match self.eval(e) {
                 Known::Num(s) => {
                     let of = |v: u128| cases.iter().position(|c| u128::from(c.0) == v).unwrap_or(cases.len());
-                    s.into_iter().map(of).collect::<BTreeSet<_>>().into_iter().collect()
+                    s.iter().map(|v| of(*v)).collect::<BTreeSet<_>>().into_iter().collect()
                 }
                 _ => (0..=cases.len()).collect(),
             },
@@ -260,8 +290,6 @@ type Values = Vec<Option<u128>>;
 /// The item by which the ways part, and for each of its values the key.
 type Split = (Option<Item>, Vec<(Option<u128>, Values)>);
 
-/// A cover whose nodes are told apart by the values of `keys`, with what is known at each node. `None` if it would
-/// have more than `limit` nodes.
 /// How a node is reached.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum From {
@@ -270,7 +298,23 @@ enum From {
     Jump,
 }
 
-fn explore(f: &Function, keys: &[Item], limit: usize, open: bool) -> Option<(Cover, Vec<Env>)> {
+/// How much work may still go into covers.
+struct Budget {
+    steps: usize,
+    until: Clock,
+}
+
+impl Budget {
+    fn step(&mut self) -> Option<()> {
+        self.steps = self.steps.checked_sub(1)?;
+        // To ask for the time costs more than a small step.
+        (!self.steps.is_multiple_of(64) || !self.until.over()).then_some(())
+    }
+}
+
+/// A cover whose nodes are told apart by the values of `keys`, with what is known at each node. `None` if it would
+/// have more than `limit` nodes, or if it is too much work.
+fn explore(f: &Function, keys: &[Item], limit: usize, open: bool, budget: &mut Budget) -> Option<(Cover, Vec<Env>)> {
     // What comes after a call has a node of its own, as the sides meet there. A block that is also reached in another
     // way would have to be a meeting point then too.
     type Key = (From, usize, Values);
@@ -280,7 +324,6 @@ fn explore(f: &Function, keys: &[Item], limit: usize, open: bool) -> Option<(Cov
     ids.insert(start.clone(), 0);
     nodes.push((start, Env::entry(f, open)));
     let mut todo = VecDeque::from([0]);
-    let mut steps = 0;
     // Where a way out of a node goes: the choices of one item, or a single one.
     let split = |env: &Env| -> Split {
         let vals: Vec<Known> = keys.iter().map(|k| env.item(*k)).collect();
@@ -310,10 +353,7 @@ fn explore(f: &Function, keys: &[Item], limit: usize, open: bool) -> Option<(Cov
     };
     let from = |term: &Term| if matches!(term, Term::Call(..)) { From::Call } else { From::Jump };
     while let Some(n) = todo.pop_front() {
-        steps += 1;
-        if steps > limit * 64 {
-            return None;
-        }
+        budget.step()?;
         let ((_, b, _), env) = &nodes[n];
         let b = *b;
         let mut env = after(b, env);
@@ -534,15 +574,23 @@ pub struct Facts {
 const NODES: usize = 3000;
 /// So many nodes for a cover that tells more apart. A counter without a small bound soon needs more.
 const COPIES: usize = 1000;
+/// So many steps may be taken for the covers that are not plain, for all of them together.
+const STEPS: usize = 40_000;
 
 fn limit(f: &Function) -> usize {
     NODES.max(f.blocks.len() * 2 + 2)
 }
 
+/// The cover in which every block is one node, or few, and what is known at each of them.
+fn plain(f: &Function, open: bool, until: Clock) -> Option<(Cover, Vec<Env>)> {
+    let limit = limit(f);
+    explore(f, &[], limit, open, &mut Budget { steps: limit * 64, until })
+}
+
 /// How many bytes of arguments a function finds on the stack, as far as it says so itself: it reads or writes them at a
 /// constant distance.
-pub fn own_args(f: &Function) -> u32 {
-    let Some((plain, envs)) = explore(f, &[], limit(f), false) else { return 0 };
+pub fn own_args(f: &Function, until: Clock) -> u32 {
+    let Some((plain, envs)) = plain(f, false, until) else { return 0 };
     let from = frame_end(f.abi, 0);
     let last = ranges(f, &plain, &envs).0.iter().map(|(off, n)| off.saturating_add((*n).into())).max();
     let n = u32::try_from(last.unwrap_or(from).saturating_sub(from).max(0)).unwrap_or(u32::MAX);
@@ -550,8 +598,8 @@ pub fn own_args(f: &Function) -> u32 {
 }
 
 /// Whether a function calls another, or writes anywhere but to its frame without arguments.
-pub fn writes(f: &Function) -> bool {
-    let Some((plain, envs)) = explore(f, &[], limit(f), false) else { return true };
+pub fn writes(f: &Function, until: Clock) -> bool {
+    let Some((plain, envs)) = plain(f, false, until) else { return true };
     let own = -(STACK as i64)..frame_end(f.abi, 0);
     plain.nodes.iter().zip(&envs).any(|(node, env)| {
         let b = &f.blocks[node.block];
@@ -569,13 +617,18 @@ pub fn writes(f: &Function) -> bool {
 }
 
 /// `args` is how many bytes of arguments on the stack belong to the frame.
-pub fn facts(f: &Function, args: u32) -> Option<Facts> {
-    let (limit, end) = (limit(f), frame_end(f.abi, args));
-    let (mut plain, mut envs) = explore(f, &[], limit, false)?;
-    let open = gives_away(f, &plain, &envs, end);
+///
+/// Covers that are not plain are left out where the time in `finer` is over, and there is nothing at all if that in
+/// `until` is.
+pub fn facts(f: &Function, args: u32, until: Clock, finer: Clock) -> Option<Facts> {
+    let end = frame_end(f.abi, args);
+    let (mut simple, mut envs) = plain(f, false, until)?;
+    let open = gives_away(f, &simple, &envs, end);
     if open {
-        (plain, envs) = explore(f, &[], limit, true)?;
+        (simple, envs) = plain(f, true, until)?;
     }
+    let plain = simple;
+    let mut budget = Budget { steps: STEPS, until: finer };
     let next = successors(&plain);
     let (inside, _) = cyclic(&next, &BTreeSet::new());
     let mut before: Vec<Vec<usize>> = vec![vec![]; next.len()];
@@ -645,18 +698,18 @@ pub fn facts(f: &Function, args: u32) -> Option<Facts> {
         }
     }
     deciding.retain(|i| i.width() > 1);
-    let mut finer: Vec<Cover> = vec![];
+    let mut covers: Vec<Cover> = vec![];
     let single = deciding.clone();
     for keys in [state, deciding] {
         let keys: Vec<Item> = keys.into_iter().collect();
         if keys.is_empty() || keys.len() > 24 {
             continue;
         }
-        if let Some((c, _)) = explore(f, &keys, COPIES, open)
+        if let Some((c, _)) = explore(f, &keys, COPIES, open, &mut budget)
             && c != plain
-            && !finer.contains(&c)
+            && !covers.contains(&c)
         {
-            finer.push(c);
+            covers.push(c);
         }
     }
     // A counter with a bound next to one without: only the first can be told apart.
@@ -664,14 +717,14 @@ pub fn facts(f: &Function, args: u32) -> Option<Facts> {
     let mut best: Option<Cover> = None;
     for i in single.into_iter().take(24) {
         keys.push(i);
-        match explore(f, &keys, COPIES, open) {
+        match explore(f, &keys, COPIES, open, &mut budget) {
             Some((c, _)) if c != plain => best = Some(c),
             _ => {
                 keys.pop();
             }
         }
     }
-    finer.extend(best.filter(|c| !finer.contains(c)));
+    covers.extend(best.filter(|c| !covers.contains(c)));
     let (live, written, pieces) = liveness(f, &plain, &envs, end, true);
     let (read, ..) = liveness(f, &plain, &envs, end, false);
     let mut ends: Vec<BTreeSet<Option<i64>>> = vec![BTreeSet::new(); f.blocks.len()];
@@ -683,7 +736,20 @@ pub fn facts(f: &Function, args: u32) -> Option<Facts> {
     }
     let rsp = ends.iter().map(|e| if e.len() == 1 { e.first().copied().flatten() } else { None }).collect();
     let loads = loads(f);
-    Some(Facts { plain, finer, live, read, rsp, written, pieces, compared, numbers, loads, exprs: exprs(f), open })
+    Some(Facts {
+        plain,
+        finer: covers,
+        live,
+        read,
+        rsp,
+        written,
+        pieces,
+        compared,
+        numbers,
+        loads,
+        exprs: exprs(f),
+        open,
+    })
 }
 
 fn gives_away(f: &Function, plain: &Cover, envs: &[Env], end: i64) -> bool {
@@ -855,20 +921,25 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env], end: i64, given: bool) ->
     if let Some(e) = envs.first() {
         env_of.entry(0).or_insert_with(|| e.clone());
     }
+    // What is known before each statement, and at the end of the block.
+    let of = |(b, env): (usize, Env)| {
+        let mut all = vec![env];
+        for s in &f.blocks[b].stmts {
+            let mut env = all[all.len() - 1].clone();
+            env.step(s);
+            all.push(env);
+        }
+        (b, all)
+    };
+    let env_of: HashMap<usize, Vec<Env>> = env_of.into_iter().map(of).collect();
     let mut changed = true;
     let mut rounds = 0;
     while changed && rounds < 200 {
         changed = false;
         rounds += 1;
         for b in (0..f.blocks.len()).rev() {
-            let Some(env) = env_of.get(&b) else { continue };
+            let Some((env, before)) = env_of.get(&b).and_then(|e| e.split_last()) else { continue };
             let block = &f.blocks[b];
-            let mut env = (*env).clone();
-            let mut before = vec![];
-            for s in &block.stmts {
-                before.push(env.clone());
-                env.step(s);
-            }
             let Some(term) = &block.term else { continue };
             let mut out: BTreeSet<Item> = term.targets().iter().flat_map(|t| live[*t].iter().copied()).collect();
             let add = |out: &mut BTreeSet<Item>, i: Item| match i {
@@ -911,9 +982,9 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env], end: i64, given: bool) ->
                 _ => {}
             }
             if let Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e) = term {
-                uses(e, &env, &mut |i| add(&mut out, i));
+                uses(e, env, &mut |i| add(&mut out, i));
             }
-            for (s, env) in block.stmts.iter().zip(&before).rev() {
+            for (s, env) in block.stmts.iter().zip(before).rev() {
                 match s {
                     Stmt::Set(l, e) => {
                         out.remove(&Item::Loc(*l));

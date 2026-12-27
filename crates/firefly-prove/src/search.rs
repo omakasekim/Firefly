@@ -6,6 +6,7 @@
 //! more, by the kernel alone, and every one has to be answered with "impossible".
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use firefly_ir::interp::{State, mix};
@@ -42,7 +43,7 @@ pub fn eyes(original: &Function, o: &Options) -> Eyes {
         outputs: o.outputs.clone(),
         callee_args: o.callee_args.clone(),
         constants: o.constants.clone(),
-        args: cover::own_args(original),
+        args: cover::own_args(original, Clock::new(o.total_ms)),
     }
 }
 
@@ -64,6 +65,8 @@ pub struct Search<'a> {
     tables: bool,
     /// How many bytes of its arguments on the stack belong to the function in the next attempts.
     args: u32,
+    /// What was found out about the functions, by the number of these bytes.
+    known: BTreeMap<u32, Rc<[Facts; 2]>>,
     /// Inputs whose runs take different ways.
     inputs: Vec<Input>,
     /// Why an input said nothing.
@@ -128,6 +131,7 @@ impl<'a> Search<'a> {
             hopeless: HashMap::new(),
             tables: true,
             args: 0,
+            known: BTreeMap::new(),
             inputs: vec![],
             witness: None,
         }
@@ -399,7 +403,7 @@ impl<'a> Search<'a> {
     fn prove(&mut self) -> Result<Verdict, Error> {
         self.args = 0;
         let own = self.eyes.args;
-        if own == 0 || !self.f.iter().any(|f| cover::writes(f)) {
+        if own == 0 || !self.f.iter().any(|f| cover::writes(f, self.clock)) {
             return self.prove_with_args();
         }
         let whole = self.clock;
@@ -434,11 +438,24 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// What matters where in the functions. This takes a while for large ones, and it does not change.
+    fn facts(&mut self) -> Option<Rc<[Facts; 2]>> {
+        if let Some(f) = self.known.get(&self.args) {
+            return Some(f.clone());
+        }
+        let finer = Clock::new(u64::try_from(self.clock.left().as_millis()).unwrap_or(u64::MAX) / 5);
+        let of = |f| cover::facts(f, self.args, self.clock, finer);
+        let facts = Rc::new([of(self.f[0])?, of(self.f[1])?]);
+        self.known.insert(self.args, facts.clone());
+        Some(facts)
+    }
+
     fn prove_once(&mut self) -> Result<Verdict, Error> {
-        let (Some(a), Some(b)) = (cover::facts(self.f[0], self.args), cover::facts(self.f[1], self.args)) else {
-            return Ok(Verdict::Unknown { why: "the functions are too large".into() });
+        let Some(facts) = self.facts() else {
+            let why = if self.clock.over() { "out of time" } else { "the functions are too large" };
+            return Ok(Verdict::Unknown { why: why.into() });
         };
-        let facts = [a, b];
+        let facts: &[Facts; 2] = &facts;
         // The simplest pairs of covers first.
         let all = |f: &Facts| std::iter::once(&f.plain).chain(&f.finer).cloned().collect::<Vec<_>>();
         let (of0, of1) = (all(&facts[0]), all(&facts[1]));
@@ -459,7 +476,7 @@ impl<'a> Search<'a> {
                 why = late(&why);
                 break;
             }
-            let meetings = match self.align(covers, &facts) {
+            let meetings = match self.align(covers, facts) {
                 Ok(m) => m,
                 Err(e) => {
                     if why.is_empty() {
@@ -471,7 +488,7 @@ impl<'a> Search<'a> {
             for meeting in &meetings {
                 let mut first = true;
                 for memory in models.iter().copied() {
-                    match self.attempt(&facts, covers, meeting, memory)? {
+                    match self.attempt(facts, covers, meeting, memory)? {
                         Attempt::Proven(v) => return Ok(v),
                         Attempt::Refuted(c) => return Ok(Verdict::Refuted(c)),
                         Attempt::Frame(w) => {
