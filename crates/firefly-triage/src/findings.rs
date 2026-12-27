@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use firefly_lift::{Format, Image};
 
 use crate::code::{Code, Odd};
+use crate::signature::Signature;
 use crate::{Encoding, Finding, IocKind, Triage};
 
 /// Functions of the system that belong together. One of them is ordinary; `need` of them are a sign.
@@ -182,30 +183,37 @@ fn list<T: ToString>(items: impl Iterator<Item = T>) -> String {
     if more == 0 { text } else { format!("{text} and {more} more") }
 }
 
-pub(crate) fn collect(image: Option<&Image>, code: &Code, t: &mut Triage) {
+pub(crate) fn collect(image: Option<&Image>, code: &Code, signature: &Signature, t: &mut Triage) {
     let mut out: Vec<Finding> = Vec::new();
-    abilities(t, &mut out);
-    hidden(t, &mut out);
-    instructions(image, code, &mut out);
-    if let Some(y) = &t.yara {
-        for m in &y.matches {
-            let about = m.meta.iter().find(|m| m.0 == "description").map(|m| format!(": {}", m.1));
-            out.push(Finding {
-                title: format!("YARA rule {}", m.rule),
-                detail: format!("{} places{}", m.places.len(), about.unwrap_or_default()),
-                addr: None,
-                offset: m.places.first().map(|p| p.1),
-                weight: 80,
-                sure: true,
-                technique: None,
-            });
-        }
+    abilities(t, signature, &mut out);
+    // What is in the signature is not listed together with the rest, where nobody would see that it is there.
+    for signed in [false, true] {
+        hidden(t, |offset| signature.has(offset) == signed, &mut out);
     }
+    instructions(image, code, &mut out);
     t.findings.append(&mut out);
 }
 
+/// Rules that matched. Each can have places in the signature and others.
+pub(crate) fn rules(signature: &Signature, t: &mut Triage) {
+    for m in t.yara.iter().flat_map(|y| &y.matches) {
+        let about = m.meta.iter().find(|m| m.0 == "description").map(|m| format!(": {}", m.1));
+        let signed = m.places.iter().filter(|p| signature.has(p.1)).count();
+        let signed = if signed == 0 { String::new() } else { format!(", {signed} of them in the code signature") };
+        t.findings.push(Finding {
+            title: format!("YARA rule {}", m.rule),
+            detail: format!("{} places{signed}{}", m.places.len(), about.unwrap_or_default()),
+            addr: None,
+            offset: m.places.first().map(|p| p.1),
+            weight: 80,
+            sure: true,
+            technique: None,
+        });
+    }
+}
+
 /// Where each function of the system was named, and how.
-fn abilities(t: &Triage, out: &mut Vec<Finding>) {
+fn abilities(t: &Triage, signature: &Signature, out: &mut Vec<Finding>) {
     let mut named: BTreeMap<&str, (u8, &'static str, Option<u64>)> = BTreeMap::new();
     let mut add = |name, rank, how, addr| {
         let e = named.entry(name).or_insert((rank, how, addr));
@@ -217,11 +225,13 @@ fn abilities(t: &Triage, out: &mut Vec<Finding>) {
         add(stem(i.name.trim_start_matches('_')), 0, "imported", None);
     }
     for h in t.api_hashes.iter().filter(|h| h.sure) {
-        add(stem(h.name.rsplit('!').next().unwrap_or(&h.name)), 1, "by hash", h.addr);
+        let how = if signature.has(h.offset) { "by hash in the code signature" } else { "by hash" };
+        add(stem(h.name.rsplit('!').next().unwrap_or(&h.name)), 1, how, h.addr);
     }
     for s in &t.strings {
         if s.text.len() < 40 && s.text.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            add(stem(&s.text), 2, "by name", s.addr);
+            let how = if signature.has(s.offset) { "by name in the code signature" } else { "by name" };
+            add(stem(&s.text), 2, how, s.addr);
         }
     }
     for a in &ABILITIES {
@@ -245,13 +255,14 @@ fn abilities(t: &Triage, out: &mut Vec<Finding>) {
     }
 }
 
-fn hidden(t: &Triage, out: &mut Vec<Finding>) {
+/// What was found in the bytes, of those places that count `here`.
+fn hidden(t: &Triage, here: impl Fn(u64) -> bool, out: &mut Vec<Finding>) {
     let mut push = |title: &str, detail, addr, offset, weight, technique: Option<&str>| {
         let (title, technique) = (title.to_string(), technique.map(Into::into));
         out.push(Finding { title, detail, addr, offset, weight, sure: false, technique });
     };
     let plain = |e: Encoding| matches!(e, Encoding::Ascii | Encoding::Utf8 | Encoding::Utf16);
-    let coded: Vec<_> = t.strings.iter().filter(|s| !plain(s.encoding)).collect();
+    let coded: Vec<_> = t.strings.iter().filter(|s| here(s.offset) && !plain(s.encoding)).collect();
     let on_stack = |e: Encoding| matches!(e, Encoding::Stack | Encoding::StackUtf16);
     for (stack, title, weight) in [(false, "Encoded strings", 45), (true, "Strings built on the stack", 35)] {
         let of: Vec<_> = coded.iter().filter(|s| on_stack(s.encoding) == stack).collect();
@@ -261,9 +272,9 @@ fn hidden(t: &Triage, out: &mut Vec<Finding>) {
             push(title, detail, first.addr, Some(first.offset), weight, Some("T1027 Obfuscated Files or Information"));
         }
     }
-    if let Some(first) = t.api_hashes.iter().find(|h| h.sure) {
-        let of = t.api_hashes.iter().filter(|h| h.sure);
-        let detail = list(of.map(|h| format!("{} ({}, {:#010x})", h.name, h.algorithm, h.hash)));
+    let hashes: Vec<_> = t.api_hashes.iter().filter(|h| here(h.offset) && h.sure).collect();
+    if let Some(first) = hashes.first() {
+        let detail = list(hashes.iter().map(|h| format!("{} ({}, {:#010x})", h.name, h.algorithm, h.hash)));
         push(
             "Functions looked up by hash",
             detail,
@@ -273,12 +284,14 @@ fn hidden(t: &Triage, out: &mut Vec<Finding>) {
             Some("T1027.007 Dynamic API Resolution"),
         );
     }
-    let net =
-        |i: &&crate::Ioc| !i.common && matches!(i.kind, IocKind::Url | IocKind::Domain | IocKind::Ipv4 | IocKind::Ipv6);
-    if let Some(first) = t.iocs.iter().find(net) {
+    let iocs: Vec<_> = t.iocs.iter().filter(|i| here(i.offset)).collect();
+    let net = |i: &&&crate::Ioc| {
+        !i.common && matches!(i.kind, IocKind::Url | IocKind::Domain | IocKind::Ipv4 | IocKind::Ipv6)
+    };
+    if let Some(first) = iocs.iter().find(net) {
         // The first in the list are the hidden ones.
         let weight = if plain(first.encoding) { 40 } else { 65 };
-        let detail = list(t.iocs.iter().filter(net).map(|i| i.defanged.clone()));
+        let detail = list(iocs.iter().filter(net).map(|i| i.defanged.clone()));
         push("Addresses in the net", detail, first.addr, Some(first.offset), weight, None);
     }
     for (kind, title, weight, technique) in [
@@ -286,13 +299,13 @@ fn hidden(t: &Triage, out: &mut Vec<Finding>) {
         (IocKind::Wallet, "Addresses of cryptocurrencies", 50, None),
         (IocKind::Pipe, "Named pipes", 20, None),
     ] {
-        let of: Vec<_> = t.iocs.iter().filter(|i| i.kind == kind).collect();
+        let of: Vec<_> = iocs.iter().filter(|i| i.kind == kind).collect();
         if let Some(first) = of.first() {
             let detail = list(of.iter().map(|i| i.defanged.clone()));
             push(title, detail, first.addr, Some(first.offset), weight, technique);
         }
     }
-    let start = |i: &&crate::Ioc| {
+    let start = |i: &&&crate::Ioc| {
         let low = i.raw.to_ascii_lowercase();
         i.kind == IocKind::Registry
             && (low.contains("currentversion\\run") || low.contains("\\services\\") || low.contains("winlogon"))
@@ -302,8 +315,8 @@ fn hidden(t: &Triage, out: &mut Vec<Finding>) {
                     || low.contains("launchdaemons")
                     || low.contains("/etc/systemd"))
     };
-    if let Some(first) = t.iocs.iter().find(start) {
-        let detail = list(t.iocs.iter().filter(start).map(|i| i.raw.clone()));
+    if let Some(first) = iocs.iter().find(start) {
+        let detail = list(iocs.iter().filter(start).map(|i| i.raw.clone()));
         push(
             "Places that start programs with the system",
             detail,
@@ -313,8 +326,9 @@ fn hidden(t: &Triage, out: &mut Vec<Finding>) {
             Some("T1547 Boot or Logon Autostart Execution"),
         );
     }
-    let what: BTreeSet<&str> = t.crypto.iter().map(|c| c.algorithm.as_str()).collect();
-    if let Some(first) = t.crypto.first() {
+    let crypto: Vec<_> = t.crypto.iter().filter(|c| here(c.offset)).collect();
+    if let Some(first) = crypto.first() {
+        let what: BTreeSet<&str> = crypto.iter().map(|c| c.algorithm.as_str()).collect();
         push("Constants of ciphers and checks", list(what.iter()), first.addr, Some(first.offset), 15, None);
     }
 }

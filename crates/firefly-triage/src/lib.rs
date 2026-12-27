@@ -21,6 +21,7 @@ mod findings;
 mod header;
 mod ioc;
 mod packer;
+mod signature;
 mod strings;
 mod yara;
 
@@ -246,7 +247,8 @@ pub fn analyse(bytes: &[u8], image: Option<&Image>, options: &Options) -> Triage
     let mut t = Triage { hashes: hashes(bytes), ..Triage::default() };
     t.file.size = bytes.len() as u64;
     let start = image.map_or(0, |i| i.offset);
-    let place = Place { image, start };
+    let data = part(bytes, start, image.map_or(u64::MAX, |i| i.data().len() as u64));
+    let place = Place { image, data, start };
     let mut code = code::Code::default();
     match image {
         Some(i) => {
@@ -280,34 +282,41 @@ pub fn analyse(bytes: &[u8], image: Option<&Image>, options: &Options) -> Triage
             }
         }
     }
-    header::facts(bytes, image, &mut t);
-    strings::collect(bytes, &place, &code, options, &mut t);
-    decode::collect(bytes, &place, &mut t);
-    t.crypto = crypto::find(bytes, &place, &code);
-    t.api_hashes = apihash::find(bytes, &place, &code);
+    let signature = header::facts(bytes, image, &mut t);
+    strings::collect(&place, &code, options, &mut t);
+    decode::collect(&place, &mut t);
+    crypto::collect(&place, &code, &signature, &mut t);
+    apihash::collect(&place, &code, &mut t);
     ioc::collect(&mut t);
     if !options.rules.is_empty() {
         t.yara = Some(yara::scan(bytes, options));
     }
-    packer::look(bytes, image, &mut t);
-    findings::collect(image, &code, &mut t);
+    packer::look(&place, &signature, &mut t);
+    findings::collect(image, &code, &signature, &mut t);
+    signature.report(bytes, &mut t);
+    findings::rules(&signature, &mut t);
     t.findings
         .sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.title.cmp(&b.title)).then(a.offset.cmp(&b.offset)));
     t
 }
 
-/// Translates between offsets in the file and addresses.
+/// What is searched, and where its bytes are.
 struct Place<'a> {
     image: Option<&'a Image>,
-    /// Where the program begins in a file for several processors.
+    /// The program: of a file for several processors only the part that was read, for the others are programs of their
+    /// own, and what is in them says nothing about this one.
+    data: &'a [u8],
+    /// Where `data` begins in the file.
     start: u64,
 }
 
 impl Place<'_> {
-    fn addr(&self, offset: u64) -> Option<u64> {
-        self.image?.addr_of(offset.checked_sub(self.start)?)
+    /// Offset in the file and address of a byte of `data`.
+    fn of(&self, i: usize) -> (u64, Option<u64>) {
+        (self.start + i as u64, self.image.and_then(|m| m.addr_of(i as u64)))
     }
 
+    /// The offset in the file.
     fn offset(&self, addr: u64) -> Option<u64> {
         Some(self.image?.offset_of(addr)? + self.start)
     }

@@ -1,8 +1,11 @@
 //! Signs that the code in the file is not the code that runs.
 
-use firefly_lift::{Arch, Format, Image, Kind};
+use std::collections::BTreeSet;
 
-use crate::{Finding, Triage, part};
+use firefly_lift::{Arch, Format, Kind};
+
+use crate::signature::Signature;
+use crate::{Finding, Place, Triage, part};
 
 /// Beginnings of names of sections; as in most tools, from the packers' own output.
 const SECTIONS: [(&str, &str); 24] = [
@@ -47,9 +50,10 @@ fn sign(title: String, detail: String, offset: Option<u64>, addr: Option<u64>, w
     Finding { title, detail, addr, offset, weight, sure: false, technique }
 }
 
-pub(crate) fn look(bytes: &[u8], image: Option<&Image>, t: &mut Triage) {
+pub(crate) fn look(place: &Place, signature: &Signature, t: &mut Triage) {
     let mut out: Vec<Finding> = Vec::new();
-    let Some(img) = image else {
+    let bytes = place.data;
+    let Some(img) = place.image else {
         if t.file.size >= 4096 && crate::entropy(bytes) > 7.5 {
             let detail = "no known format, and the bytes look random".to_string();
             out.push(sign("Compressed or encrypted data".into(), detail, Some(0), None, 30));
@@ -57,23 +61,25 @@ pub(crate) fn look(bytes: &[u8], image: Option<&Image>, t: &mut Triage) {
         t.findings.append(&mut out);
         return;
     };
-    let mut named: Vec<&str> = Vec::new();
+    // Each once; but what is hidden in the signature is another program than this one.
+    let mut named: BTreeSet<(bool, &str)> = BTreeSet::new();
     for s in &t.sections {
         if let Some((_, who)) = SECTIONS.iter().find(|p| s.name.starts_with(p.0))
-            && !named.contains(who)
+            && named.insert((false, who))
         {
-            named.push(who);
             let detail = format!("the section {} has the name this packer gives", s.name);
             out.push(sign(format!("Packed with {who}"), detail, Some(s.offset), Some(s.addr), 70));
         }
     }
     if img.format != Format::Raw {
         for (mark, who, what) in MARKS {
-            if !named.contains(&who)
-                && let Some(at) = find(bytes, mark)
-            {
-                named.push(who);
-                out.push(sign(format!("Made with {who}"), format!("{what} is in the file"), Some(at), None, 50));
+            for signed in [false, true] {
+                let mut all = find(bytes, mark).map(|i| place.start + i as u64);
+                if let Some(at) = all.find(|at| signature.has(*at) == signed)
+                    && named.insert((signed, who))
+                {
+                    out.push(sign(format!("Made with {who}"), format!("{what} is in the file"), Some(at), None, 50));
+                }
             }
         }
     }
@@ -105,42 +111,47 @@ pub(crate) fn look(bytes: &[u8], image: Option<&Image>, t: &mut Triage) {
             out.push(sign("No imports".into(), "the program finds its functions itself".into(), None, None, 50));
         }
     }
-    // A program inside another one. The first is the file itself.
-    for (at, what) in programs(bytes) {
-        if at == 0 || at == img.offset {
-            continue;
-        }
-        let place = t.sections.iter().find(|s| at >= s.offset && at - s.offset < s.file_size);
-        let detail = match place {
+    // A program inside another one. The first is the program itself.
+    let inside = programs(bytes);
+    if inside.len() >= MOST {
+        t.notes.push(format!("more than {MOST} programs inside the file; the rest is not listed"));
+    }
+    for (i, what) in inside.into_iter().filter(|p| p.0 != 0) {
+        let at = place.start + i as u64;
+        let detail = match t.sections.iter().find(|s| at >= s.offset && at - s.offset < s.file_size) {
             Some(s) => format!("a whole {what} header in {}", s.name),
             None => format!("a whole {what} header"),
         };
-        // The other parts of a universal file are no surprise.
-        let fat = bytes.starts_with(&[0xca, 0xfe, 0xba]);
-        if !fat {
-            let mut f = sign("A program inside the file".into(), detail, Some(at), None, 55);
-            f.technique = Some("T1027.009 Embedded Payloads".into());
-            f.sure = true;
-            out.push(f);
-        }
+        // No tool puts one into a signature.
+        let weight = if signature.has(at) { 75 } else { 55 };
+        let mut f = sign("A program inside the file".into(), detail, Some(at), None, weight);
+        f.technique = Some("T1027.009 Embedded Payloads".into());
+        f.sure = true;
+        out.push(f);
     }
     t.findings.append(&mut out);
 }
 
-fn find(bytes: &[u8], what: &[u8]) -> Option<u64> {
-    let first = what[0];
+/// Every place of `what`.
+fn find<'a>(bytes: &'a [u8], what: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
     let mut from = 0;
-    while let Some(n) = bytes[from..].iter().position(|b| *b == first) {
-        if bytes[from + n..].starts_with(what) {
-            return Some((from + n) as u64);
+    std::iter::from_fn(move || {
+        while let Some(n) = bytes[from..].iter().position(|b| *b == what[0]) {
+            let at = from + n;
+            from = at + 1;
+            if bytes[at..].starts_with(what) {
+                return Some(at);
+            }
         }
-        from += n + 1;
-    }
-    None
+        None
+    })
 }
 
+/// Programs in one file.
+const MOST: usize = 64;
+
 /// Where the headers of programs are, checked further than their first letters.
-fn programs(bytes: &[u8]) -> Vec<(u64, &'static str)> {
+fn programs(bytes: &[u8]) -> Vec<(usize, &'static str)> {
     let mut out = Vec::new();
     for (i, w) in bytes.windows(4).enumerate() {
         let rest = &bytes[i..];
@@ -161,8 +172,8 @@ fn programs(bytes: &[u8]) -> Vec<(u64, &'static str)> {
             }
             _ => continue,
         };
-        out.push((i as u64, what));
-        if out.len() >= 64 {
+        out.push((i, what));
+        if out.len() >= MOST {
             break;
         }
     }

@@ -118,6 +118,17 @@ fn common(host: &str) -> bool {
     COMMON.iter().any(|c| h.strip_suffix(c).is_some_and(|r| r.is_empty() || r.ends_with('.')))
 }
 
+/// The address of a well-known host as it stands in a certificate: `http://www.digicert.com0` and maybe more. The text
+/// has no end of its own there, and `0` begins the next element. No ending of a domain has a digit, so this is not the
+/// name of another host.
+fn in_certificate(url: &str) -> Option<&str> {
+    let start = url.find("://")? + 3;
+    let host = url[start..].split(['/', '?', '#', ':']).next()?;
+    let dot = host.rfind('.')?;
+    let end = dot + host[dot..].find(|c: char| c.is_ascii_digit())?;
+    common(&host[..end]).then(|| &url[..start + end])
+}
+
 fn dots(s: &str) -> String {
     s.replace('.', "[.]")
 }
@@ -231,6 +242,7 @@ pub(crate) fn collect(t: &mut Triage) {
         if text.contains("://") {
             for m in URL.find_iter(text) {
                 let u = trim_url(m.as_str());
+                let u = in_certificate(u).unwrap_or(u);
                 let host = u.split_once("://").map_or("", |h| h.1);
                 let host = host.split(['/', '?', '#', ':']).next().unwrap_or("");
                 taken.push(m.range());
@@ -325,6 +337,8 @@ pub(crate) fn collect(t: &mut Triage) {
                     || before.is_some_and(|c| c == '.')
                     || odd(before)
                     || after.is_some_and(|c| "_(\\<=".contains(c))
+                    // The name of a right that a Mac program asks for goes on: `com.apple.security.app-sandbox`.
+                    || after == Some('-') && m.as_str().starts_with("com.")
                     || !ENDINGS.contains(&end.as_str().to_ascii_lowercase().as_str())
                     // `obj.io`, `System.Net`: names in programs. Domains are written in one case, and with something
                     // before the ending that is longer than two letters.
@@ -432,9 +446,28 @@ mod tests {
             "0.0.0.0 255.255.255.255",
             "0x0000000000000000000000000000000000000001",
             "either/or and/or",
+            "com.apple.security.app-sandbox",
         ] {
             assert!(all(text).is_empty(), "{text}: {:?}", all(text));
         }
         assert!(crate::analyse(b"http://www.w3.org/2001/XMLSchema", None, &crate::Options::default()).iocs[0].common);
+    }
+
+    /// What follows on an address in a certificate is no part of it, and the name of another host stays one.
+    #[test]
+    fn addresses_in_certificates() {
+        for (text, raw, common) in [
+            ("http://www.microsoft.com0", "http://www.microsoft.com", true),
+            ("http://ocsp.digicert.com0A", "http://ocsp.digicert.com", true),
+            ("http://ocsp.digicert.com0#0!", "http://ocsp.digicert.com", true),
+            ("http://crl.digicert.com/a.crl0", "http://crl.digicert.com/a.crl0", true),
+            ("http://www.microsoft.com0.example.ru/x", "http://www.microsoft.com0.example.ru/x", false),
+            ("http://www.example.com0", "http://www.example.com0", false),
+            ("http://files.srv01/x", "http://files.srv01/x", false),
+            ("http://203.0.113.10/x", "http://203.0.113.10/x", false),
+        ] {
+            let t = crate::analyse(text.as_bytes(), None, &crate::Options::default());
+            assert_eq!((t.iocs[0].raw.as_str(), t.iocs[0].common), (raw, common), "{text}");
+        }
     }
 }

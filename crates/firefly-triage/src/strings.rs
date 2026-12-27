@@ -92,11 +92,13 @@ fn wide(b: &[u8], min: usize, max: usize, out: &mut Vec<Raw>) {
     }
 }
 
-pub(crate) fn collect(bytes: &[u8], place: &Place, code: &Code, o: &Options, t: &mut Triage) {
+pub(crate) fn collect(place: &Place, code: &Code, o: &Options, t: &mut Triage) {
     let min = o.min_string.max(3);
+    let bytes = place.data;
     let mut raw = Vec::new();
     // A string does not go on in the next section, though the bytes may.
-    let mut cuts: Vec<usize> = t.sections.iter().filter_map(|s| usize::try_from(s.offset).ok()).collect();
+    let starts = t.sections.iter().filter_map(|s| s.offset.checked_sub(place.start));
+    let mut cuts: Vec<usize> = starts.filter_map(|s| usize::try_from(s).ok()).collect();
     cuts.extend([0, bytes.len()]);
     cuts.retain(|c| *c <= bytes.len());
     cuts.sort_unstable();
@@ -118,8 +120,7 @@ pub(crate) fn collect(bytes: &[u8], place: &Place, code: &Code, o: &Options, t: 
     raw.sort_by_key(|r| r.offset);
     raw.truncate(o.max_strings);
     for r in raw {
-        let offset = r.offset as u64;
-        let addr = place.addr(offset);
+        let (offset, addr) = place.of(r.offset);
         // Code may point into a string, but the beginning is what counts.
         let used_by = addr.and_then(|a| code.uses.get(&a)).map(|f| f.iter().copied().collect()).unwrap_or_default();
         t.strings.push(Text { text: r.text, encoding: r.encoding, offset, addr, cut: r.cut, used_by });

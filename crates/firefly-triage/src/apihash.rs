@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::code::Code;
-use crate::{ApiHash, Place};
+use crate::{ApiHash, Place, Triage};
 
 const NAMES: &str = include_str!("api.txt");
 
@@ -111,14 +111,23 @@ fn known() -> HashMap<u32, (&'static str, String)> {
     out
 }
 
-pub(crate) fn find(bytes: &[u8], place: &Place, code: &Code) -> Vec<ApiHash> {
+const MOST: usize = 5000;
+
+pub(crate) fn collect(place: &Place, code: &Code, t: &mut Triage) {
+    t.api_hashes = find(place, code);
+    if t.api_hashes.len() >= MOST {
+        t.notes.push(format!("more than {MOST} numbers that may be hashes of names; the rest is not listed"));
+    }
+}
+
+fn find(place: &Place, code: &Code) -> Vec<ApiHash> {
     let known = known();
     let mut out: Vec<ApiHash> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut add = |hash: u32, addr: Option<u64>, offset: u64| {
         if let Some((algorithm, name)) = known.get(&hash)
             && seen.insert((hash, offset))
-            && out.len() < 5000
+            && out.len() < MOST
         {
             let algorithm = algorithm.to_string();
             out.push(ApiHash { hash, name: name.clone(), algorithm, addr, offset, sure: false });
@@ -132,7 +141,7 @@ pub(crate) fn find(bytes: &[u8], place: &Place, code: &Code) -> Vec<ApiHash> {
     }
     // In tables: only places of 4 bytes, and only beside another one of the same algorithm.
     let mut last: BTreeMap<&str, (usize, u32)> = BTreeMap::new();
-    for (i, w) in bytes.as_chunks::<4>().0.iter().enumerate() {
+    for (i, w) in place.data.as_chunks::<4>().0.iter().enumerate() {
         let h = u32::from_le_bytes(*w);
         if let Some((algorithm, _)) = known.get(&h)
             && let Some((j, before)) = last.insert(algorithm, (i, h))
@@ -140,8 +149,8 @@ pub(crate) fn find(bytes: &[u8], place: &Place, code: &Code) -> Vec<ApiHash> {
             && before != h
         {
             for (k, h) in [(j, before), (i, h)] {
-                let offset = 4 * k as u64;
-                add(h, place.addr(offset), offset);
+                let (offset, addr) = place.of(4 * k);
+                add(h, addr, offset);
             }
         }
     }

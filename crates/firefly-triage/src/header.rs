@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use firefly_lift::read::Reader;
 use firefly_lift::{Format, Image, Kind};
 
+use crate::signature::{PARTS, Signature, beginning, describe, filled, holes};
 use crate::{Fact, Finding, Triage, entropy, hex, md5, part};
 
 /// Names of functions that programs import by number, as they count for the hash of imports.
@@ -80,16 +81,17 @@ impl Out<'_> {
     }
 }
 
-pub(crate) fn facts(bytes: &[u8], image: Option<&Image>, t: &mut Triage) {
-    let Some(img) = image else { return };
+pub(crate) fn facts(bytes: &[u8], image: Option<&Image>, t: &mut Triage) -> Signature {
+    let Some(img) = image else { return Signature::default() };
     let mut o = Out(t);
-    match img.format {
+    let signature = match img.format {
         Format::Pe => pe(bytes, img, &mut o),
         Format::Elf => elf(img, &mut o),
-        Format::MachO => macho(img, &mut o),
-        Format::Raw => {}
-    }
+        Format::MachO => macho(bytes, img, &mut o),
+        Format::Raw => Signature::default(),
+    };
     writable_code(img, &mut o);
+    signature
 }
 
 fn writable_code(img: &Image, o: &mut Out) {
@@ -99,36 +101,36 @@ fn writable_code(img: &Image, o: &mut Out) {
     }
 }
 
-/// Data that no header speaks of.
-fn overlay(bytes: &[u8], end: u64, signature: Option<(u64, u64)>, o: &mut Out) {
-    let mut len = bytes.len() as u64;
-    if let Some((at, n)) = signature
-        && at.checked_add(n).is_some_and(|e| e <= len && len - e < 16)
-        && at >= end
-    {
-        len = at;
+/// Data that no header speaks of: behind `end`, where the program ends in the file, and not in a signature.
+fn overlay(bytes: &[u8], img: &Image, end: u64, signature: &Signature, o: &mut Out) {
+    let len = bytes.len() as u64;
+    let last = img.offset.saturating_add(img.data().len() as u64);
+    let mut used = vec![0..img.offset.saturating_add(end), last..len];
+    used.extend(signature.places.iter().cloned());
+    for hole in holes(len, used) {
+        let signed = signature.is_before(hole.start);
+        // A few bytes are some rounding. Behind a signature there is no reason for any.
+        let Some(there) = filled(bytes, hole.clone()).filter(|_| signed || hole.end - hole.start >= 16) else {
+            continue;
+        };
+        let data = part(bytes, hole.start, hole.end - hole.start);
+        let (e, (what, known)) = (entropy(data), beginning(part(bytes, there.start, there.end - there.start)));
+        o.fact("overlay", format!("{} bytes from {:#x}, entropy {e:.2}", data.len(), hole.start));
+        let (title, of) =
+            if signed { ("Data behind the signature", "signature") } else { ("Data behind the program", "program") };
+        let detail = format!("{} bytes behind the end of the {of}{what}, entropy {e:.2}", data.len());
+        let weight = match (signed, known) {
+            (false, false) => 25,
+            (true, true) => 60,
+            _ => 50,
+        };
+        o.find(title, detail, Some(hole.start), weight, true);
     }
-    let data = part(bytes, end, len.saturating_sub(end));
-    if data.len() < 16 || data.iter().all(|b| *b == 0) {
-        return;
-    }
-    let e = entropy(data);
-    let what = match data {
-        [b'M', b'Z', ..] => ", which begins like a program",
-        [b'P', b'K', 3, 4, ..] => ", which begins like a ZIP archive",
-        [b'R', b'a', b'r', b'!', ..] => ", which begins like a RAR archive",
-        [b'7', b'z', 0xbc, 0xaf, ..] => ", which begins like a 7z archive",
-        [0x7f, b'E', b'L', b'F', ..] => ", which begins like a program",
-        _ => "",
-    };
-    o.fact("overlay", format!("{} bytes from {end:#x}, entropy {e:.2}", data.len()));
-    let detail = format!("{} bytes behind the end of the program{what}, entropy {e:.2}", data.len());
-    o.find("Data behind the program", detail, Some(end), if what.is_empty() { 25 } else { 50 }, true);
 }
 
-fn pe(bytes: &[u8], img: &Image, o: &mut Out) {
+fn pe(bytes: &[u8], img: &Image, o: &mut Out) -> Signature {
     let r = Reader::new(bytes);
-    let Some(pe) = r.u32(0x3c).map(u64::from) else { return };
+    let Some(pe) = r.u32(0x3c).map(u64::from) else { return Signature::default() };
     let opt = pe + 24;
     let wide = r.u16(opt) == Some(0x20b);
     let stamp = r.u32(pe + 8).unwrap_or(0);
@@ -191,8 +193,9 @@ fn pe(bytes: &[u8], img: &Image, o: &mut Out) {
     if dir(14).is_some() {
         o.fact("runtime", ".NET");
     }
-    let signature = dir(4).map(|(a, n)| (u64::from(a), u64::from(n)));
-    o.fact("signature", if signature.is_some() { "there is one; it was not checked" } else { "none" });
+    // The only one of these tables with an offset in place of an address.
+    let signature = dir(4).map_or_else(Signature::default, |(at, n)| Signature::pe(bytes, at.into(), n.into()));
+    o.fact("signature", signature.fact());
     if let Some((rva, _)) = dir(9)
         && let Some(table) = at(rva)
     {
@@ -218,9 +221,7 @@ fn pe(bytes: &[u8], img: &Image, o: &mut Out) {
     let strings = syms + 18 * n;
     let syms_end = if syms == 0 { 0 } else { strings + u64::from(r.u32(strings).unwrap_or(0)) };
     let end = ends.fold(headers, u64::max).max(syms_end);
-    if end < bytes.len() as u64 {
-        overlay(bytes, end, signature, o);
-    }
+    overlay(bytes, img, end, &signature, o);
     if let Some(e) = img.entry {
         match img.sections.iter().find(|s| e >= s.addr && e - s.addr < s.size) {
             Some(s) if s.write => {
@@ -233,6 +234,7 @@ fn pe(bytes: &[u8], img: &Image, o: &mut Out) {
             _ => {}
         }
     }
+    signature
 }
 
 /// Which tools made the objects of the program, as Microsoft's linker notes it, and how the note is damaged.
@@ -257,11 +259,12 @@ fn rich(bytes: &[u8], pe: u64) -> Option<String> {
     None
 }
 
-fn elf(img: &Image, o: &mut Out) {
+fn elf(img: &Image, o: &mut Out) -> Signature {
+    let signature = Signature::default();
     let data = img.data();
     let r = Reader::new(data);
     if r.u8(4) != Some(2) {
-        return;
+        return signature;
     }
     let (at, size, n) = (r.u64(32).unwrap_or(0), r.u16(54).unwrap_or(0), r.u16(56).unwrap_or(0));
     let (mut stack, mut relro, mut dynamic, mut interp) = (None, false, None, None);
@@ -334,9 +337,8 @@ fn elf(img: &Image, o: &mut Out) {
     let more = img.sections.iter().filter(filled).map(|s| s.offset.saturating_add(s.file_size));
     // Sections outside of memory (symbols, debugging) are not all in the list, but in front of the section table.
     let end = ends.chain(more).fold(sections, u64::max);
-    if end < data.len() as u64 {
-        overlay(data, end, None, o);
-    }
+    overlay(data, img, end, &signature, o);
+    signature
 }
 
 fn notes(r: &Reader, o: &mut Out) {
@@ -354,24 +356,29 @@ fn notes(r: &Reader, o: &mut Out) {
     }
 }
 
-fn macho(img: &Image, o: &mut Out) {
+fn macho(bytes: &[u8], img: &Image, o: &mut Out) -> Signature {
     let data = img.data();
     let r = Reader::new(data);
     let wide = r.u32(0) == Some(0xfeed_facf);
     let flags = r.u32(24).unwrap_or(0);
     o.fact("random addresses (PIE)", yes(flags & 0x20_0000 != 0 || img.kind == Kind::Library));
     let mut at = if wide { 32 } else { 28 };
-    let mut signed = false;
+    let mut signatures = Vec::new();
+    // Where the program ends in the file.
+    let mut end = 0;
     for _ in 0..r.u32(16).unwrap_or(0).min(4096) {
         let (Some(cmd), Some(size)) = (r.u32(at), r.u32(at + 4)) else { break };
         let version = |v: u32| format!("{}.{}.{}", v >> 16, v >> 8 & 0xff, v & 0xff);
+        let word = |a: u64| r.u32(at + a).map_or(0, u64::from);
         match cmd {
+            0x19 => end = end.max(r.u64(at + 40).unwrap_or(0).saturating_add(r.u64(at + 48).unwrap_or(0))),
+            1 => end = end.max(word(32) + word(36)),
             0x1b => {
                 if let Some(id) = r.slice(at + 8, 16) {
                     o.fact("UUID", hex(id));
                 }
             }
-            0x1d => signed = true,
+            0x1d => signatures.push((word(8), word(12))),
             0x24 | 0x32 => {
                 let v = if cmd == 0x24 { r.u32(at + 8) } else { r.u32(at + 12) };
                 o.fact("lowest system", version(v.unwrap_or(0)));
@@ -392,9 +399,31 @@ fn macho(img: &Image, o: &mut Out) {
         }
         at += u64::from(size);
     }
-    o.fact("signature", if signed { "there is one; it was not checked" } else { "none" });
+    let signature = Signature::macho(data, img.offset, &signatures[..signatures.len().min(PARTS)]);
+    if signatures.len() > PARTS {
+        o.0.notes.push(format!("{} signatures; only the first {PARTS} were read", signatures.len()));
+    }
+    o.fact("signature", signature.fact());
     let canary = img.imports.iter().any(|i| i.name.contains("__stack_chk_fail"));
     o.fact("stack protector", yes(canary));
+    // Object files have symbols and more behind their only segment.
+    if !matches!(img.kind, Kind::Object | Kind::Other) {
+        overlay(bytes, img, end, &signature, o);
+    }
+    between(bytes, o);
+    signature
+}
+
+/// What is in none of the parts of a universal file: nobody else will look at it.
+fn between(bytes: &[u8], o: &mut Out) {
+    let Ok(all) = firefly_lift::universal(bytes) else { return };
+    let parts = all.parts.iter().map(|p| p.offset..p.offset.saturating_add(p.size));
+    let used = std::iter::once(0..all.header).chain(parts).collect();
+    let there: Vec<_> = holes(bytes.len() as u64, used).into_iter().filter_map(|h| filled(bytes, h)).collect();
+    if let Some((at, detail, known)) = describe(bytes, &there) {
+        let title = "Data in no part of the universal file";
+        o.find(title, detail, Some(at), if known { 60 } else { 50 }, true);
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::code::Code;
-use crate::{Constant, Place};
+use crate::signature::Signature;
+use crate::{Constant, Place, Triage};
 
 const MOST: usize = 2000;
 
@@ -166,7 +167,15 @@ const GROUPS: [Group; 20] = [
     group("SipHash", "constants", &[0x736f_6d65_7073_6575, 0x646f_7261_6e64_6f6d], 2),
 ];
 
-pub(crate) fn find(bytes: &[u8], place: &Place, code: &Code) -> Vec<Constant> {
+pub(crate) fn collect(place: &Place, code: &Code, signature: &Signature, t: &mut Triage) {
+    t.crypto = find(place, code, signature);
+    if t.crypto.len() >= MOST {
+        t.notes.push(format!("more than {MOST} constants of ciphers and checks; the rest is not listed"));
+    }
+}
+
+fn find(place: &Place, code: &Code, signature: &Signature) -> Vec<Constant> {
+    let bytes = place.data;
     let mut out: Vec<Constant> = Vec::new();
     let tables = tables();
     let mut first: HashMap<[u8; 4], Vec<usize>> = HashMap::new();
@@ -183,14 +192,12 @@ pub(crate) fn find(bytes: &[u8], place: &Place, code: &Code) -> Vec<Constant> {
         }
         for t in first.get(&[b[0], b[1], b[2], b[3]]).into_iter().flatten().map(|n| &tables[*n]) {
             if bytes[i..].starts_with(&t.bytes) && out.len() < MOST {
-                let offset = i as u64;
-                out.push(Constant {
-                    algorithm: t.algorithm.into(),
-                    what: t.what.into(),
-                    offset,
-                    addr: place.addr(offset),
-                    function: None,
-                });
+                let (offset, addr) = place.of(i);
+                // Every certificate names the algorithm of its key.
+                if !signature.names(offset, t.bytes.len()) {
+                    let (algorithm, what) = (t.algorithm.into(), t.what.into());
+                    out.push(Constant { algorithm, what, offset, addr, function: None });
+                }
             }
         }
     }

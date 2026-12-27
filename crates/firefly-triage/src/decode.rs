@@ -45,10 +45,10 @@ const WORDS: [&str; 34] = [
     "ssh-rsa",
 ];
 
-pub(crate) fn collect(bytes: &[u8], place: &Place, t: &mut Triage) {
+pub(crate) fn collect(place: &Place, t: &mut Triage) {
     let mut out: Vec<Text> = Vec::new();
     base64(t, &mut out);
-    keys(bytes, place, &mut out);
+    keys(place, &mut out);
     rot13(t, &mut out);
     if out.len() >= MOST {
         t.notes.push(format!("more than {MOST} decoded strings; the rest is not listed"));
@@ -151,7 +151,8 @@ fn rot13(t: &Triage, out: &mut Vec<Text>) {
 }
 
 /// Searches the words by the differences between neighbouring bytes, which do not depend on the key.
-fn keys(bytes: &[u8], place: &Place, out: &mut Vec<Text>) {
+fn keys(place: &Place, out: &mut Vec<Text>) {
+    let bytes = place.data;
     let mut done: BTreeSet<(usize, bool)> = BTreeSet::new();
     for add in [false, true] {
         let step = |a: u8, b: u8| if add { b.wrapping_sub(a) } else { a ^ b };
@@ -184,12 +185,12 @@ fn keys(bytes: &[u8], place: &Place, out: &mut Vec<Text>) {
                 if !done.insert((from, add)) {
                     continue;
                 }
-                let offset = from as u64;
+                let (offset, addr) = place.of(from);
                 out.push(Text {
                     text: bytes[from..from + len].iter().map(|c| char::from(plain(*c))).collect(),
                     encoding: if add { Encoding::Add(key) } else { Encoding::Xor(key) },
                     offset,
-                    addr: place.addr(offset),
+                    addr,
                     cut: len == 2048,
                     used_by: vec![],
                 });
