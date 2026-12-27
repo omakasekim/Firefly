@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bounded::Bound;
 use crate::kernel::{Extra, Kernel, Refusal, To, check_shape};
-use crate::proof::Proof;
+use crate::proof::{How, Proof, Way};
 use crate::solver::{Sat, Solver};
 use crate::{Assumption, Error};
 use firefly_ir::{Expr, Loc, Stmt};
@@ -68,25 +68,37 @@ pub fn questions(f: [&Function; 2], proof: &Proof, max_terms: usize, bound: Opti
         let obligations = k.obligations(cut)?;
         let mut merged = BTreeSet::new();
         for (n, o) in obligations.iter().enumerate() {
-            let goals: Vec<_> = o.goals.iter().collect();
-            let at = proof.cuts[cut].at;
-            let mut text = format!("; from nodes {} and {}: {}\n", at[0], at[1], o.what);
-            for g in &goals {
-                text.push_str(&format!("; {}\n", g.what.replace(['\n', '\r'], " ")));
-            }
-            let asked = k.question(o, &goals, proof.normal.contains(&(cut, n)), Extra::default());
-            text.push_str(&asked.text);
-            for (a, b) in asked.merges {
-                if merged.insert((a, b)) {
-                    let name = format!("cut{cut}-normal{}.smt2", merged.len());
-                    let what = "two terms have the same normal form".to_string();
-                    made.merges.push(Question { name, what, text: k.differ(a, b) });
+            let how = |goal: Option<usize>| {
+                let mine = |w: &&Way| (w.cut, w.question, w.goal) == (cut, n, goal);
+                proof.ways.iter().find(mine).map_or(How::default(), |w| w.how)
+            };
+            let split = proof.ways.iter().any(|w| (w.cut, w.question) == (cut, n) && w.goal.is_some());
+            let all: Vec<_> = o.goals.iter().collect();
+            let parts: Vec<(String, &[_], How)> = if split {
+                all.chunks(1).enumerate().map(|(k, g)| (format!("cut{cut}-{n}-{k}.smt2"), g, how(Some(k)))).collect()
+            } else {
+                vec![(format!("cut{cut}-{n}.smt2"), &all[..], how(None))]
+            };
+            for (name, goals, how) in parts {
+                let at = proof.cuts[cut].at;
+                let mut text = format!("; from nodes {} and {}: {}\n", at[0], at[1], o.what);
+                for g in goals {
+                    text.push_str(&format!("; {}\n", g.what.replace(['\n', '\r'], " ")));
                 }
-            }
-            let q = Question { name: format!("cut{cut}-{n}.smt2"), what: o.what.clone(), text };
-            match o.to {
-                To::Extra(l) => made.extras.push((l, q)),
-                _ => made.questions.push(q),
+                let asked = k.question(o, goals, how, Extra::default());
+                text.push_str(&asked.text);
+                for (a, b) in asked.merges {
+                    if merged.insert((a, b)) {
+                        let name = format!("cut{cut}-normal{}.smt2", merged.len());
+                        let what = "two terms have the same normal form".to_string();
+                        made.merges.push(Question { name, what, text: k.differ(a, b) });
+                    }
+                }
+                let q = Question { name, what: o.what.clone(), text };
+                match o.to {
+                    To::Extra(l) => made.extras.push((l, q)),
+                    _ => made.questions.push(q),
+                }
             }
         }
         frame |= k.private;

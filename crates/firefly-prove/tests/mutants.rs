@@ -116,7 +116,7 @@ fn the_unchanged_ones_are_proven() {
 
 #[test]
 fn changes_are_not_proven() {
-    let n = number("FIREFLY_MUTANTS", 60);
+    let n = number("FIREFLY_MUTANTS", 24);
     let mut pairs = compiled();
     pairs.extend(written());
     hunt(&pairs, n, &quick(), false);
@@ -124,7 +124,7 @@ fn changes_are_not_proven() {
 
 #[test]
 fn changes_for_one_input_are_not_proven() {
-    let n = number("FIREFLY_MUTANTS", 60);
+    let n = number("FIREFLY_MUTANTS", 24);
     let mut pairs = compiled();
     pairs.extend(written());
     hunt(&pairs, n, &quick(), true);

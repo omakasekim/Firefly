@@ -17,7 +17,7 @@ use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
 use crate::guess::{Place, Sample, sort};
 use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, targets};
-use crate::proof::{Constant, Cover, Cut, Edge, Item, Memory, Pointer, Proof, Side, Site, Value};
+use crate::proof::{Constant, Cover, Cut, Edge, How, Item, Memory, Pointer, Proof, Side, Site, Value, Way};
 use crate::solver::{Clock, Sat, Solver};
 use crate::term::{Node, T};
 use crate::{Assumption, Counterexample, Error, Input, Options, StackArgs, Tested, Verdict};
@@ -133,23 +133,35 @@ impl<'a> Search<'a> {
         Ok(a)
     }
 
-    /// Asks whether goals can fail: as they are, and if that takes long, in the normal form. The answer comes with
-    /// whether the normal form was needed.
-    fn ask_goals(&mut self, k: &mut Kernel, o: &Obligation, goals: &[&Goal]) -> Result<(Sat, bool), Error> {
-        let plain = k.question(o, goals, false, Extra::default());
-        let a = self.ask(&plain.text, FIRST_MS)?;
-        if a != Sat::Unknown {
-            return Ok((a, false));
+    /// Asks whether goals can fail, in one way after the other. The answer comes with the way that gave it.
+    fn ask_goals(&mut self, k: &mut Kernel, o: &Obligation, goals: &[&Goal]) -> Result<(Sat, How), Error> {
+        let plain = How::default();
+        let near = How { slice: true, ..plain };
+        let whole = k.question(o, goals, plain, Extra::default());
+        // The first round has asked for all goals in the plain way, so for one alone the short question comes first.
+        for how in if goals.len() == 1 { [near, plain] } else { [plain, near] } {
+            let text = if how.slice { k.question(o, goals, near, Extra::default()).text } else { whole.text.clone() };
+            match self.ask(&text, FIRST_MS)? {
+                Sat::No => return Ok((Sat::No, how)),
+                // Without all conditions it means nothing.
+                Sat::Yes if !how.slice => return Ok((Sat::Yes, how)),
+                _ => {}
+            }
         }
-        let form = k.question(o, goals, true, Extra::default());
+        let how = How { normal: true, slice: false };
+        let form = k.question(o, goals, how, Extra::default());
         if !form.merges.is_empty() {
             let a = self.ask(&form.text, u64::MAX)?;
             if a != Sat::Unknown {
-                return Ok((a, true));
+                return Ok((a, how));
             }
         }
-        self.hopeless.remove(&plain.text);
-        Ok((self.ask(&plain.text, u64::MAX)?, false))
+        if goals.len() > 1 {
+            // One by one they may be easier.
+            return Ok((Sat::Unknown, plain));
+        }
+        self.hopeless.remove(&whole.text);
+        Ok((self.ask(&whole.text, u64::MAX)?, plain))
     }
 
     fn model(&mut self, text: &str, terms: &[String]) -> Result<Option<HashMap<String, u128>>, Error> {
@@ -170,7 +182,7 @@ impl<'a> Search<'a> {
         extra: Extra,
     ) -> Result<Option<HashMap<T, u128>>, Error> {
         for normal in [false, true] {
-            let asked = k.question(o, goals, normal, extra);
+            let asked = k.question(o, goals, How { normal, slice: false }, extra);
             let names: Vec<String> = asked.also.iter().map(|t| k.t.smt_ref(*t)).collect();
             if let Some(m) = self.model(&asked.text, &names)? {
                 let of = |(t, n): (&T, &T)| match k.t.node(*n) {
@@ -561,6 +573,8 @@ impl<'a> Search<'a> {
                 out.push(m);
             }
         }
+        // One head for a loop says more than cuts on each of the ways through it.
+        out.sort_by_key(|m| m.cuts.len());
         if out.is_empty() { Err(why) } else { Ok(out) }
     }
 
@@ -594,13 +608,17 @@ impl<'a> Search<'a> {
             facts,
             compared: Side::BOTH.iter().flat_map(|s| facts[*s as usize].compared.iter().map(|i| (*s, *i))).collect(),
             numbers: facts.iter().flat_map(|f| f.numbers.iter().copied()).collect(),
+            exprs: Side::BOTH
+                .iter()
+                .flat_map(|s| facts[*s as usize].exprs.iter().filter_map(|e| Value::from_expr(*s, e)))
+                .collect(),
             covers,
             memory,
             places: vec![Place { at: [0, 0], ..Place::default() }],
             calls: meeting.calls.iter().map(|c| (*c, self.known_args(covers, *c))).collect(),
             havoc: self.undefined(covers, facts),
             written: [0, 1].map(|s: usize| facts[s].written.clone()),
-            normal: BTreeSet::new(),
+            ways: BTreeMap::new(),
             constants: self.constants(),
             states: vec![vec![]],
         };
@@ -662,6 +680,7 @@ impl<'a> Search<'a> {
                 if done.contains(&key) {
                     continue;
                 }
+                w.ways.retain(|w, _| w.0 != cut);
                 let mut k = Kernel::new(self.f, &proof, self.o.max_terms).bounded(self.bound);
                 let obligations = match k.obligations(cut) {
                     Ok(o) => o,
@@ -697,8 +716,14 @@ impl<'a> Search<'a> {
                 done.insert(key);
             }
             if !changed {
-                let normal = w.normal.iter().copied().collect();
-                return self.finish(Proof { normal, ..proof });
+                let way = |((cut, question, goal), how): (&(usize, usize, Option<usize>), &How)| Way {
+                    cut: *cut,
+                    question: *question,
+                    goal: *goal,
+                    how: *how,
+                };
+                let ways = w.ways.iter().map(way).collect();
+                return self.finish(Proof { ways, ..proof });
             }
         }
         Ok(Attempt::Stuck("no invariant was found".into()))
@@ -706,11 +731,11 @@ impl<'a> Search<'a> {
 
     fn settle(&mut self, k: &mut Kernel, [cut, n]: [usize; 2], o: &Obligation, w: &mut Work) -> Result<Step, Error> {
         let all: Vec<&Goal> = o.goals.iter().collect();
-        let (answer, form) = self.ask_goals(k, o, &all)?;
+        let (answer, how) = self.ask_goals(k, o, &all)?;
         match answer {
             Sat::No => {
-                if form {
-                    w.normal.insert((cut, n));
+                if how != How::default() {
+                    w.ways.insert((cut, n, None), how);
                 }
                 Ok(Step::Holds)
             }
@@ -718,10 +743,13 @@ impl<'a> Search<'a> {
             Sat::Unknown => {
                 // One hard goal hides the others.
                 let mut weaker = false;
-                for g in &all {
+                for (number, g) in all.iter().enumerate() {
                     let one = [*g];
-                    match self.ask_goals(k, o, &one)?.0 {
-                        Sat::No => {}
+                    let (answer, how) = self.ask_goals(k, o, &one)?;
+                    match answer {
+                        Sat::No => {
+                            w.ways.insert((cut, n, Some(number)), how);
+                        }
                         Sat::Yes => match self.violated(k, cut, o, &one, w)? {
                             Step::Holds => {}
                             Step::Weaker => weaker = true,
@@ -738,11 +766,7 @@ impl<'a> Search<'a> {
                         },
                     }
                 }
-                if weaker || all.len() == 1 {
-                    return Ok(if weaker { Step::Weaker } else { Step::Holds });
-                }
-                // Each goal alone holds, so all do; but the question of the certificate asks for all at once.
-                Ok(Step::Stuck(format!("the solver finds no answer in time for {}", o.what)))
+                Ok(if weaker { Step::Weaker } else { Step::Holds })
             }
         }
     }
@@ -781,7 +805,7 @@ impl<'a> Search<'a> {
                 for g in failed.iter().filter(|g| g.tag == Tag::Must) {
                     let off = g.at.map(|a| (value(a) as u64).wrapping_sub(sp) as i64);
                     if !off.is_some_and(|off| w.open(c, off)) {
-                        return Ok(Step::Stuck(format!("{first} is not the same on both sides")));
+                        return Ok(Step::Stuck(format!("{} is not the same on both sides", g.what)));
                     }
                     weaker = true;
                 }
@@ -1036,13 +1060,15 @@ struct Work<'a> {
     facts: &'a [Facts; 2],
     compared: BTreeSet<(Side, Item)>,
     numbers: BTreeSet<u128>,
+    exprs: Vec<Value>,
     covers: &'a [Cover; 2],
     memory: Memory,
     places: Vec<Place>,
     calls: Vec<([usize; 2], Option<u32>)>,
     havoc: Vec<(Site, Site)>,
     written: [Vec<(i64, u8)>; 2],
-    normal: BTreeSet<(usize, usize)>,
+    /// How each question was answered, if not in the plain way.
+    ways: BTreeMap<(usize, usize, Option<usize>), How>,
     constants: Vec<Constant>,
     /// The states that the runs had at each place: the entry stack pointer and both sides.
     states: Vec<Vec<(u64, State, State)>>,
@@ -1186,13 +1212,13 @@ impl Work<'_> {
             cuts: self
                 .places
                 .iter()
-                .map(|p| Cut { at: p.at, relation: p.relation(&self.compared, &self.numbers) })
+                .map(|p| Cut { at: p.at, relation: p.relation(&self.compared, &self.numbers, &self.exprs) })
                 .collect(),
             calls: self.calls.clone(),
             havoc: self.havoc.clone(),
             outputs,
             constants: self.constants.clone(),
-            normal: self.normal.iter().copied().collect(),
+            ways: vec![],
             written: self.written.clone(),
         }
     }

@@ -261,11 +261,21 @@ type Split = (Option<Item>, Vec<(Option<u128>, Values)>);
 
 /// A cover whose nodes are told apart by the values of `keys`, with what is known at each node. `None` if it would
 /// have more than `limit` nodes.
+/// How a node is reached.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum From {
+    Entry,
+    Call,
+    Jump,
+}
+
 fn explore(f: &Function, keys: &[Item], limit: usize) -> Option<(Cover, Vec<Env>)> {
-    type Key = (bool, usize, Values);
+    // What comes after a call has a node of its own, as the sides meet there. A block that is also reached in another
+    // way would have to be a meeting point then too.
+    type Key = (From, usize, Values);
     let mut ids: HashMap<Key, usize> = HashMap::new();
     let mut nodes: Vec<(Key, Env)> = vec![];
-    let start: Key = (true, 0, vec![None; keys.len()]);
+    let start: Key = (From::Entry, 0, vec![None; keys.len()]);
     ids.insert(start.clone(), 0);
     nodes.push((start, Env::entry(f)));
     let mut todo = VecDeque::from([0]);
@@ -297,6 +307,7 @@ fn explore(f: &Function, keys: &[Item], limit: usize) -> Option<(Cover, Vec<Env>
         f.blocks[b].stmts.iter().for_each(|s| env.step(s));
         env
     };
+    let from = |term: &Term| if matches!(term, Term::Call(..)) { From::Call } else { From::Jump };
     while let Some(n) = todo.pop_front() {
         steps += 1;
         if steps > limit * 64 {
@@ -318,7 +329,7 @@ fn explore(f: &Function, keys: &[Item], limit: usize) -> Option<(Cover, Vec<Env>
                 if let (Some(i), Some(v)) = (item, v) {
                     env.put(i, one(v));
                 }
-                let key = (false, targets[w], key);
+                let key = (from(term), targets[w], key);
                 let changed = match ids.get(&key) {
                     Some(m) => nodes[*m].1.join(&env).then_some(*m),
                     None => {
@@ -353,7 +364,7 @@ fn explore(f: &Function, keys: &[Item], limit: usize) -> Option<(Cover, Vec<Env>
                     return Edge::Never;
                 }
                 let (item, choices) = split(&env);
-                let id = |k: Vec<Option<u128>>| ids.get(&(false, targets[w], k)).copied();
+                let id = |k: Vec<Option<u128>>| ids.get(&(from(term), targets[w], k)).copied();
                 match item {
                     None => choices.into_iter().next().and_then(|c| id(c.1)).map_or(Edge::Never, Edge::To),
                     Some(i) => {
@@ -508,6 +519,9 @@ pub struct Facts {
     pub numbers: BTreeSet<u128>,
     /// The sizes of loads, and the constant offsets in their addresses.
     pub loads: BTreeSet<(u8, i32)>,
+    /// Small expressions of the function without loads. One side may keep the value of one that the other computes
+    /// again and again.
+    pub exprs: Vec<Expr>,
 }
 
 const NODES: usize = 3000;
@@ -614,7 +628,44 @@ pub fn facts(f: &Function) -> Option<Facts> {
     finer.extend(best.filter(|c| !finer.contains(c)));
     let (live, written, pieces) = liveness(f, &plain, &envs);
     let loads = loads(f);
-    Some(Facts { plain, finer, live, written, pieces, compared, numbers, loads })
+    Some(Facts { plain, finer, live, written, pieces, compared, numbers, loads, exprs: exprs(f) })
+}
+
+/// Whether an expression has a location in it, or `None` if it has a load or more nodes than are left.
+fn small(e: &Expr, left: &mut u32) -> Option<bool> {
+    *left = left.checked_sub(1)?;
+    let mut both = |a: &Expr, b: &Expr| Some(small(a, left)? | small(b, left)?);
+    match e {
+        Expr::Const(..) => Some(false),
+        Expr::Loc(_) => Some(true),
+        Expr::Bin(_, a, b) => both(a, b),
+        Expr::Un(_, a) | Expr::Zext(_, a) | Expr::Sext(_, a) | Expr::Extract(_, _, a) => small(a, left),
+        Expr::Load(..) | Expr::Cmp(..) | Expr::Ite(..) | Expr::Concat(..) => None,
+    }
+}
+
+fn exprs(f: &Function) -> Vec<Expr> {
+    let mut out: Vec<Expr> = vec![];
+    let mut see = |e: &Expr| {
+        e.visit(&mut |e| {
+            let shape = matches!(e, Expr::Bin(..) | Expr::Zext(..) | Expr::Sext(..));
+            let mut left = 9;
+            if shape && out.len() < 96 && small(e, &mut left) == Some(true) && left < 7 && !out.contains(e) {
+                out.push(e.clone());
+            }
+        });
+    };
+    for b in &f.blocks {
+        for s in &b.stmts {
+            if let Stmt::Set(_, e) | Stmt::Store { value: e, .. } = s {
+                see(e);
+            }
+        }
+        if let Some(Term::If(e, ..) | Term::Switch(e, ..)) = &b.term {
+            see(e);
+        }
+    }
+    out
 }
 
 fn loads(f: &Function) -> BTreeSet<(u8, i32)> {
@@ -708,8 +759,19 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env]) -> Frame {
         at.windows(2).filter(|w| frame(w[0])).map(|w| Item::Slot(w[0], (w[1] - w[0]) as u8)).collect()
     };
     let mut live: Vec<BTreeSet<Item>> = vec![BTreeSet::new(); f.blocks.len()];
-    // If a loop leads back to the first block, its second node knows less and is the one that counts.
-    let env_of: HashMap<usize, &Env> = plain.nodes.iter().zip(envs).map(|(n, e)| (n.block, e)).collect();
+    // What all nodes of a block know. If a loop leads back to the first block, the entry does not count.
+    let mut env_of: HashMap<usize, Env> = HashMap::new();
+    for (n, e) in plain.nodes.iter().zip(envs).skip(1) {
+        env_of
+            .entry(n.block)
+            .and_modify(|old| {
+                old.join(e);
+            })
+            .or_insert_with(|| e.clone());
+    }
+    if let Some(e) = envs.first() {
+        env_of.entry(0).or_insert_with(|| e.clone());
+    }
     let mut changed = true;
     let mut rounds = 0;
     while changed && rounds < 200 {

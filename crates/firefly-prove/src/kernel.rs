@@ -10,8 +10,8 @@ use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, T
 
 use crate::bounded::Bound;
 use crate::mba::{Merge, Normal};
-use crate::proof::{Edge, Item, Memory, Proof, Relation, STACK, Side, Site, Value};
-use crate::term::{T, Terms};
+use crate::proof::{Edge, How, Item, Memory, Proof, Relation, STACK, Side, Site, Value};
+use crate::term::{MEM, Node, T, Terms};
 
 /// Why there are no questions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1554,20 +1554,22 @@ impl<'a> Kernel<'a> {
     }
 
     /// The question whether an obligation can be violated. `unsat` means that it holds. The terms in `also` are
-    /// defined, so that a model can tell their values. With `normal`, terms are brought into a normal form first
-    /// ([`crate::mba`]).
-    pub fn question(&mut self, o: &Obligation, goals: &[&Goal], normal: bool, extra: Extra) -> Asked {
+    /// defined, so that a model can tell their values. [`How`] says in which form it is put.
+    pub fn question(&mut self, o: &Obligation, goals: &[&Goal], how: How, extra: Extra) -> Asked {
         use std::fmt::Write;
         let mut roots = o.given.clone();
         if extra.assume || o.assume {
             roots.extend(&self.assumed);
+        }
+        if how.slice {
+            roots = self.near(&roots, goals);
         }
         let given = roots.len();
         roots.extend(goals.iter().map(|g| g.term));
         let all = roots.len();
         roots.extend(extra.also);
         let mut merges = vec![];
-        if normal {
+        if how.normal {
             let mut form = std::mem::take(&mut self.normal);
             (roots, merges) = form.shrink(&mut self.t, &roots);
             self.normal = form;
@@ -1583,6 +1585,42 @@ impl<'a> Kernel<'a> {
         }
         s.push_str("))\n(check-sat)\n");
         Asked { text: s, also: roots.split_off(all), merges }
+    }
+
+    /// The parts of conditions that share a variable with the goals and do not speak of memory. To know less is
+    /// always allowed.
+    fn near(&self, given: &[T], goals: &[&Goal]) -> Vec<T> {
+        let vars = |roots: &[T]| {
+            let mut out = BTreeSet::new();
+            let mut memory = false;
+            for t in self.t.reachable(roots) {
+                memory |= self.t.width(t) == MEM;
+                if matches!(self.t.node(t), Node::Var(..)) {
+                    out.insert(t);
+                }
+            }
+            (out, memory)
+        };
+        let goals: Vec<T> = goals.iter().map(|g| g.term).collect();
+        let (wanted, _) = vars(&goals);
+        let mut todo = given.to_vec();
+        let mut seen = BTreeSet::new();
+        let mut out = vec![];
+        while let Some(g) = todo.pop() {
+            if !seen.insert(g) {
+                continue;
+            }
+            if let (Node::Bin(BinOp::And, a, b), 1) = (self.t.node(g), self.t.width(g)) {
+                todo.extend([a, b]);
+                continue;
+            }
+            let (has, memory) = vars(&[g]);
+            if !memory && !has.is_disjoint(&wanted) {
+                out.push(g);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// The question whether two terms can differ.

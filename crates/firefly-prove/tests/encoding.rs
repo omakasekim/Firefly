@@ -35,7 +35,7 @@ fn proof(f: &Function, memory: Memory) -> Proof {
         calls: vec![],
         havoc: vec![],
         outputs: vec![],
-        normal: vec![],
+        ways: vec![],
         constants: vec![],
         written: [written.clone(), written],
     }

@@ -56,7 +56,7 @@ impl Place {
     }
 
     /// The strongest relation of the known kind that all samples have.
-    pub fn relation(&self, compared: &BTreeSet<(Side, Item)>, numbers: &BTreeSet<u128>) -> Relation {
+    pub fn relation(&self, compared: &BTreeSet<(Side, Item)>, numbers: &BTreeSet<u128>, exprs: &[Value]) -> Relation {
         let mut r = Relation { frame_tainted: self.frame_tainted, ..Relation::default() };
         let column = |n: usize| self.samples.iter().map(move |s| s.values[n]);
         // The items without a definition: the others are defined by them.
@@ -70,7 +70,7 @@ impl Place {
             }
             r.defs.push(Def { side: *side, item: *item, tainted: is.is_none() && self.tainted.contains(&me), is });
         }
-        self.facts(&free, compared, numbers, &mut r);
+        self.facts(&free, compared, numbers, exprs, &mut r);
         r
     }
 
@@ -195,7 +195,14 @@ impl Place {
         out
     }
 
-    fn facts(&self, free: &[usize], compared: &BTreeSet<(Side, Item)>, numbers: &BTreeSet<u128>, r: &mut Relation) {
+    fn facts(
+        &self,
+        free: &[usize],
+        compared: &BTreeSet<(Side, Item)>,
+        numbers: &BTreeSet<u128>,
+        exprs: &[Value],
+        r: &mut Relation,
+    ) {
         let item = |n: usize| Value::Item(self.items[n].0, self.items[n].1);
         let mut facts: Vec<Fact> = vec![];
         let mut push = |f: Fact| {
@@ -229,6 +236,42 @@ impl Place {
                 }
                 if unsigned || signed {
                     break;
+                }
+            }
+        }
+        // What one side keeps, the other may compute anew each time.
+        let index: BTreeMap<(Side, Item), usize> = self.items.iter().enumerate().map(|(n, i)| (*i, n)).collect();
+        let value = |v: &Value, s: &Sample| v.eval(s.sp, &|side, i| index.get(&(side, i)).map(|n| s.values[*n]));
+        for n in &live {
+            let w = self.items[*n].1.width();
+            let first = self.samples.first().map(|s| s.values[*n]);
+            if w < 8 || self.samples.iter().all(|s| Some(s.values[*n]) == first) {
+                continue;
+            }
+            let fits = |v: &&Value| {
+                let mut own = false;
+                v.items(&mut |s, i| own |= (s, i) == self.items[*n]);
+                !own && v.width() == Some(w) && self.samples.iter().all(|s| value(v, s) == Some(s.values[*n]))
+            };
+            if let Some(v) = exprs.iter().find(fits) {
+                push(Fact(CmpOp::Eq, item(*n), v.clone()));
+            }
+        }
+        // Values that differ, but not in their low bits: one side has cut off what the other still carries.
+        let low = |n: usize, h: u8| Value::Extract(h - 1, 0, Box::new(item(n)));
+        for (k, a) in live.iter().enumerate() {
+            let w = self.items[*a].1.width();
+            for b in &live[k + 1..] {
+                if self.items[*b].1.width() != w || w > 64 {
+                    continue;
+                }
+                let varies = |h: u8| {
+                    let first = self.samples.first().map(|s| s.values[*a] & mask(h));
+                    self.samples.iter().any(|s| Some(s.values[*a] & mask(h)) != first)
+                };
+                let same = |h: u8| self.samples.iter().all(|s| (s.values[*a] ^ s.values[*b]) & mask(h) == 0);
+                if let Some(h) = [32, 16, 8].into_iter().find(|h| *h < w && same(*h) && varies(*h)) {
+                    push(Fact(CmpOp::Eq, low(*a, h), low(*b, h)));
                 }
             }
         }

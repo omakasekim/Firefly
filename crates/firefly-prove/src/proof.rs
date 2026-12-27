@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use firefly_ir::{BinOp, CmpOp, Loc, Width};
+use firefly_ir::{BinOp, CmpOp, Expr, Loc, UnOp, Width, eval};
 use serde::{Deserialize, Serialize};
 
 /// The size of the stack area below the stack pointer at the entry that counts as the function's own frame.
@@ -87,6 +87,12 @@ pub enum Op {
     Add,
     Mul,
     Xor,
+    Sub,
+    And,
+    Or,
+    Shl,
+    LShr,
+    AShr,
 }
 
 impl Op {
@@ -95,13 +101,60 @@ impl Op {
             Op::Add => BinOp::Add,
             Op::Mul => BinOp::Mul,
             Op::Xor => BinOp::Xor,
+            Op::Sub => BinOp::Sub,
+            Op::And => BinOp::And,
+            Op::Or => BinOp::Or,
+            Op::Shl => BinOp::Shl,
+            Op::LShr => BinOp::LShr,
+            Op::AShr => BinOp::AShr,
         }
+    }
+
+    fn of(op: BinOp) -> Option<Op> {
+        use Op::*;
+        [Add, Mul, Xor, Sub, And, Or, Shl, LShr, AShr].into_iter().find(|o| o.bin() == op)
     }
 }
 
 impl Value {
     pub fn bin(op: Op, a: Value, b: Value) -> Value {
         Value::Bin(op, Box::new(a), Box::new(b))
+    }
+
+    /// The same as an expression over the locations of one side, if it can be said.
+    pub fn from_expr(side: Side, e: &Expr) -> Option<Value> {
+        let of = |e: &Expr| Some(Box::new(Value::from_expr(side, e)?));
+        Some(match e {
+            Expr::Const(w, v) => Value::Const(*w, *v),
+            Expr::Loc(Loc::Base(_)) => return None,
+            Expr::Loc(l) => Value::Item(side, Item::Loc(*l)),
+            Expr::Un(op, a) => {
+                let w = e.width().ok()?;
+                let ones = Box::new(Value::Const(w, firefly_ir::mask(w)));
+                // Minus one times something is its negative, and all ones flip every bit.
+                Value::Bin(if *op == UnOp::Not { Op::Xor } else { Op::Mul }, of(a)?, ones)
+            }
+            Expr::Bin(op, a, b) => Value::Bin(Op::of(*op)?, of(a)?, of(b)?),
+            Expr::Zext(w, a) => Value::Zext(*w, of(a)?),
+            Expr::Sext(w, a) => Value::Sext(*w, of(a)?),
+            Expr::Extract(h, l, a) => Value::Extract(*h, *l, of(a)?),
+            Expr::Load(..) | Expr::Cmp(..) | Expr::Ite(..) | Expr::Concat(..) => return None,
+        })
+    }
+
+    /// The value, if the items have the given ones.
+    pub fn eval(&self, sp: u64, item: &impl Fn(Side, Item) -> Option<u128>) -> Option<u128> {
+        let w = self.width()?;
+        let m = firefly_ir::mask(w);
+        Some(match self {
+            Value::Const(_, v) => *v,
+            Value::Sp(o) => sp.wrapping_add(*o as u64).into(),
+            Value::Item(s, i) => item(*s, *i)?,
+            Value::Bin(op, a, b) => eval::bin(op.bin(), w, a.eval(sp, item)?, b.eval(sp, item)?),
+            Value::Zext(_, a) => a.eval(sp, item)?,
+            Value::Sext(_, a) => eval::signed(a.width()?, a.eval(sp, item)?) as u128 & m,
+            Value::Extract(_, l, a) => a.eval(sp, item)? >> l & m,
+        })
     }
 
     /// The width, if the parts fit together.
@@ -142,6 +195,12 @@ impl fmt::Display for Value {
                     Op::Add => "+",
                     Op::Mul => "*",
                     Op::Xor => "^",
+                    Op::Sub => "-",
+                    Op::And => "&",
+                    Op::Or => "|",
+                    Op::Shl => "<<",
+                    Op::LShr => ">>u",
+                    Op::AShr => ">>s",
                 };
                 write!(f, "({a} {op} {b})")
             }
@@ -247,6 +306,26 @@ pub struct Cut {
 /// The place of a havoc statement: node of the cover, index of the statement.
 pub type Site = (usize, usize);
 
+/// How a question is put. In every way `unsat` means that the goals hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct How {
+    /// In the normal form of [`crate::mba`].
+    pub normal: bool,
+    /// Without the conditions that seem to have nothing to do with the goal, and without those about memory.
+    pub slice: bool,
+}
+
+/// How one question is put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Way {
+    pub cut: usize,
+    /// The number of the obligation at the cut.
+    pub question: usize,
+    /// With a number, each goal of the obligation is a question of its own, and this is about that one.
+    pub goal: Option<usize>,
+    pub how: How,
+}
+
 /// Memory that always holds the same bytes, such as the jump tables of a program.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Constant {
@@ -275,8 +354,8 @@ pub struct Proof {
     pub havoc: Vec<(Site, Site)>,
     /// What is compared at a return beside the return address, rax, the preserved registers and memory.
     pub outputs: Vec<Loc>,
-    /// Questions for which the solver needs the normal form of [`crate::mba`]: number of the cut and of the question.
-    pub normal: Vec<(usize, usize)>,
+    /// The questions that the solver cannot answer in the plain way.
+    pub ways: Vec<Way>,
     /// Assumed to be in memory whenever it is read.
     pub constants: Vec<Constant>,
     /// Bytes of the frame that a side writes at constant distances.
