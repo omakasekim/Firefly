@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Function, Loc, REGS, RSP, Stmt, Term, Width};
 use firefly_simplify::{class, live_after, number, order, reads, sweep_for, with};
 
+use crate::cname::CName;
 use crate::fold::fold;
 use crate::stack::{
     FRAME, argument, first_free, follow_frame, forget_return, forget_saved, forget_unread, hand_over, name_frame,
@@ -20,13 +21,11 @@ pub struct Names {
     pub imports: BTreeMap<u64, Callee>,
     /// What is known of a number in a function: the text at that address, or the name behind a hash.
     pub notes: BTreeMap<(u64, u128), String>,
-    /// A better name for the function itself, if somebody has one.
-    pub own: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Callee {
-    pub name: String,
+    pub name: CName,
     /// `None`: not known.
     pub shape: Option<Shape>,
 }
@@ -863,7 +862,7 @@ fn result(f: &Function, names: &Names) -> Width {
 }
 
 /// The name of the lower part of a register.
-fn lower(r: u8, w: Width) -> String {
+pub(crate) fn lower(r: u8, w: Width) -> String {
     let old = ["a", "c", "d", "b", "sp", "bp", "si", "di"];
     let name = REGS[usize::from(r)];
     match (old.get(usize::from(r)), w) {

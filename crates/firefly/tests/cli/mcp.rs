@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::common::{ALL, Place};
 use serde_json::{Value, json};
 
-struct Client {
+pub struct Client {
     child: Child,
     to: Option<ChildStdin>,
     from: BufReader<ChildStdout>,
@@ -15,7 +15,7 @@ struct Client {
 }
 
 impl Client {
-    fn new(p: &Place, args: &[&str]) -> Client {
+    pub fn new(p: &Place, args: &[&str]) -> Client {
         let mut all = vec!["mcp"];
         all.extend(args);
         let mut child =
@@ -67,21 +67,21 @@ impl Client {
     }
 
     #[track_caller]
-    fn good(&mut self, tool: &str, arguments: Value) -> Value {
+    pub fn good(&mut self, tool: &str, arguments: Value) -> Value {
         let (v, bad) = self.call(tool, arguments);
         assert!(!bad, "{tool}: {v}");
         v
     }
 
     #[track_caller]
-    fn bad(&mut self, tool: &str, arguments: Value) -> String {
+    pub fn bad(&mut self, tool: &str, arguments: Value) -> String {
         let (v, bad) = self.call(tool, arguments);
         assert!(bad, "{tool}: {v}");
         v["error"].as_str().unwrap().into()
     }
 
     /// Closes the input: the server has to end by itself.
-    fn end(mut self) {
+    pub fn end(mut self) {
         self.to = None;
         let start = Instant::now();
         while self.child.try_wait().unwrap().is_none() {

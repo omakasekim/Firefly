@@ -8,6 +8,7 @@ use firefly_ir::{BinOp, CmpOp, Expr, Loc, UnOp, Width, eval, mask};
 use firefly_simplify::class;
 
 use crate::shape::table;
+use crate::text::comment;
 
 /// Binding strength of the operators of C, the strongest highest.
 mod prec {
@@ -227,7 +228,11 @@ fn ones(m: u128) -> u128 {
 }
 
 /// Writes expressions of one function.
-pub struct Printer<'a>(pub &'a dyn Places);
+pub struct Printer<'a> {
+    pub places: &'a dyn Places,
+    /// Whether it is for a comment: no other one can begin there.
+    pub comment: bool,
+}
 
 impl Printer<'_> {
     /// The value for a place with `w` bits, for a parameter or a result.
@@ -294,7 +299,7 @@ impl Printer<'_> {
 
     /// What is in memory at an address.
     pub fn memory(&self, bytes: u8, addr: &Expr) -> String {
-        match self.0.item(bytes, addr) {
+        match self.places.item(bytes, addr) {
             Some((name, Expr::Const(_, 0))) => format!("*{name}"),
             Some((name, Expr::Const(w, c))) => format!("{name}[{}]", decimal(w, c)),
             Some((name, i)) => format!("{name}[{}]", self.text(&i).stripped().s),
@@ -312,7 +317,8 @@ impl Printer<'_> {
 
     fn constant(&self, c: u128) -> Text {
         let t = Text::constant(c);
-        match self.0.note(c) {
+        match self.places.note(c).map(comment) {
+            Some(note) if self.comment => Text { s: format!("{} ({note})", t.s), ..t },
             Some(note) => Text { s: format!("{} /* {note} */", t.s), ..t },
             None => t,
         }
@@ -341,7 +347,7 @@ impl Printer<'_> {
 
     /// The address of an element, told from a pointer: `p + 1`.
     fn pointer(&self, e: &Expr, bytes: u8) -> Option<Text> {
-        let (name, index) = self.0.item(bytes, e)?;
+        let (name, index) = self.places.item(bytes, e)?;
         let (s, p) = match index {
             Expr::Const(_, 0) => (name, ATOM),
             Expr::Const(w, c) if eval::signed(w, c) < 0 => {
@@ -370,7 +376,7 @@ impl Printer<'_> {
     fn pointers(&self, op: CmpOp, a: &Expr, b: &Expr) -> Option<(Text, Text)> {
         let fixed = |e: &Expr, n: u8| {
             let zero = matches!((op, e), (CmpOp::Eq | CmpOp::Ne, Expr::Const(_, 0)));
-            let known = zero || matches!(self.0.item(n, e), Some((_, Expr::Const(..))));
+            let known = zero || matches!(self.places.item(n, e), Some((_, Expr::Const(..))));
             known.then(|| self.pointer(e, n).unwrap_or_else(|| Text::constant(0)))
         };
         if matches!(op, CmpOp::Slt | CmpOp::Sle) || matches!((a, b), (Expr::Const(..), Expr::Const(..))) {
@@ -413,7 +419,9 @@ impl Printer<'_> {
         // As people write it: first what the function computes, then what it was given, a number last.
         let still = |e: &Expr| {
             let mut computed = false;
-            e.visit(&mut |e| computed |= matches!(e, Expr::Load(..)) || matches!(e, Expr::Loc(l) if !self.0.given(*l)));
+            e.visit(&mut |e| {
+                computed |= matches!(e, Expr::Load(..)) || matches!(e, Expr::Loc(l) if !self.places.given(*l))
+            });
             if matches!(e, Expr::Const(..)) { 2 } else { u8::from(!computed) }
         };
         let turned = still(a) > still(b);
@@ -457,7 +465,7 @@ impl Printer<'_> {
                 return done(format!("(i{}){}", class(w), at(&Text::constant(*c), UNARY)), UNARY);
             }
             Expr::Sext(_, a) => return self.with_sign(a),
-            Expr::Load(n, a) if self.0.item(*n, a).is_none() => {
+            Expr::Load(n, a) if self.places.item(*n, a).is_none() => {
                 return done(self.memory_as(&format!("i{w}"), *n, a), UNARY);
             }
             _ if w == 1 => {
@@ -670,8 +678,10 @@ impl Printer<'_> {
             Expr::Un(UnOp::Neg, a) if w == 1 => self.text(a),
             Expr::Bin(op, a, b) if w == 1 => self.one_bit(*op, a, b),
             Expr::Const(_, c) => self.constant(*c),
-            Expr::Loc(l) if self.0.points(*l) => Text { p: UNARY, ..Text::atom(format!("(u64){}", self.0.loc(*l)), w) },
-            Expr::Loc(l) => Text::atom(self.0.loc(*l), w),
+            Expr::Loc(l) if self.places.points(*l) => {
+                Text { p: UNARY, ..Text::atom(format!("(u64){}", self.places.loc(*l)), w) }
+            }
+            Expr::Loc(l) => Text::atom(self.places.loc(*l), w),
             // Bytes count as numbers do.
             Expr::Bin(BinOp::Add | BinOp::Sub, ..) if let Some(p) = self.pointer(e, 1) => {
                 Text { p: UNARY, ..Text::atom(format!("(u64){}", at(&p, UNARY)), w) }

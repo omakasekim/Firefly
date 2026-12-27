@@ -22,6 +22,11 @@ fn hidden(c: char) -> bool {
         || matches!(c, '\u{e0000}'..='\u{e007f}')
 }
 
+/// For a comment in C: nothing in it ends the comment, or looks as if another one began.
+pub fn comment(s: &str) -> String {
+    short(s, 200).replace("*/", "* /").replace("/*", "/ *")
+}
+
 /// For Markdown, outside of code.
 pub fn markdown(s: &str) -> String {
     let mut out = String::new();
@@ -108,6 +113,7 @@ mod tests {
     fn hostile_names() {
         assert_eq!(short("a\nb\u{202e}c", 9), "a b c");
         assert_eq!(short("abcdef", 3), "abc...");
+        assert_eq!(comment("a */ b(); /* c /*/ \n"), "a * / b(); / * c / * /  ");
         assert_eq!(markdown("[x](http://y) `z`"), "\\[x\\](http://y) \\`z\\`");
         assert_eq!(code("a`b|c"), "`a'b\u{a6}c`");
         assert_eq!(html("<script>\"'&\u{1b}"), "&lt;script&gt;&quot;&#39;&amp;\u{fffd}");

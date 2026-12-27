@@ -16,9 +16,11 @@ use firefly_lift::{CallSite, Edge, Image, Limits, TRAP_HOLE};
 use firefly_prove::{Certificate, Error as ProveError};
 use firefly_store::{Call, Exchange, Flow, FunctionRow, Level, NewRewrite, Rejected, Rewrite, Status, Store, Task};
 use firefly_triage::Triage;
+use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Trouble};
 use crate::builtin::builtin;
+use crate::cname::{self, CName, Whose};
 use crate::contract::{self, Before, Proposal, Role};
 use crate::gate::{self, Judged, Proven, Settings};
 use crate::known::known;
@@ -168,6 +170,64 @@ fn flows(image: &Image, addr: u64, holes: bool) -> Vec<Flow> {
     c.blocks.iter().flat_map(|b| b.next.iter().map(|e| edge(b.addr, e))).collect()
 }
 
+/// What the C text has to know of a place in the file besides the functions that are analysed.
+#[derive(Debug, Serialize, Deserialize)]
+struct Place {
+    /// What the function there, or the one whose address is kept there, is called in the C text.
+    c: String,
+    /// The name of a function from outside.
+    import: Option<String>,
+}
+
+/// All functions from outside, with their stubs at these addresses, and those of the file that have another name in the C text.
+fn places(image: &Image, stubs: &[u64]) -> BTreeMap<u64, Place> {
+    let mut names = cname::Names::default();
+    for i in &image.imports {
+        names.add(&i.name, Whose::Outside(i.library.as_ref().map(|l| l.to_ascii_lowercase())));
+    }
+    let named = image.symbols.iter().map(|s| s.addr).chain(image.exports.iter().map(|e| e.addr));
+    let named = named.filter(|a| image.import_at_stub(*a).is_none());
+    let named: BTreeMap<u64, &str> = named.filter_map(|a| Some((a, image.name_at(a)?))).collect();
+    for (a, name) in &named {
+        names.add(name, Whose::At(*a));
+    }
+    let mut out = BTreeMap::new();
+    for (a, name) in named {
+        let c = names.name(name, a).to_string();
+        if c != name {
+            out.insert(a, Place { c, import: None });
+        }
+    }
+    let slots = image.imports.iter().filter_map(|i| Some((i.slot?, &*i.name)));
+    let stubs = stubs.iter().filter_map(|a| Some((*a, image.import_at_stub(*a)?)));
+    for (a, name) in slots.chain(stubs) {
+        out.insert(a, Place { c: names.name(name, a).to_string(), import: Some(name.into()) });
+    }
+    out
+}
+
+/// Keeps what the C text has to know of the file.
+pub fn remember(store: &Store, image: &Image) -> Result<(), String> {
+    let stubs = firefly_lift::functions(image).into_iter().filter(|f| f.stub).map(|f| f.addr);
+    let all = places(image, &stubs.collect::<Vec<_>>());
+    store.set_meta("places", &serde_json::to_string(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+/// The function at an address, as others call it.
+fn called(places: &BTreeMap<u64, Place>, addr: u64, name: &str, abi: Abi) -> Callee {
+    let place = places.get(&addr);
+    Callee {
+        name: place.and_then(|p| CName::stored(&p.c, addr)).unwrap_or_else(|| CName::new(name, addr)),
+        shape: place.and_then(|p| known(p.import.as_ref()?, abi)),
+    }
+}
+
+/// Those whose address is kept somewhere, by that place.
+fn imports(places: &BTreeMap<u64, Place>, abi: Abi) -> BTreeMap<u64, Callee> {
+    let import = |(a, p): (&u64, &Place)| Some((*a, called(places, *a, p.import.as_ref()?, abi)));
+    places.iter().filter_map(import).collect()
+}
+
 /// The names of all functions that are known, what they take and what they give back.
 pub fn names(store: &Store) -> firefly_store::Result<Names> {
     let mut names = Names::default();
@@ -175,27 +235,26 @@ pub fn names(store: &Store) -> firefly_store::Result<Names> {
     // It is the same for all of them.
     let one = functions.iter().find_map(|f| text::parse(f.original.as_deref()?).ok());
     let abi = one.map_or(Abi::SysV, |f| f.abi);
-    let outside: BTreeMap<u64, String> =
-        store.meta("imports")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let places: BTreeMap<u64, Place> =
+        store.meta("places")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     for c in store.calls()? {
         if let (Some(to), Some(name)) = (c.to, c.name) {
-            let shape = outside.get(&to).and_then(|n| known(n, abi));
-            names.functions.insert(to, Callee { name: short(&name, 80), shape });
+            names.functions.insert(to, called(&places, to, &name, abi));
         }
     }
-    names.imports = outside.into_iter().map(|(a, name)| (a, Callee { shape: known(&name, abi), name })).collect();
+    names.imports = imports(&places, abi);
     let simpler: BTreeMap<u64, String> =
         store.rewrites()?.into_iter().filter(|r| r.current).map(|r| (r.function, r.text)).collect();
     let mut read = Vec::new();
-    let mut places = Vec::new();
+    let mut sizes = Vec::new();
     for f in functions {
-        places.push((f.addr, f.size));
+        sizes.push((f.addr, f.size));
         let ir = simpler.get(&f.addr).or(f.original.as_ref());
         read.extend(ir.and_then(|t| text::parse(t).ok()).map(|x| (f.addr, x)));
-        names.functions.insert(f.addr, Callee { name: short(&f.name, 80), shape: None });
+        names.functions.insert(f.addr, Callee { shape: None, ..called(&places, f.addr, &f.name, abi) });
     }
     if let Ok(Some(t)) = stored_triage(store) {
-        names.notes = crate::triage::notes(&t, &places);
+        names.notes = crate::triage::notes(&t, &sizes);
     }
     // Twice, so that one that only hands on what it gets is known from what its callee takes.
     for _ in 0..2 {
@@ -236,11 +295,7 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     let addrs: Vec<u64> = rows.iter().map(|r| r.addr).collect();
     let mut store = Store::open(&plan.dir, &sample.about).map_err(text)?;
     store.set_meta("solver", &version).map_err(text)?;
-    // With the stubs that only jump to one of them.
-    let stubs = firefly_lift::functions(&sample.image).into_iter().filter(|f| f.stub);
-    let imports: BTreeMap<u64, String> =
-        slots(&sample.image).chain(stubs.map(|f| (f.addr, short(&f.name, 80)))).collect();
-    store.set_meta("imports", &serde_json::to_string(&imports).map_err(|e| e.to_string())?).map_err(text)?;
+    remember(&store, &sample.image)?;
     store.add_functions(&rows).map_err(text)?;
     store.plan("lift", &addrs).map_err(text)?;
     if plan.again {
@@ -467,24 +522,20 @@ fn lift_one(s: &Shared, image: &Image, t: &Task) -> Done {
     Done::Finished(String::new())
 }
 
-/// The names behind the calls of one function.
+/// The names of one function and of those that it calls.
 pub fn callees(image: &Image, f: &Function) -> Names {
-    let imports: BTreeMap<u64, Callee> =
-        slots(image).map(|(a, name)| (a, Callee { shape: known(&name, image.abi), name })).collect();
-    let callee = |b: &Block| match b.term {
-        Some(Term::Call(Expr::Const(_, a), _)) => {
-            let a = a as u64;
-            let name = short(image.name_at(a)?, 80);
-            Some((a, Callee { name, shape: image.import_at_stub(a).and_then(|n| known(n, image.abi)) }))
-        }
+    let to = |b: &Block| match b.term {
+        Some(Term::Call(Expr::Const(_, a), _)) => Some(a as u64),
         _ => None,
     };
-    Names { functions: f.blocks.iter().filter_map(callee).collect(), imports, ..Names::default() }
-}
-
-/// Where the loader puts the addresses of functions from outside, and their names.
-fn slots(image: &Image) -> impl Iterator<Item = (u64, String)> + '_ {
-    image.imports.iter().filter_map(|i| Some((i.slot?, short(&i.name, 80))))
+    let all: Vec<u64> = f.blocks.iter().filter_map(to).chain([f.addr]).collect();
+    let places = places(image, &all);
+    let callee = |a: &u64| Some((*a, called(&places, *a, image.name_at(*a)?, image.abi)));
+    Names {
+        functions: all.iter().filter_map(callee).collect(),
+        imports: imports(&places, image.abi),
+        ..Names::default()
+    }
 }
 
 /// The proven form of a function, if there is one.
@@ -826,7 +877,7 @@ fn facts(s: &Shared, c: &Current) -> Vec<String> {
     if let Ok(calls) = s.store().calls() {
         let mut seen = Vec::new();
         for x in calls.iter().filter(|x| x.from == c.row.addr) {
-            let known = x.to.and_then(|t| s.names.functions.get(&t)).map(|n| n.name.clone());
+            let known = x.to.and_then(|t| s.names.functions.get(&t)).map(|n| n.name.to_string());
             if let Some(n) = x.name.clone().or(known)
                 && !seen.contains(&n)
             {

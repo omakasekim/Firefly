@@ -1,0 +1,113 @@
+//! Names with which a file wants to be in the way.
+
+use crate::common::{HOSTILE, Place, compile, exe, json};
+use crate::mcp::Client;
+
+fn hex(code: &[u8]) -> String {
+    code.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Functions with these names. Each calls the one before it, and leaves the address of a text that has its name in rdx.
+fn hostile(names: &[&str]) -> Vec<(String, String)> {
+    let n = names.len() as i32;
+    let (mut all, mut texts) = (vec![], vec![]);
+    for (i, name) in (0..).zip(names) {
+        let (call, text) = (32 * ((i + n - 1) % n - i) - 12, 32 * n + 64 * i - 32 * i - 21);
+        // push rbx; mov ebx, edi; lea edi, [rdi + 2 * rsi + i + 1]; call; add eax, ebx; lea rdx, [rip + text]; pop rbx; ret
+        let code = [
+            &[0x53, 0x89, 0xfb, 0x8d, 0x7c, 0x77, i as u8 + 1, 0xe8][..],
+            &call.to_le_bytes(),
+            &[0x01, 0xd8, 0x48, 0x8d, 0x15],
+            &text.to_le_bytes(),
+            &[0x5b, 0xc3],
+        ];
+        all.push((name.to_string(), hex(&code.concat())));
+        let ascii: String = name.chars().filter(|c| matches!(c, ' '..='~')).collect();
+        let mut text = format!("a text */ of /* {ascii} */ {ascii}").into_bytes();
+        text.truncate(63);
+        text.resize(64, 0);
+        texts.extend(text);
+    }
+    all.push(("texts".into(), hex(&texts)));
+    all
+}
+
+/// What a function calls itself, and what it calls the one that it calls.
+fn own_and_called(text: &str) -> (String, String) {
+    let call = text.lines().find_map(|l| l.strip_prefix("    eax = ")).unwrap_or_else(|| panic!("no call:\n{text}"));
+    let head = text.split('(').next().unwrap();
+    (head.rsplit(' ').next().unwrap().into(), call.split('(').next().unwrap().into())
+}
+
+#[test]
+fn a_file_that_wants_to_be_in_the_way() {
+    let p = Place::new();
+    let names: Vec<&str> = HOSTILE.iter().copied().chain(["twice", "twice", "check"]).collect();
+    let stay = ["a_b", "foo_cold", "memcpy", "main", "check"];
+    let functions = hostile(&names);
+    let functions: Vec<(&str, &str)> = functions.iter().map(|(n, c)| (&**n, &**c)).collect();
+    p.sample(&functions);
+    p.run(&["run", "sample.elf", "-o", "out", "--time", "20"]).ends(0);
+    let r = json(&p.path("out"));
+    let all = r["functions"].as_array().unwrap();
+    let of = |n: usize| {
+        let addr = format!("{:#x}", 0x401000 + 32 * n);
+        all.iter().find(|f| f["addr"] == *addr).and_then(|f| f["pseudo_c"].as_str()).unwrap().to_string()
+    };
+    let texts: Vec<String> = (0..names.len()).map(of).collect();
+    compile(&texts, &[]);
+    let mut c = Client::new(&p, &["--allow", "."]);
+    for (n, text) in texts.iter().enumerate() {
+        // Those who call a function call it what it calls itself, and the comment with the text ends where it should.
+        let (own, called) = own_and_called(text);
+        assert_eq!(called, own_and_called(&texts[(n + names.len() - 1) % names.len()]).0, "{text}");
+        let remark = text.lines().find(|l| l.contains("/* left in rdx: ")).unwrap_or_else(|| panic!("{text}"));
+        assert!(remark.ends_with("\") */") && remark.matches("*/").count() == 1, "{text}");
+        assert_eq!(own.ends_with(&format!("_{:x}", 0x401000 + 32 * n)), !stay.contains(&names[n]), "{text}");
+        // It is the same wherever it is shown.
+        let addr = format!("{:#x}", 0x401000 + 32 * n);
+        assert_eq!(p.run(&["show", "out", &addr]).ends(0).out(), *text);
+        let lifted = c.good("get_pseudo_code", serde_json::json!({"path": "sample.elf", "function": addr}));
+        assert_eq!(own_and_called(lifted["code"].as_str().unwrap()), (own, called));
+    }
+    let markdown = std::fs::read_to_string(p.path("out/report.md")).unwrap();
+    let blocks: Vec<String> =
+        markdown.split("```c\n").skip(1).map(|b| b.split("```").next().unwrap().to_string()).collect();
+    assert!(texts.iter().all(|t| blocks.contains(&t.replace('`', "'"))));
+    c.end();
+}
+
+#[test]
+fn imports_that_want_to_be_in_the_way() {
+    let imports = [
+        ("a.dll", "int", "int_140002000"),
+        ("a.dll", "Evil(); return 1; }  /*", "Evil_return_1_140002010"),
+        ("a.dll", "#7", "ordinal_7_140002020"),
+        // Two functions of two libraries.
+        ("a.dll", "init", "init_140002030"),
+        ("b.dll", "init", "init_140002040"),
+        ("a.dll", "edi", "edi_140002050"),
+        ("a.dll", "Sleep@4", "Sleep_4_140002060"),
+        ("KERNEL32.dll", "GetLastError", "GetLastError"),
+    ];
+    // sub rsp, 28h; call [rip + ...] for each; add rsp, 28h; ret
+    let mut code = vec![0x48, 0x83, 0xec, 0x28];
+    for n in 0..imports.len() {
+        let next = 0x1000 + code.len() as u32 + 6;
+        code.extend([0xff, 0x15]);
+        code.extend((0x2000 + 16 * n as u32 - next).to_le_bytes());
+    }
+    code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let p = Place::new();
+    p.write("imports.exe", &exe(&code, &imports.map(|i| (i.0, i.1))));
+    p.run(&["run", "imports.exe", "-o", "out", "--time", "20"]).ends(0);
+    let text = p.run(&["show", "out", "0x140001000"]).ends(0).out();
+    let mut rest = &*text;
+    for (_, _, name) in imports {
+        rest = rest
+            .split_once(&format!(" {name}("))
+            .unwrap_or_else(|| panic!("no call of {name} in its place:\n{text}"))
+            .1;
+    }
+    compile(&[text], &imports.map(|i| i.2.to_string()));
+}

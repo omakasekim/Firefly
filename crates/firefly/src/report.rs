@@ -10,7 +10,7 @@ use firefly_store::{Exchange, Level, Manifest, Note, Rejected, Sample, Status, S
 use firefly_triage::Triage;
 use serde::Serialize;
 
-use crate::pseudo::{Callee, Names, pseudo_c};
+use crate::pseudo::{Names, pseudo_c};
 use crate::text::{code, count, hex_addresses, html, markdown, short};
 use crate::{triage, work};
 
@@ -108,7 +108,8 @@ pub fn make(store: &Store) -> Result<Report, String> {
     let rewrites = store.rewrites().map_err(e)?;
     let rejected = store.rejected().map_err(e)?;
     let names: Names = work::names(store).map_err(e)?;
-    let name = |a: u64| names.functions.get(&a).map_or_else(|| format!("sub_{a:x}"), |c: &Callee| c.name.clone());
+    let own: BTreeMap<u64, &str> = functions.iter().map(|f| (f.addr, &*f.name)).collect();
+    let name = |a: u64| own.get(&a).map_or_else(|| format!("sub_{a:x}"), |n| short(n, 200));
     let triage = work::stored_triage(store)?;
     let mut counts = Counts { functions: functions.len(), guesses: notes.len(), ..Counts::default() };
     counts.refuted = rejected.iter().filter(|r| r.outcome == "refuted").count();

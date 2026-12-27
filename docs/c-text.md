@@ -19,6 +19,9 @@ What it leaves out, because no caller and no callee can use it:
 
 What it adds, because the code shows it:
 
+- A function goes by its name in the file. If that is no name in C, such as `foo.cold`, if it means something else there or in
+  this text, such as `int` or `edi`, or if several functions have it, the address comes behind it: `foo_cold_6e9`. A function
+  without a name is `sub_6e9`.
 - A parameter is a number with as many bits as are read of it. `ecx` and `cl` are the names of the lower 32 and 8 bits of
   `rcx`, as in assembly.
 - A parameter is a pointer such as `u32 *rdi` if the function only reads and writes values of one size with it.
@@ -46,9 +49,10 @@ the call, which can be too few or too many. A call through a slot of the import 
 
 ## Definitions
 
-With these lines in front, and a declaration for each function that is called, a C compiler takes the text. It has to be told
-that signed numbers and addresses wrap around, and that memory can be read as another type than it was written as:
-`-fno-strict-overflow -fno-strict-aliasing`.
+With these lines in front, and a declaration for each function that is called, a C compiler takes the text, whatever names the
+file has. It has to be told that `main` and the names of the C library mean nothing special, that signed numbers and addresses
+wrap around, and that memory can be read as another type than it was written as:
+`-std=gnu11 -ffreestanding -fno-strict-overflow -fno-strict-aliasing`.
 
 C leaves open what a shift by the width of a number or more gives, and a division by 0. Firefly means 0 for the first, with the
 sign in all bits for `>>` of a signed number, and all ones for the second. In compiled code neither happens: the processor

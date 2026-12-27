@@ -397,6 +397,9 @@ impl Server {
             let t = serde_json::to_string(&crate::triage::run(l, vec![])).map_err(|e| e.to_string())?;
             s.set_meta("triage", &t).map_err(e)?;
         }
+        if s.meta("places").map_err(e)?.is_none() {
+            work::remember(&s, &l.image)?;
+        }
         if s.function(f.addr).map_err(e)?.is_none_or(|f| f.status != Status::Lifted) {
             work::store_lifted(&mut s, &l.image, f, true)?;
         }

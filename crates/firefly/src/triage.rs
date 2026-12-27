@@ -101,16 +101,15 @@ pub fn facts(t: &Triage, addr: u64, size: Option<u64>) -> Vec<String> {
 }
 
 /// What stands behind the numbers in the code of these functions (address and size): the text at an address, or the name
-/// behind a hash. It becomes a remark in the C text, so nothing in it may end one.
+/// behind a hash.
 pub fn notes(t: &Triage, functions: &[(u64, Option<u64>)]) -> BTreeMap<(u64, u128), String> {
-    let safe = |s: &str| short(s, 60).replace("*/", "* /");
     let mut out = BTreeMap::new();
     for s in &t.strings {
         // What is built on the stack has no address.
         let (Some(at), false) = (s.addr, matches!(s.encoding, Encoding::Stack | Encoding::StackUtf16)) else {
             continue;
         };
-        let mut note = format!("\"{}\"", safe(&s.text));
+        let mut note = format!("\"{}\"", short(&s.text, 60));
         if !matches!(s.encoding, Encoding::Ascii | Encoding::Utf8) {
             note += &format!(", {}", word(s.encoding));
         }
@@ -124,7 +123,7 @@ pub fn notes(t: &Triage, functions: &[(u64, Option<u64>)]) -> BTreeMap<(u64, u12
         let Some((f, size)) = before.checked_sub(1).map(|n| functions[n]) else { continue };
         if at - f < size.unwrap_or(1) {
             let sure = if h.sure { "" } else { ", or by chance" };
-            out.insert((f, h.hash.into()), format!("{} by {}{sure}", safe(&h.name), safe(&h.algorithm)));
+            out.insert((f, h.hash.into()), format!("{} by {}{sure}", short(&h.name, 60), short(&h.algorithm, 60)));
         }
     }
     out

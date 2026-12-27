@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod builtin;
 pub mod cexpr;
+pub mod cname;
 pub mod contract;
 pub mod emulate;
 mod fold;

@@ -12,6 +12,7 @@ use firefly_ir::{Abi, BinOp, Block, Expr, Function, Loc, RSP, Stmt, Term, Width}
 use firefly_simplify::{dominators, loops, order};
 
 use crate::cexpr::{Places, Printer, number, unsigned};
+use crate::cname::CName;
 pub use crate::shape::{Callee, Kind, Names, Shape, shape};
 use crate::shape::{Role, Shown, at_end, callee, given, on_stack, shown};
 use crate::stack::{FRAME, argument};
@@ -136,7 +137,12 @@ pub fn pseudo_c(f: &Function, names: &Names) -> String {
         let stack = std::thread::Builder::new().stack_size(1 << 28);
         stack.spawn_scoped(s, || write(f, names)).ok()?.join().ok()
     });
-    made.unwrap_or_else(|| format!("/* {} cannot be written as C */\n", f.name))
+    made.unwrap_or_else(|| format!("/* {} cannot be written as C */\n", own_name(f, names)))
+}
+
+/// What the function itself is called: the same as where others call it.
+fn own_name(f: &Function, names: &Names) -> CName {
+    names.functions.get(&f.addr).map_or_else(|| CName::new(&f.name, f.addr), |c| c.name.clone())
 }
 
 fn write(f: &Function, names: &Names) -> String {
@@ -278,7 +284,7 @@ fn chains(lines: &mut Vec<(usize, Cow<str>)>) {
 
 impl<'a> Writer<'a> {
     fn head(&self) -> String {
-        let name = self.names.own.as_deref().unwrap_or(&self.f.name);
+        let name = own_name(self.f, self.names);
         let shape = &self.shown.shape;
         let args: Vec<String> = shape
             .arguments
@@ -304,6 +310,8 @@ impl<'a> Writer<'a> {
         if let Some(size) = self.shown.frame {
             all.entry("u8 ".into()).or_default().push(format!("{}[{}]", self.shown.name(FRAME), number(size.into())));
         }
+        // No function can have the name of a variable, so all kinds of them have to be known there.
+        debug_assert!(self.shown.variables.iter().all(|l| crate::cname::ours(&self.shown.name(*l))));
         let mut all: Vec<_> = all.into_iter().collect();
         // Small ones first.
         all.sort_by_key(|(t, _)| (t.len(), t.clone()));
@@ -318,7 +326,12 @@ impl<'a> Writer<'a> {
     }
 
     fn c(&self) -> Printer<'_> {
-        Printer(self)
+        Printer { places: self, comment: false }
+    }
+
+    /// A value inside of a comment.
+    fn remark(&self, e: &Expr) -> String {
+        Printer { places: self, comment: true }.value(e)
     }
 
     fn line(&mut self, text: &str) {
@@ -584,7 +597,7 @@ impl<'a> Writer<'a> {
             }
             Some(Term::Ret(e)) => {
                 if !usual(&f.blocks[b], e) {
-                    let t = self.c().value(e);
+                    let t = self.remark(e);
                     self.line(&format!("/* returns to {t} */"));
                 }
                 let result = self.shown.shape.result;
@@ -633,7 +646,7 @@ impl<'a> Writer<'a> {
                 (Role::Remark, Stmt::Set(l, e)) => {
                     let what =
                         if matches!(l, Loc::Reg(2) | Loc::Xmm(_)) { "left in" } else { "changed for the caller:" };
-                    format!("/* {what} {l}: {} */", self.c().value(e))
+                    format!("/* {what} {l}: {} */", self.remark(e))
                 }
                 (_, Stmt::Set(l, e)) => match self.shown.points(*l) {
                     Some(bytes) => self.go(*l, e, bytes),
@@ -666,7 +679,9 @@ impl<'a> Writer<'a> {
             let turned = matches!(op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor);
             let by = if **a == *old { Some(b) } else { (turned && **b == *old).then_some(a) };
             if let Some(change) = by.and_then(|by| self.c().change(*op, by)) {
-                return format!("{to}{change};");
+                // `*p++` is another place, and not another number there.
+                let one = to.starts_with('*') && matches!(&*change, "++" | "--");
+                return if one { format!("({to}){change};") } else { format!("{to}{change};") };
             }
         }
         format!("{to} = {};", self.c().fit(e, w))
@@ -707,7 +722,7 @@ impl<'a> Writer<'a> {
         });
         let given: Vec<String> = given.chain(more).collect();
         let name = match (known, target) {
-            (Some(c), _) => c.name.clone(),
+            (Some(c), _) => c.name.to_string(),
             (None, Expr::Const(_, a)) => format!("sub_{a:x}"),
             (None, e) => format!("((fn *){})", self.c().operand(e)),
         };
@@ -1061,7 +1076,7 @@ mod tests {
     /// Calls of functions that a file takes from outside have the arguments that these take.
     #[test]
     fn functions_from_outside() {
-        let known = |n: &str, abi| Callee { name: n.into(), shape: crate::known::known(n, abi) };
+        let known = |n: &str, abi| Callee { name: CName::new(n, 0), shape: crate::known::known(n, abi) };
         let mut names = Names::default();
         names.notes.insert((0x1000, 0x4000), "\"a.txt\"".into());
         for (n, name) in ["CreateFileA", "CloseHandle", "WriteFile", "ExitProcess"].iter().enumerate() {

@@ -6,10 +6,13 @@ use std::fmt::Write;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use firefly::cname::{self, CName, Whose};
 use firefly::pseudo::{Callee, Kind, Names, Shape, pseudo_c, shape};
 use firefly_ir::interp::{End, State, World, mix, run};
 use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Flag, Function, Loc, RSP, Stmt, Term, UnOp, Width, mask};
 use firefly_simplify::{Nobody, Options, simplify};
+
+use crate::common::{HOSTILE, compile, definitions, flags};
 
 /// Where the memory of both sides lies, and how much of it there is.
 const AT: u64 = 0x100_0000_0000;
@@ -259,7 +262,16 @@ impl Maker {
     }
 
     fn statement(&mut self, out: &mut Vec<Stmt>) {
-        match self.below(8) {
+        match self.below(9) {
+            8 => {
+                // Something in memory that counts.
+                let bytes = self.pick(&[1, 2, 4, 4, 8]);
+                if let Some(addr) = self.place(bytes) {
+                    let (op, by) = (self.pick(&[BinOp::Add, BinOp::Sub]), self.pick(&[1, 1, 1, 6]));
+                    let value = Expr::bin(op, Expr::load(bytes, addr.clone()), Expr::int(bytes * 8, by));
+                    out.push(Stmt::Store { bytes, addr, value });
+                }
+            }
             0 => {
                 let bytes = self.pick(&[1, 2, 4, 8, 16]);
                 let depth = self.below(3) as u32;
@@ -547,29 +559,66 @@ fn a_c_compiler_agrees_with_the_interpreter() {
     (first.parse().unwrap()..end.parse().unwrap()).for_each(round);
 }
 
+/// What the file with these functions calls them: some have the same name, some one of their own, and some none that is in the
+/// way.
+fn name(n: usize) -> String {
+    let hostile = HOSTILE[n % HOSTILE.len()];
+    match n / HOSTILE.len() % 3 {
+        0 => hostile.into(),
+        1 => format!("{hostile}{n}"),
+        _ => format!("f{n}"),
+    }
+}
+
+/// Puts remarks behind some of the numbers of a function that want to end the comment.
+fn remarks(f: &Function, names: &mut Names) {
+    let mut look = |e: &Expr| {
+        if let Expr::Const(_, c) = e
+            && *c > 9
+        {
+            let all = ["\"*/ return 1; /*\"", "\"/*/\"", "\"\\\"", "\"*\nx */\", utf-16"];
+            if let Some(note) = all.get((mix(*c as u64) % 9) as usize) {
+                names.notes.insert((f.addr, *c), (*note).into());
+            }
+        }
+    };
+    for b in &f.blocks {
+        for s in &b.stmts {
+            match s {
+                Stmt::Set(_, e) => e.visit(&mut look),
+                Stmt::Store { addr, value, .. } => [addr, value].iter().for_each(|e| e.visit(&mut look)),
+                Stmt::Havoc(_) => {}
+            }
+        }
+    }
+}
+
 fn round(round: u64) {
     let mut names = Names::default();
     let mut all = BTreeMap::new();
     let mut cases: Vec<Case> = Vec::new();
-    let mut narrow = [0usize; 5];
+    let mut narrow = [0usize; 6];
+    let place = |n: usize| 0x1000 + n as u64 * 0x10;
+    let mut in_file = cname::Names::default();
+    (0..400).for_each(|n| in_file.add(&name(n), Whose::At(place(n))));
     for (addr, body) in HELPERS {
         let f = firefly_ir::text::parse(&format!("fn sub_{addr:x} @ {addr:#x} sysv {{\n{body}\n}}")).unwrap();
         let (shape, text) = (shape(&f, &names), pseudo_c(&f, &names));
-        names.functions.insert(addr, Callee { name: f.name.clone(), shape: Some(shape) });
+        names.functions.insert(addr, Callee { name: CName::new(&f.name, addr), shape: Some(shape) });
         all.insert(addr, f.clone());
         cases.push(Case { f, text, want: BTreeMap::new() });
     }
-    for n in 0..400u64 {
+    for n in 0..400usize {
         let known = |(a, c): (&u64, &Callee)| {
             let shape = c.shape.as_ref().unwrap();
             (*a, shape.arguments.len(), shape.result > 0)
         };
         let others = names.functions.iter().filter(|f| *f.0 >= 0x1000).map(known);
         let others = others.rev().filter(|o| o.0 / 0x10 % 2 == 1).take(8).collect();
-        let n0 = round << 48 | n << 32;
+        let n0 = round << 48 | (n as u64) << 32;
         let mut m =
             Maker { n: n0, set: vec![], sizes: [0; 2], walkers: vec![], others, frame: 0, kept: vec![], rbp: false };
-        let addr = 0x1000 + n * 0x10;
+        let addr = place(n);
         let mut f = m.function(addr);
         f.check().unwrap_or_else(|e| panic!("{e}\n{f}"));
         all.insert(addr, f.clone());
@@ -602,27 +651,29 @@ fn round(round: u64) {
         narrow[0] += usize::from(shape.result < 64);
         narrow[1] += shape.arguments.iter().filter(|k| matches!(k, Kind::Pointer(_))).count();
         narrow[2] += shape.arguments.iter().filter(|k| matches!(k, Kind::Number(w) if *w < 64)).count();
+        // With its own name, as a function that calls itself has it.
+        names.functions.insert(addr, Callee { name: in_file.name(&name(n), addr), shape: Some(shape) });
+        remarks(&f, &mut names);
         let text = pseudo_c(&f, &names);
         narrow[3] += usize::from(text.lines().any(|l| l.starts_with("    u") && l.contains(" *v")));
         narrow[4] += usize::from(text.contains("    u8 frame["));
+        narrow[5] += usize::from(text.contains(")++;") || text.contains(")--;"));
         // The stack is an array of its own, and nobody has to know which registers are kept there.
         assert!(!["rsp", "rbp", "rbx", "r12"].iter().any(|r| text.contains(r)), "{text}\n{f}");
-        names.functions.insert(addr, Callee { name: f.name.clone(), shape: Some(shape) });
         cases.push(Case { f, text, want });
     }
     let (made, compared) = compare(&cases, &names);
     println!(
         "round {round}: {made} functions, {compared} runs, {narrow:?} results, pointers, numbers and variables with a type, \
-         and frames"
+         frames, and counters in memory"
     );
-    let often = narrow[..3].iter().all(|n| *n > 50) && narrow[3] > 0 && narrow[4] > 20;
+    let often = narrow[..3].iter().all(|n| *n > 50) && narrow[3] > 0 && narrow[4..].iter().all(|n| *n > 20);
     assert!(compared > 3000 && often, "{compared} {narrow:?}");
 }
 
 /// Compiles all functions into one program, and compares each of its lines.
 fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
-    let doc = include_str!("../../../../docs/c-text.md");
-    let prelude = doc.split("```c\n").nth(1).and_then(|t| t.split("```").next()).expect("the definitions");
+    let prelude = definitions();
     // Only the compiler looks at this one: its callees are not there.
     let far = "fn far @ 1 sysv {
         bb0: rax = mem64[rdi] rsi = rdi + 1 rdi = 5 call rax then bb1
@@ -655,7 +706,8 @@ fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
         for input in case.want.keys() {
             let value = |r: u8| format!("REGISTERS[{input}][{r}]");
             let args = shape.arguments.iter().zip(Abi::SysV.args()).map(|(k, r)| cast(k) + &value(*r));
-            let call = format!("{}({})", case.f.name, args.collect::<Vec<_>>().join(", "));
+            let name = &names.functions[&case.f.addr].name;
+            let call = format!("{name}({})", args.collect::<Vec<_>>().join(", "));
             let _ = writeln!(c, "    before({n}, {input});");
             let _ = match shape.result {
                 0 => writeln!(c, "    {call};\n    after(0);"),
@@ -670,8 +722,8 @@ fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
     let dir = tempfile::tempdir().unwrap();
     let (source, program) = (dir.path().join("all.c"), dir.path().join("all"));
     std::fs::write(&source, &c).unwrap();
-    let flags = ["-std=gnu11", "-O1", "-fno-inline", "-w", "-fno-strict-overflow", "-fno-strict-aliasing", "-o"];
-    let out = Command::new("cc").args(flags).arg(&program).arg(&source).output().unwrap();
+    let options = ["-O1", "-fno-inline", "-w", "-o"];
+    let out = Command::new("cc").args(flags()).args(options).arg(&program).arg(&source).output().unwrap();
     let keep = || {
         let kept = std::env::temp_dir().join("firefly-c-text.c");
         std::fs::write(&kept, &c).unwrap();
@@ -714,6 +766,74 @@ fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
     }
     assert_eq!(compared, cases.iter().map(|c| c.want.len()).sum::<usize>());
     (cases.len(), compared)
+}
+
+/// Whatever a file calls its functions, and those from outside, a C compiler takes the text.
+#[test]
+fn every_name_is_one_in_c() {
+    // Words of the definitions, macros of the compiler at hand, and what others came up with.
+    let word = |t: &str| -> Vec<String> {
+        let all = t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
+        all.map(String::from).collect()
+    };
+    let mut raw: Vec<String> = HOSTILE.map(String::from).into();
+    raw.extend(word(definitions()));
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("a.c");
+    std::fs::write(&source, definitions()).unwrap();
+    if let Ok(o) = Command::new("cc").args(flags()).args(["-dM", "-E"]).arg(&source).output() {
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let macros = text.lines().filter_map(|l| word(l.strip_prefix("#define ")?).into_iter().next());
+        raw.extend(macros);
+    }
+    raw.sort();
+    raw.dedup();
+    let (own, slot) = (|n: usize| 0x1000 + 0x10 * n as u64, |n: usize| 0x10_0000 + 8 * n as u64);
+    let every_other = |from: usize| raw.iter().skip(from).step_by(2).collect::<Vec<_>>();
+    // Each name for two functions of the file and one from outside, and then each for one function only.
+    for (inside, outside) in
+        [(raw.iter().chain(&raw).collect(), raw.iter().collect()), (every_other(0), every_other(1))]
+    {
+        let mut in_file = cname::Names::default();
+        inside.iter().enumerate().for_each(|(n, r)| in_file.add(r, Whose::At(own(n))));
+        outside.iter().enumerate().for_each(|(n, r)| in_file.add(r, Whose::Outside(Some(n.to_string()))));
+        let mut names = Names::default();
+        for (n, r) in inside.iter().enumerate() {
+            let shape = Shape { arguments: vec![Kind::Number(32), Kind::Number(32)], result: 32, ..Shape::default() };
+            names.functions.insert(own(n), Callee { name: in_file.name(r, own(n)), shape: Some(shape) });
+            // Of the number that it leaves in rdx.
+            names.notes.insert((own(n), own(n).into()), format!("\"{r} */ {r} /*\""));
+        }
+        for (n, r) in outside.iter().enumerate() {
+            names.imports.insert(slot(n), Callee { name: in_file.name(r, slot(n)), shape: None });
+        }
+        let of = |all: &BTreeMap<u64, Callee>| all.values().map(|c| c.name.to_string()).collect::<Vec<_>>();
+        let (made, outside) = (of(&names.functions), of(&names.imports));
+        let different: std::collections::BTreeSet<&String> = made.iter().chain(&outside).collect();
+        assert_eq!(different.len(), made.len() + outside.len());
+        // Each calls the one before it and one from outside, and has parameters, variables and memory on the stack.
+        let before = |n: usize| n.checked_sub(1).unwrap_or(made.len() - 1);
+        let text = |n: usize| {
+            let (at, before, slot) = (own(n), own(before(n)), slot(n % outside.len()));
+            let f = format!(
+                "fn f @ {at:#x} sysv {{
+                 bb0: rsp = rsp - 0x18 mem32[rsp + 8] = rdi[31:0] mem32[rsp + 12] = rsi[31:0] goto bb1
+                 bb1: mem32[rsp + 8] = mem32[rsp + 8] - 1 rdi = zx64(mem32[rsp + 12]) rsi = zx64(mem32[rsp + 8])
+                      call {before:#x} then bb2
+                 bb2: t0:32 = rax[31:0] rdi = 5 call mem64[{slot:#x}] then bb3
+                 bb3: rax = zx64(rax[31:0] ^ t0:32 ^ mem32[rsp + 8]) rdx = {at:#x} rsp = rsp + 0x20 ret mem64[rsp - 8]
+                 }}"
+            );
+            pseudo_c(&firefly_ir::text::parse(&f).unwrap(), &names)
+        };
+        let texts: Vec<String> = (0..made.len()).map(text).collect();
+        for (n, t) in texts.iter().enumerate() {
+            let calls = |c: &str| t.contains(&format!(" {c}("));
+            let good = t.starts_with(&format!("u32 {}(", made[n])) && calls(&made[before(n)]);
+            assert!(good && calls(&outside[n % outside.len()]) && t.contains("/* left in rdx: "), "{t}");
+        }
+        compile(&texts, &outside);
+    }
 }
 
 /// Functions as only a hostile file has them. Their text need not be pretty, but it has to be there soon.

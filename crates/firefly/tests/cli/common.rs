@@ -1,4 +1,4 @@
-//! A small ELF file made on the spot, and ways to start the program.
+//! Small programs made on the spot, and ways to start ours.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -82,6 +82,141 @@ pub fn elf(functions: &[(&str, &str)]) -> Vec<u8> {
         long(&mut f, &[align, each]);
     }
     f
+}
+
+/// A program for Windows with this code at 0x140001000 that imports functions, each from a library: `#7` is number 7 there. The
+/// address of the first one is kept at 0x140002000, that of the next one 16 bytes later, and so on.
+pub fn exe(code: &[u8], imports: &[(&str, &str)]) -> Vec<u8> {
+    let mut data = vec![0u8; 16 * imports.len()];
+    let at = |data: &Vec<u8>| 0x2000 + data.len() as u32;
+    let mut table = Vec::new();
+    for (n, (library, name)) in imports.iter().enumerate() {
+        let entry = match name.strip_prefix('#') {
+            Some(number) => 1 << 63 | number.parse::<u64>().unwrap(),
+            None => {
+                let here = at(&data);
+                data.extend([0, 0]);
+                data.extend(name.as_bytes());
+                data.push(0);
+                here.into()
+            }
+        };
+        data[16 * n..16 * n + 8].copy_from_slice(&entry.to_le_bytes());
+        let slot = 0x2000 + 16 * n as u32;
+        for x in [slot, 0, 0, at(&data), slot] {
+            table.extend(x.to_le_bytes());
+        }
+        data.extend(library.as_bytes());
+        data.push(0);
+    }
+    table.extend([0; 20]);
+    let (table_at, table_size) = (at(&data), table.len() as u32);
+    data.extend(table);
+    assert!(code.len() <= 0x1000 && data.len() <= 0x1000);
+    let mut f = b"MZ".to_vec();
+    f.resize(0x3c, 0);
+    let word = |f: &mut Vec<u8>, v: &[u32]| v.iter().for_each(|x| f.extend(x.to_le_bytes()));
+    word(&mut f, &[0x40, 0x4550]);
+    // x86-64, two sections, and a header with 16 directories: an executable that takes large addresses.
+    word(&mut f, &[0x2_8664, 0, 0, 0, 0x22_00f0]);
+    word(&mut f, &[0x20b, 0x1000, 0x1000, 0, 0x1000, 0x1000]);
+    f.extend(0x1_4000_0000u64.to_le_bytes());
+    word(&mut f, &[0x1000, 0x200, 6, 0, 6, 0, 0x3000, 0x400, 0, 3]);
+    for x in [0x10_0000u64, 0x1000, 0x10_0000, 0x1000] {
+        f.extend(x.to_le_bytes());
+    }
+    word(&mut f, &[0, 16]);
+    for n in 0..16 {
+        word(&mut f, &if n == 1 { [table_at, table_size] } else { [0, 0] });
+    }
+    for (name, addr, from, flags) in
+        [(b".text\0\0\0", 0x1000, 0x400, 0x6000_0020), (b".data\0\0\0", 0x2000, 0x1400, 0xc000_0040)]
+    {
+        f.extend(name);
+        word(&mut f, &[0x1000, addr, 0x1000, from, 0, 0, 0, flags]);
+    }
+    f.resize(0x400, 0);
+    f.extend(code);
+    f.resize(0x1400, 0);
+    f.extend(data);
+    f.resize(0x2400, 0);
+    f
+}
+
+/// Names that a file can give its functions to be in the way.
+pub const HOSTILE: [&str; 36] = [
+    "nothing(); return 0; }  /*",
+    "two\nlines();\n    return 1",
+    "*/ int x; /*",
+    "a b",
+    "a-b",
+    "a_b",
+    "foo.part.0",
+    "foo.cold",
+    "foo_cold",
+    "int",
+    "return",
+    "u32",
+    "edi",
+    "esi",
+    "rax",
+    "eax",
+    "frame",
+    "v0",
+    "v1_32",
+    "arg1",
+    "undefined",
+    "fn",
+    "rotl32",
+    "3abc",
+    "#7",
+    "\u{e9}",
+    "\"",
+    "\\",
+    "-[Foo bar:baz:]",
+    "operator+",
+    "?foo@@YAHXZ",
+    "sub_1000",
+    "__builtin_trap",
+    "memcpy",
+    "main",
+    "a_name_that_is_so_long_that_nobody_reads_a_call_of_it_to_the_end_and_that_therefore_is_cut_somewhere",
+];
+
+const DOC: &str = include_str!("../../../../docs/c-text.md");
+
+/// The definitions in the documentation of the C text.
+pub fn definitions() -> &'static str {
+    DOC.split("```c\n").nth(1).and_then(|t| t.split("```").next()).expect("the definitions")
+}
+
+/// What a compiler has to be told, from the same place.
+pub fn flags() -> Vec<&'static str> {
+    let at = DOC.find("`-std=").expect("the flags");
+    DOC[at + 1..].split('`').next().unwrap().split_whitespace().collect()
+}
+
+/// Fails if a C compiler does not take these functions, or finds two with the same name. `outside`: those that are only called.
+pub fn compile(texts: &[String], outside: &[String]) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("all.c");
+    let mut c = definitions().to_string();
+    outside.iter().for_each(|n| c += &format!("u64 {n}();\n"));
+    for t in texts {
+        c += &format!("{};\n", t.split("\n{").next().unwrap());
+    }
+    texts.iter().for_each(|t| c += &format!("\n{t}"));
+    std::fs::write(&source, &c).unwrap();
+    let Ok(out) = Command::new("cc").args(flags()).args(["-w", "-fsyntax-only"]).arg(&source).output() else {
+        println!("not checked: cc is not installed");
+        return;
+    };
+    if !out.status.success() {
+        let kept = std::env::temp_dir().join("firefly-c-names.c");
+        std::fs::write(&kept, &c).unwrap();
+        let why: String = String::from_utf8_lossy(&out.stderr).chars().take(4000).collect();
+        panic!("{}\n{why}", kept.display());
+    }
 }
 
 pub const ALL: [(&str, &str); 5] = [("opaque", OPAQUE), ("mba", MBA), ("sum", SUM), ("twice", TWICE), ("calls", CALLS)];
