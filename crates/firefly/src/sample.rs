@@ -88,19 +88,44 @@ impl Loaded {
     }
 }
 
-/// Finds a function by its address or its name.
+fn hexadecimal(what: &str) -> bool {
+    what.starts_with("0x") || what.starts_with("0X")
+}
+
+/// Which of these functions somebody means, each of which has an address and a name: the one with this name, or with a `_` in
+/// front of it as some systems have it, or at this address. `0x...` is always an address, but `add` and `f30` are names too.
+pub fn named<'a, T>(all: &'a [T], of: impl Fn(&'a T) -> (u64, &'a str), what: &str) -> Result<Option<&'a T>, String> {
+    let is = |n: &str| n == what;
+    let stripped = |n: &str| n.strip_prefix('_') == Some(what);
+    let ways: [&dyn Fn(&str) -> bool; 2] = [&is, &stripped];
+    for same in ways.into_iter().filter(|_| !hexadecimal(what)) {
+        let hits: Vec<&T> = all.iter().filter(|f| same(of(f).1)).collect();
+        if let [one] = hits.as_slice() {
+            return Ok(Some(one));
+        }
+        if !hits.is_empty() {
+            let more = if hits.len() > 20 { ", ..." } else { "" };
+            let addresses: Vec<String> = hits.iter().take(20).map(|f| format!("{:#x}", of(f).0)).collect();
+            return Err(format!(
+                "{} functions have the name `{}`. Give the address of the one that you mean: {}{more}",
+                hits.len(),
+                crate::text::short(what, 80),
+                addresses.join(", ")
+            ));
+        }
+    }
+    Ok(crate::text::address(what).and_then(|a| all.iter().find(|f| of(f).0 == a)))
+}
+
+/// Finds a function by its name or its address.
 pub fn find(image: &Image, what: &str) -> Result<firefly_lift::Found, String> {
     let all = firefly_lift::functions(image);
-    if let Some(f) = all.iter().find(|f| f.name == what || f.name.strip_prefix('_') == Some(what)) {
+    if let Some(f) = named(&all, |f| (f.addr, &f.name), what)? {
         return Ok(f.clone());
     }
-    let hex = what.starts_with("0x") || what.starts_with("0X");
     match crate::text::address(what) {
         Some(a) => {
-            if let Some(f) = all.iter().find(|f| f.addr == a) {
-                return Ok(f.clone());
-            }
-            if hex && image.is_code(a) {
+            if hexadecimal(what) && image.is_code(a) {
                 // The user knows better than the tables of the file.
                 return Ok(firefly_lift::Found {
                     addr: a,
@@ -119,6 +144,31 @@ pub fn find(image: &Image, what: &str) -> Result<firefly_lift::Found, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn which_one_is_meant() {
+        let all = [
+            (0xf30, "m21"),
+            (0x10, "f30"),
+            (0x20, "_add"),
+            (0x30, "add"),
+            (0x40, "_only"),
+            (0xadd, "two"),
+            (0x50, "two"),
+        ];
+        let at = |what: &str| named(&all, |f| *f, what).map(|f| f.map(|f| f.0));
+        // A name that is a number too, and the address.
+        assert_eq!((at("f30"), at("0xf30"), at("F30")), (Ok(Some(0x10)), Ok(Some(0xf30)), Ok(Some(0xf30))));
+        // The exact name first, wherever it stands.
+        assert_eq!((at("add"), at("_add"), at("only")), (Ok(Some(0x30)), Ok(Some(0x20)), Ok(Some(0x40))));
+        assert_eq!((at("0xadd"), at("0x99"), at("nobody")), (Ok(Some(0xadd)), Ok(None), Ok(None)));
+        // Two of them.
+        assert!(at("two").unwrap_err().ends_with("0xadd, 0x50"));
+        let many = [(1u64, "x"); 30];
+        assert!(
+            named(&many, |f| *f, "x").unwrap_err().starts_with("30 functions") && named(&many, |f| *f, "1").is_ok()
+        );
+    }
 
     #[test]
     fn a_changed_file_is_noticed() {

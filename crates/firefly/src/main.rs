@@ -66,7 +66,7 @@ enum Command {
     Cfg {
         #[command(flatten)]
         input: Input,
-        /// Name or address
+        /// Name, or address (0x...)
         function: String,
         /// Print JSON
         #[arg(long)]
@@ -76,7 +76,7 @@ enum Command {
     Compare {
         #[command(flatten)]
         input: Input,
-        /// Name or address: compare its control flow graph. Without it: the lists of functions
+        /// Name or address (0x...): compare its control flow graph. Without it: the lists of functions
         function: Option<String>,
         /// The other tool (default: the first that is installed)
         #[arg(long, value_enum)]
@@ -92,7 +92,7 @@ enum Command {
     Lift {
         #[command(flatten)]
         input: Input,
-        /// Name or address
+        /// Name, or address (0x...)
         function: String,
         /// Refuse a function with instructions that are not modelled, instead of leaving them out
         #[arg(long)]
@@ -102,7 +102,7 @@ enum Command {
     Simplify {
         #[command(flatten)]
         input: Input,
-        /// Name or address. Not needed if the file holds a function in the intermediate form (.ffir)
+        /// Name, or address (0x...). Not needed if the file holds a function in the intermediate form (.ffir)
         function: Option<String>,
         /// How to print it
         #[arg(long, value_enum, default_value = "c")]
@@ -127,7 +127,7 @@ enum Command {
     Emulate {
         #[command(flatten)]
         input: Input,
-        /// Name or address. Not needed for a file in the intermediate form (.ffir)
+        /// Name, or address (0x...). Not needed for a file in the intermediate form (.ffir)
         function: Option<String>,
         /// A register at the entry, such as rdi=0x10. Others are 0
         #[arg(long = "set", value_name = "REGISTER=NUMBER")]
@@ -145,7 +145,7 @@ enum Command {
     /// Show a function of an analysis
     Show {
         dir: PathBuf,
-        /// Name or address. Without it: the list of all
+        /// Name, or address (0x...). Without it: the list of all
         function: Option<String>,
         #[arg(long, value_enum, default_value = "c")]
         form: Form,
@@ -171,7 +171,7 @@ enum Command {
     /// Print the prompt that an agent would get for a function of an analysis
     Prompt {
         dir: PathBuf,
-        /// Name or address
+        /// Name, or address (0x...)
         function: String,
         #[arg(long, value_enum, default_value = "simplifier")]
         role: RoleArg,
@@ -809,10 +809,8 @@ fn prove(a: &Path, b: &Path, out: Option<&Path>, json: bool, check: &Check) -> R
 // ----- an analysis -----
 
 fn pick<'a>(r: &'a Report, what: &str) -> Result<&'a report::Item, String> {
-    let addr = firefly::text::address(what).map(|a| format!("{a:#x}"));
-    let same =
-        |i: &&report::Item| i.name == what || i.name.strip_prefix('_') == Some(what) || addr.as_ref() == Some(&i.addr);
-    r.functions.iter().find(same).ok_or_else(|| format!("no function `{}` in this analysis", short(what, 80)))
+    let of = |i: &'a report::Item| (firefly::text::address(&i.addr).unwrap_or(0), &*i.name);
+    sample::named(&r.functions, of, what)?.ok_or_else(|| format!("no function `{}` in this analysis", short(what, 80)))
 }
 
 fn show(dir: &Path, function: Option<&str>, form: Form) -> Result<(), String> {

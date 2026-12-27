@@ -1,6 +1,6 @@
-//! Names with which a file wants to be in the way.
+//! Names of functions: those with which a file wants to be in the way, and those by which somebody says which one is meant.
 
-use crate::common::{HOSTILE, Place, compile, exe, json};
+use crate::common::{HOSTILE, Place, TWICE, compile, exe, json};
 use crate::mcp::Client;
 
 fn hex(code: &[u8]) -> String {
@@ -110,4 +110,39 @@ fn imports_that_want_to_be_in_the_way() {
             .1;
     }
     compile(&[text], &imports.map(|i| i.2.to_string()));
+}
+
+#[test]
+fn a_name_goes_before_an_address() {
+    let p = Place::new();
+    let all = ["401010", "_add", "add", "_only", "same", "same", "4010aa"].map(|n| (n, TWICE));
+    p.sample(&all);
+    p.run(&["run", "sample.elf", "-o", "out", "--time", "20"]).ends(0);
+    for before in [&["show", "out", "--form", "ir"][..], &["lift", "sample.elf"]] {
+        let run = |what: &str| p.run(&[before, &[what]].concat());
+        for (what, at) in [
+            // The name of one function and the address of another one.
+            ("401010", 0x401000),
+            ("0x401010", 0x401010),
+            ("401020", 0x401020),
+            // With and without what some systems put in front.
+            ("_add", 0x401010),
+            ("add", 0x401020),
+            ("only", 0x401030),
+        ] {
+            let text = run(what).ends(0).out();
+            assert!(text.contains(&format!(" @ {at:#x} ")), "{what}: {text}");
+        }
+        let two = run("same").ends(2).err();
+        assert!(two.contains("2 functions have the name `same`") && two.contains("0x401040, 0x401050"), "{two}");
+        run("nobody").ends(2);
+    }
+    // The same in a run and for an agent.
+    let two = p.run(&["run", "sample.elf", "-o", "one", "--function", "same"]).ends(2).err();
+    assert!(two.contains("0x401040, 0x401050"), "{two}");
+    let mut c = Client::new(&p, &["--allow", "."]);
+    let code = |what: &str| serde_json::json!({"path": "sample.elf", "function": what});
+    assert!(c.bad("get_pseudo_code", code("same")).contains("0x401040, 0x401050"));
+    assert!(c.good("get_pseudo_code", code("401010"))["code"].as_str().unwrap().contains(" _401010_401000("));
+    c.end();
 }
