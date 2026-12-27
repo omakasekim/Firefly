@@ -54,6 +54,17 @@ fn switches(l: &Lifted) -> Vec<(String, Vec<u64>)> {
 }
 
 /// Four cases and a table of 64-bit addresses.
+/// A jump to nowhere known inside of a loop: the graph is a part and says so, and there is no lifted function.
+#[test]
+fn a_part_of_a_graph_names_its_hole() {
+    // push rbx; xor eax, eax; cmp eax, 5; je out; mov rcx, [rdi]; jmp rcx; out: ret; pop rbx; ret
+    // With rbx on the stack the jump cannot be a tail call.
+    let code = [0x53, 0x31, 0xc0, 0x83, 0xf8, 0x05, 0x74, 0x05, 0x48, 0x8b, 0x0f, 0xff, 0xe1, 0xc3, 0x5b, 0xc3];
+    let image = Image::raw(&code, 0x1000, firefly_ir::Abi::SysV).unwrap();
+    assert_eq!(firefly_lift::cfg(&image, 0x1000, &Limits::default()).unwrap().holes[0].addr, 0x100b);
+    assert_eq!(lift(&image, 0x1000, &Limits::default()).unwrap_err().addr, 0x100b);
+}
+
 #[test]
 fn table_of_addresses() {
     let image = code(|a| {

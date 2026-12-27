@@ -28,6 +28,9 @@ form, `push`/`ret` pairs, jumps into the middle of an instruction, and dispatche
 if the values show all targets. A switch is over the index of its table. If the targets cannot be shown to be all, the
 function is refused: "returns to an address that is computed", "the targets are not known".
 
+The graph for reading (`cfg`) exists for refused functions, too. Then it is only a part: `holes` names the places where it
+ends, and ways that are open only after such a place, like those of the second round of a loop, are missing elsewhere.
+
 ## What is supported
 
 The integer instructions with all flags (AF included), string instructions with their prefixes, BMI1 and BMI2, ADX,

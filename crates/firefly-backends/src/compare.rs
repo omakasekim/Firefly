@@ -80,7 +80,7 @@ fn names(next: &BTreeSet<Edge>) -> String {
 }
 
 /// What another tool sees differently, by address. Empty means that both have the same instructions in the same order
-/// on every path.
+/// on every path. If ours has holes ([`Cfg::holes`]), it is a part of the graph, and what is only theirs may be right.
 pub fn differences(ours: &Cfg, theirs: &Graph) -> Vec<Difference> {
     let (a, b) = (flat(&ours.blocks), flat(&theirs.blocks));
     let mut out = Vec::new();

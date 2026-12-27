@@ -15,6 +15,14 @@ It is started without a shell. After the time limit, at too much output or on ca
 started, and the folder is removed. The tools analyse; their debuggers and emulators are not used, and the sample is not
 run.
 
+## Reading the differences
+
+These are common and no error of either side: a tool ends a function at a call that does not return, or goes on behind it;
+it adds the handlers of exceptions, which Firefly leaves out because it assumes that calls return normally; it splits one
+function in two; it keeps both ways of a branch of which only one can be taken. If Firefly's own graph has holes (places
+it does not model, or jumps whose targets it does not know), its graph is only a part, and what the tool has beyond it may
+well be right.
+
 ## Limits
 
 - They are large programs in C, C++ and Java that read a hostile file. Firefly holds them to limits, but does not lock them

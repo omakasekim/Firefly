@@ -55,7 +55,9 @@ pub struct Cfg {
     pub blocks: Vec<CfgBlock>,
     pub calls: Vec<CallSite>,
     pub tables: Vec<Table>,
-    /// What stands in the way of lifting it.
+    /// What stands in the way of lifting it. If there is anything, the graph is a part of the real one: what is only
+    /// reached through a hole is missing, and also ways elsewhere that are open only after it, such as those of the
+    /// second round of a loop.
     pub holes: Vec<Hole>,
 }
 
