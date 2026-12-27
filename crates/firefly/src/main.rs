@@ -11,15 +11,17 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use firefly::agent::Agent;
+use firefly::builtin::builtin;
 use firefly::contract::Role;
 use firefly::gate::{self, Settings};
 use firefly::report::{self, Report};
 use firefly::sample::{self, Loaded, Raw};
-use firefly::text::{count, short};
+use firefly::text::{count, hex_addresses, short};
 use firefly::work::{self, Ended, Plan};
-use firefly::{contract, emulate, mcp, pseudo};
+use firefly::{contract, emulate, mcp, pseudo, triage};
+use firefly_backends::Tool;
 use firefly_ir::{Abi, Function, text};
-use firefly_lift::{Edge, Limits};
+use firefly_lift::Limits;
 use firefly_prove::{Certificate, Solver};
 use firefly_store::{Level, Manifest, Store};
 use serde_json::json;
@@ -41,6 +43,17 @@ struct Cli {
 enum Command {
     /// Analyse a binary: lift, simplify, prove, and write a report. Goes on where an earlier run stopped
     Run(Box<Run>),
+    /// Say what a file is, what it holds and what stands out: hashes, strings, indicators, constants, packers
+    Triage {
+        #[command(flatten)]
+        input: Input,
+        /// Rules for YARA. Can be given several times
+        #[arg(long, value_name = "FILE")]
+        rules: Vec<PathBuf>,
+        /// Print JSON, with all strings and imports
+        #[arg(long)]
+        json: bool,
+    },
     /// List the functions of a binary
     Functions {
         #[command(flatten)]
@@ -55,6 +68,22 @@ enum Command {
         input: Input,
         /// Name or address
         function: String,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare Firefly's view of a binary with that of Rizin, radare2 or Ghidra
+    Compare {
+        #[command(flatten)]
+        input: Input,
+        /// Name or address: compare its control flow graph. Without it: the lists of functions
+        function: Option<String>,
+        /// The other tool (default: the first that is installed)
+        #[arg(long, value_enum)]
+        tool: Option<ToolArg>,
+        /// Seconds for the other tool
+        #[arg(long, default_value_t = 120.0, value_name = "SECONDS")]
+        time: f64,
         /// Print JSON
         #[arg(long)]
         json: bool,
@@ -155,6 +184,9 @@ enum Command {
         /// Keep analyses in this folder. Without it nothing is written
         #[arg(long, value_name = "DIR")]
         sessions: Option<PathBuf>,
+        /// Allow the tool second_opinion, which starts Rizin, radare2 or Ghidra on a sample
+        #[arg(long)]
+        backends: bool,
         #[command(flatten)]
         check: Check,
     },
@@ -198,6 +230,13 @@ enum Form {
     Original,
     /// The difference between the lifted and the simplified function
     Diff,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ToolArg {
+    Rizin,
+    Radare2,
+    Ghidra,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -269,6 +308,9 @@ struct Run {
     /// Simplify again what an earlier run did
     #[arg(long)]
     again: bool,
+    /// Rules for YARA. Can be given several times
+    #[arg(long, value_name = "FILE")]
+    rules: Vec<PathBuf>,
     #[command(flatten)]
     check: Check,
     #[command(flatten)]
@@ -376,6 +418,11 @@ fn print(s: &str) {
     let _ = out.write_all(s.as_bytes()).and_then(|()| if s.ends_with('\n') { Ok(()) } else { out.write_all(b"\n") });
 }
 
+/// What has numbers for addresses.
+fn print_addresses(v: &impl serde::Serialize) -> Result<(), String> {
+    print_json(&hex_addresses(serde_json::to_value(v).map_err(|e| e.to_string())?))
+}
+
 fn print_json(v: &impl serde::Serialize) -> Result<(), String> {
     print(&serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
     Ok(())
@@ -397,6 +444,14 @@ fn main() -> ExitCode {
 fn act(command: Command) -> Result<ExitCode, String> {
     match command {
         Command::Run(r) => return analyse(&r),
+        Command::Triage { input, rules, json } => {
+            let rules = triage::rules(&rules)?;
+            let t = triage::run(&input.load()?, rules);
+            if json { print_addresses(&t)? } else { print(&triage::to_text(&t)) }
+        }
+        Command::Compare { input, function, tool, time, json } => {
+            return compare(&input, function.as_deref(), tool, seconds(time, "--time")?, json);
+        }
         Command::Functions { input, json } => list(&input, json)?,
         Command::Cfg { input, function, json } => listing(&input, &function, json)?,
         Command::Lift { input, function, strict } => {
@@ -437,7 +492,9 @@ fn act(command: Command) -> Result<ExitCode, String> {
         }
         Command::Verify { dir, sample, solver } => return verify(&dir, sample.as_deref(), &solver.solver()?),
         Command::Prompt { dir, function, role } => prompt(&dir, &function, role)?,
-        Command::Mcp { allow, sessions, check } => mcp::serve(&allow, sessions.as_deref(), check.settings()?)?,
+        Command::Mcp { allow, sessions, backends, check } => {
+            mcp::serve(&allow, sessions.as_deref(), backends, check.settings()?)?
+        }
         Command::Doctor { solver } => return doctor(&solver.solver()?),
         Command::Completions { shell } => {
             let mut out = Vec::new();
@@ -493,6 +550,7 @@ fn analyse(r: &Run) -> Result<ExitCode, String> {
         // Each may have a solver running, and the machine is not only ours.
         jobs: r.jobs.map_or((cores / 2).clamp(1, 4), usize::from),
         settings: r.check.settings()?,
+        rules: triage::rules(&r.rules)?,
         take_bounded: r.accept_bounded,
         holes: !r.strict,
         again: r.again,
@@ -545,13 +603,12 @@ fn list(input: &Input, json: bool) -> Result<(), String> {
     let l = input.load()?;
     let all = firefly_lift::functions(&l.image);
     if json {
-        return print_json(&all);
+        return print_addresses(&all);
     }
     let mut o = String::new();
     for f in &all {
         let size = f.size.map_or(String::new(), |s| s.to_string());
-        let how = serde_json::to_value(f.how).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-        let stub = if f.stub { "import" } else { &how };
+        let stub = if f.stub { "import".into() } else { f.how.to_string() };
         let _ = writeln!(o, "{:#14x} {size:>7}  {stub:<7} {}", f.addr, short(&f.name, 200));
     }
     if all.is_empty() {
@@ -568,7 +625,7 @@ fn listing(input: &Input, function: &str, json: bool) -> Result<(), String> {
     let limits = Limits { holes: true, ..Limits::default() };
     let c = firefly_lift::cfg(&l.image, f.addr, &limits).map_err(|e| e.to_string())?;
     if json {
-        return print_json(&c);
+        return print_addresses(&c);
     }
     let mut o = format!("{} at {:#x}\n", short(&c.name, 200), c.addr);
     for b in &c.blocks {
@@ -576,13 +633,7 @@ fn listing(input: &Input, function: &str, json: bool) -> Result<(), String> {
         for i in &b.lines {
             let _ = writeln!(o, "  {:#x}  {:<24}  {}", i.addr, i.bytes, i.text);
         }
-        let next = b.next.iter().map(|e| match e {
-            Edge::Block(a) => format!("{a:#x}"),
-            Edge::Tail(a) => format!("{a:#x} (another function)"),
-            Edge::Computed => "a computed address".into(),
-            Edge::Unknown => "not known".into(),
-        });
-        let next: Vec<String> = next.collect();
+        let next: Vec<String> = b.next.iter().map(ToString::to_string).collect();
         let _ = writeln!(o, "  -> {}", if next.is_empty() { "end".into() } else { next.join(", ") });
     }
     c.holes.iter().for_each(|h| {
@@ -590,6 +641,75 @@ fn listing(input: &Input, function: &str, json: bool) -> Result<(), String> {
     });
     print(&o);
     Ok(())
+}
+
+fn compare(
+    input: &Input,
+    function: Option<&str>,
+    tool: Option<ToolArg>,
+    timeout: Duration,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let l = input.load()?;
+    let tool = match tool {
+        Some(ToolArg::Rizin) => Tool::Rizin,
+        Some(ToolArg::Radare2) => Tool::Radare2,
+        Some(ToolArg::Ghidra) => Tool::Ghidra,
+        None => {
+            let all = firefly_backends::available();
+            let first = all.iter().find(|b| b.path.is_some());
+            first
+                .map(|b| b.tool)
+                .ok_or("neither Rizin nor radare2 nor Ghidra is installed. `firefly doctor` says more")?
+        }
+    };
+    let options = firefly_backends::Options { timeout, ..firefly_backends::Options::default() };
+    let mut o = String::new();
+    let same = if let Some(what) = function {
+        let f = sample::find(&l.image, what)?;
+        let ours = firefly_lift::cfg(&l.image, f.addr, &Limits { holes: true, ..Limits::default() })
+            .map_err(|e| e.to_string())?;
+        let theirs = firefly_backends::cfg(tool, &l.image, f.addr, &options)?;
+        let all = firefly_backends::differences(&ours, &theirs);
+        if json {
+            print_addresses(&json!({"tool": tool, "function": f.addr, "graph": theirs, "differences": all}))?;
+        }
+        let blocks = |n: usize| count(n, "block");
+        let _ = writeln!(o, "firefly: {}, {tool}: {}", blocks(ours.blocks.len()), blocks(theirs.blocks.len()));
+        for d in &all {
+            use firefly_backends::Kind;
+            let (a, b) = (short(&d.ours, 200), short(&d.theirs, 200));
+            let _ = match d.kind {
+                Kind::OnlyOurs => writeln!(o, "{:#x}  only firefly has  {a}", d.addr),
+                Kind::OnlyTheirs => writeln!(o, "{:#x}  only {tool} has  {b}", d.addr),
+                Kind::Bytes => writeln!(o, "{:#x}  firefly: {a}, {tool}: {b}", d.addr),
+                Kind::Next => writeln!(o, "{:#x}  goes on, firefly: {a}, {tool}: {b}", d.addr),
+            };
+        }
+        all.is_empty()
+    } else {
+        let ours = firefly_lift::functions(&l.image);
+        let theirs = firefly_backends::functions(tool, &l.image, &options)?;
+        let (a, b) = firefly_backends::missing(&ours, &theirs);
+        if json {
+            print_addresses(&json!({"tool": tool, "functions": theirs, "only_firefly": a, "only_tool": b}))?;
+        }
+        let _ = writeln!(o, "firefly: {}, {tool}: {}", count(ours.len(), "function"), count(theirs.len(), "function"));
+        for x in ours.iter().filter(|f| a.contains(&f.addr)) {
+            let _ = writeln!(o, "{:#x}  only firefly has  {}", x.addr, short(&x.name, 200));
+        }
+        for x in theirs.iter().filter(|f| b.contains(&f.addr)) {
+            let _ = writeln!(o, "{:#x}  only {tool} has  {}", x.addr, short(&x.name, 200));
+        }
+        a.is_empty() && b.is_empty()
+    };
+    if !json {
+        if same {
+            o += "no difference\n";
+        }
+        print(&o);
+    }
+    Ok(if same { ExitCode::SUCCESS } else { NO })
 }
 
 fn number(s: &str) -> Option<u128> {
@@ -622,7 +742,7 @@ fn simplify(input: &Input, function: Option<&str>, form: Form, check: &Check) ->
     let (f, assumptions, l) = input.function(function, true)?;
     let mut s = check.settings()?;
     s.image = l.map(|l| l.image);
-    let built = gate::builtin(&f, &s).map_err(|e| e.to_string())?;
+    let built = builtin(&f, &s).map_err(|e| e.to_string())?;
     let Some(b) = built else {
         eprintln!("nothing to simplify");
         print(&formatted(&f, &f, form));
@@ -834,6 +954,18 @@ fn doctor(solver: &Solver) -> Result<ExitCode, String> {
             line(sane, "solver answers", if sane { "two questions, both right" } else { "wrong answers or none" });
         }
         Err(e) => line(false, "solver", &e.to_string()),
+    }
+    for b in firefly_backends::available() {
+        let text = match (&b.version, &b.help) {
+            (Some(v), _) => short(v, 200),
+            (None, h) => short(h.as_deref().unwrap_or("not found"), 400),
+        };
+        // Nothing depends on them.
+        let word = if b.path.is_some() { "ok" } else { "optional" };
+        print(&format!("{word:<8} {}: {text}", b.tool));
+    }
+    if !firefly_triage::HAS_YARA {
+        print(&format!("optional yara: {}", firefly_triage::YARA_HELP));
     }
     if std::io::stdout().is_terminal() {
         print("\nTry `firefly run FILE`.");

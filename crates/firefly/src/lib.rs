@@ -2,6 +2,8 @@
 //! same.
 
 pub mod agent;
+pub mod builtin;
+pub mod cexpr;
 pub mod contract;
 pub mod emulate;
 pub mod gate;
@@ -10,5 +12,7 @@ pub mod oracle;
 pub mod pseudo;
 pub mod report;
 pub mod sample;
+pub mod shape;
 pub mod text;
+pub mod triage;
 pub mod work;

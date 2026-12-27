@@ -4,6 +4,14 @@
 into the same form as Firefly's own graph, and lists the differences instruction by instruction: only here, only there,
 other bytes, or another successor. No proof relies on it.
 
+```sh
+firefly compare sample.elf                     # which functions only one of the two finds
+firefly compare sample.elf main --tool ghidra  # the graph of one function
+```
+
+The exit code is 0 if there is no difference and 1 if there is one. Without `--tool` the first tool that is installed is asked;
+`firefly doctor` lists them. Over MCP the tool is `second_opinion`, if the server was started with `--backends`.
+
 | Tool | How to get it | Tried with |
 | --- | --- | --- |
 | Rizin | https://rizin.re, `brew install rizin` | 0.9.1 |

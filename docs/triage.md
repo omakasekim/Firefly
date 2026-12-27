@@ -2,6 +2,15 @@
 
 `firefly-triage` says what a file is, what it holds and what it hides. Nothing is run, unpacked or sent anywhere.
 
+```sh
+firefly triage sample.exe                      # what stands out, and what to look at first
+firefly triage sample.exe --rules my.yar       # with YARA rules
+firefly triage sample.exe --json               # everything, for programs
+```
+
+`firefly run` does it too and puts it into the report. What it knows about a function (strings, constants, names behind hashes)
+stands beside that function, and an agent is told. Over MCP the tools are `triage_binary` and `list_strings`.
+
 | Part | What it finds |
 | --- | --- |
 | hashes | MD5, SHA-1, SHA-256, CRC-32, the usual hash of a PE file's imports |

@@ -13,14 +13,20 @@ publish.workspace = true
 clap = { version = "4", features = ["derive", "wrap_help"] }
 clap_complete = "4"
 ctrlc = { version = "3", features = ["termination"] }
+firefly-backends = { path = "../firefly-backends" }
 firefly-ir = { path = "../firefly-ir" }
 firefly-lift = { path = "../firefly-lift" }
 firefly-prove = { path = "../firefly-prove" }
 firefly-simplify = { path = "../firefly-simplify" }
 firefly-store = { path = "../firefly-store" }
+firefly-triage = { path = "../firefly-triage" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+
+[features]
+# Rules in the language of YARA, through YARA-X: a few hundred crates more, and it needs Rust 1.95.
+yara = ["firefly-triage/yara"]
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

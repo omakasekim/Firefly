@@ -15,8 +15,10 @@ use firefly_ir::{Function, text};
 use firefly_lift::{CallSite, Edge, Image, Limits, TRAP_HOLE};
 use firefly_prove::{Certificate, Error as ProveError};
 use firefly_store::{Call, Exchange, Flow, FunctionRow, Level, NewRewrite, Rejected, Rewrite, Status, Store, Task};
+use firefly_triage::Triage;
 
 use crate::agent::{Agent, Trouble};
+use crate::builtin::builtin;
 use crate::contract::{self, Before, Proposal, Role};
 use crate::gate::{self, Judged, Proven, Settings};
 use crate::pseudo::{self, Callee, Names};
@@ -54,6 +56,8 @@ pub struct Plan {
     /// Calls of agents in this run.
     pub calls: u32,
     pub total: Option<Duration>,
+    /// YARA rules: a name for messages, and the text.
+    pub rules: Vec<(String, String)>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -70,6 +74,7 @@ struct Shared<'a> {
     plan: &'a Plan,
     settings: Settings,
     names: Names,
+    triage: Triage,
     deadline: Option<Instant>,
     calls: Mutex<u32>,
     say: &'a (dyn Fn(&str) + Sync),
@@ -105,7 +110,7 @@ fn row(f: &firefly_lift::Found) -> FunctionRow {
         addr: f.addr,
         name: short(&f.name, 300),
         size: f.size,
-        how: serde_json::to_value(f.how).ok().and_then(|v| v.as_str().map(Into::into)).unwrap_or_default(),
+        how: f.how.to_string(),
         status: Status::Found,
         reason: None,
         original: None,
@@ -162,18 +167,30 @@ fn flows(image: &Image, addr: u64, holes: bool) -> Vec<Flow> {
     c.blocks.iter().flat_map(|b| b.next.iter().map(|e| edge(b.addr, e))).collect()
 }
 
-/// The names of all functions that are known, and how many arguments they take.
+/// The names of all functions that are known, what they take and what they give back.
 pub fn names(store: &Store) -> firefly_store::Result<Names> {
     let mut names = Names::default();
     for c in store.calls()? {
         if let (Some(to), Some(name)) = (c.to, c.name) {
-            names.functions.insert(to, Callee { name: short(&name, 80), arguments: None });
+            names.functions.insert(to, Callee { name: short(&name, 80), shape: None });
         }
     }
+    let simpler: BTreeMap<u64, String> =
+        store.rewrites()?.into_iter().filter(|r| r.current).map(|r| (r.function, r.text)).collect();
+    let mut read = Vec::new();
     for f in store.functions()? {
-        let read = f.original.as_deref().and_then(|t| text::parse(t).ok());
-        let arguments = read.as_ref().map(pseudo::arguments);
-        names.functions.insert(f.addr, Callee { name: short(&f.name, 80), arguments });
+        let ir = simpler.get(&f.addr).or(f.original.as_ref());
+        read.extend(ir.and_then(|t| text::parse(t).ok()).map(|x| (f.addr, x)));
+        names.functions.insert(f.addr, Callee { name: short(&f.name, 80), shape: None });
+    }
+    // Twice, so that one that only hands on what it gets is known from what its callee takes.
+    for _ in 0..2 {
+        let shapes: Vec<_> = read.iter().map(|(a, f)| (*a, pseudo::shape(f, &names))).collect();
+        for (a, shape) in shapes {
+            if let Some(c) = names.functions.get_mut(&a) {
+                c.shape = Some(shape);
+            }
+        }
     }
     Ok(names)
 }
@@ -191,6 +208,12 @@ fn stack_arguments(store: &Store) -> firefly_store::Result<BTreeMap<u64, u32>> {
     Ok(out)
 }
 
+/// What the triage found in an earlier run. One of another version that cannot be read is made anew.
+pub fn stored_triage(store: &Store) -> Result<Option<Triage>, String> {
+    let t = store.meta("triage").map_err(|e| e.to_string())?;
+    Ok(t.and_then(|t| serde_json::from_str(&t).ok()))
+}
+
 /// Does all that is left to do.
 pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<Ended, String> {
     let text = |e: firefly_store::Error| e.to_string();
@@ -206,6 +229,15 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
             store.redo(stage).map_err(text)?;
         }
     }
+    let triage = match stored_triage(&store)?.filter(|_| !plan.again && plan.rules.is_empty()) {
+        Some(t) => t,
+        None => {
+            say("looking at the file");
+            let t = crate::triage::run(sample, plan.rules.clone());
+            store.set_meta("triage", &serde_json::to_string(&t).map_err(|e| e.to_string())?).map_err(text)?;
+            t
+        }
+    };
     let mut shared = Shared {
         store: Mutex::new(store),
         plan,
@@ -215,6 +247,7 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
             ..plan.settings.clone()
         },
         names: Names::default(),
+        triage,
         deadline: plan.total.map(|t| Instant::now() + t),
         calls: Mutex::new(plan.calls),
         say,
@@ -418,7 +451,7 @@ fn lift_one(s: &Shared, image: &Image, t: &Task) -> Done {
 /// The names behind the calls of one function.
 pub fn callees(calls: &[CallSite]) -> Names {
     let named = calls.iter().filter_map(|c| Some((c.target?, c.name.as_ref()?)));
-    let callee = |n: &String| Callee { name: short(n, 80), arguments: None };
+    let callee = |n: &String| Callee { name: short(n, 80), shape: None };
     Names { functions: named.map(|(t, n)| (t, callee(n))).collect(), own: None }
 }
 
@@ -516,7 +549,7 @@ fn simplify_one(s: &Shared, t: &Task) -> Done {
         Ok(c) => c,
         Err(e) => return Done::Finished(e),
     };
-    let built = match gate::builtin(&c.original, &s.settings) {
+    let built = match builtin(&c.original, &s.settings) {
         Ok(b) => b,
         Err(ProveError::Cancelled) => return Done::Later("stopped".into()),
         Err(ProveError::Input(e)) => return Done::Finished(e),
@@ -530,10 +563,25 @@ fn simplify_one(s: &Shared, t: &Task) -> Done {
         return Done::Finished("nothing to simplify".into());
     };
     let j = &b.judged;
-    let kept = keep(&mut s.store(), t.function, j, BUILTIN, &b.patterns, "", s.plan.take_bounded);
+    let kept = {
+        let mut store = s.store();
+        let wrong = b.wrong.iter().filter(|w| j.refuted.is_none() || w.function != j.function);
+        let mut all = wrong.map(|w| (w, false)).chain([(j, true)]);
+        all.try_for_each(|(j, last)| {
+            let patterns: &[String] = if last { &b.patterns } else { &[] };
+            keep(&mut store, t.function, j, BUILTIN, patterns, "", last && s.plan.take_bounded)
+        })
+    };
     if let Err(e) = kept {
         s.fail(e.clone());
         return Done::Later(e);
+    }
+    if !b.wrong.is_empty() {
+        (s.say)(&format!(
+            "  {}: the check refuted a form that the built-in simplifier made. That is a mistake in Firefly: please \
+             report it with the function",
+            c.row.name
+        ));
     }
     let word = j.word();
     let what = b.patterns.join(", ");
@@ -753,6 +801,7 @@ fn facts(s: &Shared, c: &Current) -> Vec<String> {
             }
         }
     }
+    out.extend(crate::triage::facts(&s.triage, c.row.addr, c.row.size));
     out.truncate(40);
     out
 }

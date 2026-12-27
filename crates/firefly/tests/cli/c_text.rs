@@ -1,0 +1,585 @@
+//! The C text means what the function does: a C compiler takes it, and what the program does is compared with the
+//! interpreter. The definitions in front come from the documentation.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use firefly::pseudo::{Callee, Kind, Names, Shape, pseudo_c, shape};
+use firefly_ir::interp::{End, State, World, mix, run};
+use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Flag, Function, Loc, RSP, Stmt, Term, UnOp, Width, mask};
+use firefly_simplify::{Nobody, Options, simplify};
+
+/// Where the memory of both sides lies, and how much of it there is.
+const AT: u64 = 0x100_0000_0000;
+const SIZE: u64 = 1024;
+const INPUTS: u64 = 12;
+
+/// Makes functions of numbers that look random and are the same in every run.
+struct Maker {
+    n: u64,
+    /// Temporaries that hold something.
+    set: Vec<Loc>,
+    /// How many bytes are read by way of rdi and of rsi. 0: now this, now that.
+    sizes: [u8; 2],
+    /// Functions that can be called: their address, how many arguments they take, and whether something comes back.
+    others: Vec<(u64, usize, bool)>,
+}
+
+impl Maker {
+    fn below(&mut self, n: u64) -> u64 {
+        self.n += 1;
+        mix(self.n) % n
+    }
+
+    fn pick<T: Copy>(&mut self, all: &[T]) -> T {
+        all[self.below(all.len() as u64) as usize]
+    }
+
+    fn number(&mut self, w: Width) -> Expr {
+        let small = self.below(12).into();
+        let c = match self.below(5) {
+            0 | 1 => small,
+            2 => mask(w).saturating_sub(small),
+            3 => 1 << self.below(w.into()),
+            _ => u128::from(mix(self.n)) << 64 | u128::from(mix(self.n + 1)),
+        };
+        Expr::int(w, c)
+    }
+
+    fn leaf(&mut self, w: Width) -> Expr {
+        if self.below(4) == 0 {
+            return self.number(w);
+        }
+        let of = |l: &Loc| l.width() >= w;
+        let mut all: Vec<Loc> = self.set.iter().copied().filter(of).collect();
+        all.extend([2, 1, 8, 9].map(Loc::Reg));
+        if w == 128 || self.below(20) == 0 {
+            all.push(Loc::Xmm(1));
+        }
+        all.retain(of);
+        let l = self.pick(&all);
+        let lo = if self.below(3) == 0 { self.below(u64::from(l.width() - w) + 1) as Width } else { 0 };
+        if l.width() == w { Expr::Loc(l) } else { Expr::extract(lo + w - 1, lo, Expr::Loc(l)) }
+    }
+
+    fn address(&mut self, bytes: u8) -> Expr {
+        let base = self.pick(&[7, 6]);
+        let wide = self.pick(&[8, 32, 64]);
+        let index = self.leaf(wide);
+        let index = if wide == 64 { index } else { Expr::zext(64, index) };
+        let index = Expr::bin(BinOp::And, index, Expr::int(64, 15));
+        let scaled = match self.below(3) {
+            0 => Expr::bin(BinOp::Shl, index, Expr::int(64, bytes.trailing_zeros().into())),
+            1 => Expr::bin(BinOp::Mul, index, Expr::int(64, bytes.into())),
+            _ => Expr::bin(BinOp::Mul, Expr::int(64, 3), index),
+        };
+        let offset = Expr::int(64, u128::from(self.below(9)) * u128::from(if self.below(4) == 0 { 1 } else { bytes }));
+        match self.below(6) {
+            0 => Expr::reg(base),
+            1 => Expr::bin(BinOp::Sub, Expr::reg(base), offset),
+            2 => Expr::bin(BinOp::Add, Expr::reg(base), offset),
+            3 => Expr::bin(BinOp::Add, scaled, Expr::reg(base)),
+            4 => Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, Expr::reg(base), scaled), offset),
+            _ => Expr::bin(BinOp::Add, Expr::reg(base), Expr::bin(BinOp::Add, scaled, offset)),
+        }
+    }
+
+    /// An address for so many bytes; `None` if the function reads others by way of that register.
+    fn place(&mut self, bytes: u8) -> Option<Expr> {
+        let a = self.address(bytes);
+        let of = |r: u8| firefly_simplify::reads(&a, Loc::Reg(r));
+        let ok = |size: u8| size == 0 || size == bytes;
+        ((!of(7) || ok(self.sizes[0])) && (!of(6) || ok(self.sizes[1]))).then_some(a)
+    }
+
+    fn expr(&mut self, w: Width, depth: u32) -> Expr {
+        use BinOp::*;
+        if depth == 0 || self.below(8) == 0 {
+            return self.leaf(w);
+        }
+        let d = depth - 1;
+        if w == 1 {
+            let of = self.pick(&[8, 16, 32, 32, 64, 64]);
+            return match self.below(8) {
+                0 => Expr::un(UnOp::Not, self.expr(1, d)),
+                1 => {
+                    let op = self.pick(&[And, Or, Xor]);
+                    Expr::bin(op, self.expr(1, d), self.expr(1, d))
+                }
+                2 => {
+                    let k = self.below(of.into()) as u8;
+                    Expr::extract(k, k, self.expr(of, d))
+                }
+                _ => {
+                    let op = self.pick(&[CmpOp::Eq, CmpOp::Ne, CmpOp::Ult, CmpOp::Ule, CmpOp::Slt, CmpOp::Sle]);
+                    Expr::cmp(op, self.expr(of, d), self.expr(of, d))
+                }
+            };
+        }
+        match self.below(if w > 64 { 8 } else { 20 }) {
+            0 | 1 => {
+                let from = self.pick(&[1, 3, 8, 13, 16, 32, 64]);
+                if from >= w {
+                    return self.expr(w, d);
+                }
+                let a = if whole(from) { self.expr(from, d) } else { self.part(from, d) };
+                if from > 1 && self.below(3) == 0 { Expr::sext(w, a) } else { Expr::zext(w, a) }
+            }
+            2 => {
+                // Two parts that make a whole, and sometimes a rotation.
+                let cut = 1 + self.below(u64::from(w) - 1) as Width;
+                if self.below(2) == 0 {
+                    let x = self.leaf(w);
+                    let (hi, lo) = (Expr::extract(w - cut - 1, 0, x.clone()), Expr::extract(w - 1, w - cut, x));
+                    return Expr::concat(hi, lo);
+                }
+                Expr::concat(self.part(w - cut, d), self.part(cut, d))
+            }
+            3 => {
+                let c = self.expr(1, d);
+                Expr::ite(c, self.expr(w, d), self.expr(w, d))
+            }
+            4 => {
+                let op = self.pick(&[UnOp::Not, UnOp::Neg]);
+                Expr::un(op, self.expr(w, d))
+            }
+            5 => {
+                let op = self.pick(&[Shl, LShr, AShr]);
+                let a = self.expr(w, d);
+                if self.below(2) == 0 {
+                    return Expr::bin(op, a, Expr::int(w, self.below(w.into()).into()));
+                }
+                let n = Expr::bin(And, self.expr(w, d), Expr::int(w, u128::from(w) - 1));
+                Expr::bin(op, a, n)
+            }
+            6 => {
+                // Never by 0, and not by -1 with a sign.
+                let op = self.pick(&[UDiv, URem, SDiv, SRem]);
+                let by = Expr::bin(And, self.expr(w, d), Expr::int(w, 0x3f));
+                Expr::bin(op, self.expr(w, d), Expr::bin(Or, by, Expr::int(w, 1)))
+            }
+            8 | 9 => match self.place(w / 8) {
+                Some(a) => Expr::load(w / 8, a),
+                None => self.expr(w, d),
+            },
+            10 if w < 64 => self.part(w, d),
+            _ => {
+                let op = self.pick(&[Add, Sub, Mul, And, Or, Xor, Add, Sub]);
+                Expr::bin(op, self.expr(w, d), self.expr(w, d))
+            }
+        }
+    }
+
+    /// So many bits of something wider.
+    fn part(&mut self, w: Width, depth: u32) -> Expr {
+        let of = self.pick(&[8, 16, 32, 64, 128]).max((w + 1).next_power_of_two().min(128));
+        let a = self.expr(of, depth);
+        let lo = if self.below(2) == 0 { 0 } else { self.below(u64::from(of - w) + 1) as Width };
+        Expr::extract(lo + w - 1, lo, a)
+    }
+
+    fn statement(&mut self, out: &mut Vec<Stmt>) {
+        match self.below(8) {
+            0 => {
+                let bytes = self.pick(&[1, 2, 4, 8, 16]);
+                let depth = self.below(3) as u32;
+                let value = self.expr(bytes * 8, depth);
+                if let Some(addr) = self.place(bytes) {
+                    out.push(Stmt::Store { bytes, addr, value });
+                }
+            }
+            1 => {
+                let r = self.pick(&[0, 2, 1, 8, 10]);
+                out.push(Stmt::Set(Loc::Reg(r), self.expr(64, 3)));
+            }
+            2 => out.push(Stmt::Set(Loc::Flag(Flag::Zf), self.expr(1, 2))),
+            _ => {
+                let set = self.set.clone();
+                let l = self.pick(&set);
+                out.push(Stmt::Set(l, self.expr(l.width(), 3)));
+            }
+        }
+    }
+
+    fn function(&mut self, addr: u64) -> Function {
+        let widths = [1, 8, 8, 16, 32, 32, 32, 64, 64];
+        self.sizes = [0, 0].map(|_| if self.below(3) == 0 { 0 } else { self.pick(&[1, 2, 4, 4, 8]) });
+        self.set = vec![];
+        // A callee gets nothing but its arguments.
+        let mut first =
+            vec![Stmt::Set(Loc::Flag(Flag::Zf), Expr::int(1, 0)), Stmt::Set(Loc::Xmm(1), Expr::int(128, 5))];
+        first.truncate(if (addr / 0x10).is_multiple_of(2) { 0 } else { 2 });
+        for n in 0..3 + self.below(4) as u32 {
+            // The same number with several widths is several places.
+            let l = Loc::Tmp(n / 2 * 2, self.pick(&widths));
+            first.push(Stmt::Set(l, self.expr(l.width(), 1)));
+            self.set.push(l);
+        }
+        let count = 1 + self.below(8) as usize;
+        let mut blocks: Vec<Block> = Vec::new();
+        for n in 0..count {
+            let mut stmts = if n == 0 { std::mem::take(&mut first) } else { vec![] };
+            (0..self.below(4)).for_each(|_| self.statement(&mut stmts));
+            let to =
+                |m: &mut Maker| if m.below(3) == 0 { m.below(count as u64) as usize } else { (n + 1).min(count - 1) };
+            let term = match self.below(8) {
+                _ if n + 1 == count => self.back(&mut stmts),
+                0 => self.back(&mut stmts),
+                1 => Term::Goto(to(self)),
+                2 => {
+                    let e = Expr::bin(BinOp::And, self.expr(64, 1), Expr::int(64, 3));
+                    Term::Switch(e, vec![(0, to(self)), (1, to(self)), (7, to(self))], to(self))
+                }
+                3 if !self.others.is_empty() => self.call(n, &mut stmts, &mut blocks),
+                _ => Term::If(self.expr(1, 2), to(self), to(self)),
+            };
+            blocks.push(Block { addr: Some(addr + n as u64), stmts, term: Some(term) });
+        }
+        // The blocks behind the calls were left for the end.
+        for b in 0..count {
+            if let Some(Term::Call(_, t)) = blocks[b].term {
+                let mut stmts: Vec<Stmt> = (0..6)
+                    .map(|i| Stmt::Set(Loc::Reg(Abi::SysV.args()[i]), Expr::Loc(Loc::Tmp(100 + i as u32, 64))))
+                    .collect();
+                stmts.push(Stmt::Set(Loc::Flag(Flag::Zf), Expr::int(1, 0)));
+                stmts.push(Stmt::Set(Loc::Xmm(1), Expr::int(128, 5)));
+                let nothing = matches!(&blocks[b].term, Some(Term::Call(Expr::Const(_, a), _))
+                    if self.others.iter().any(|o| u128::from(o.0) == *a && !o.2));
+                match self.below(3) {
+                    _ if nothing => stmts.push(Stmt::Set(Loc::Reg(0), Expr::int(64, 3))),
+                    0 => stmts.push(Stmt::Set(Loc::Reg(0), Expr::int(64, 3))),
+                    1 => {
+                        let half = Expr::extract(31, 0, Expr::reg(0));
+                        stmts.push(Stmt::Set(Loc::Reg(0), Expr::zext(64, half)));
+                    }
+                    _ => {}
+                }
+                let term = Term::Goto(t);
+                blocks.push(Block { addr: Some(addr + blocks.len() as u64), stmts, term: Some(term) });
+                let last = blocks.len() - 1;
+                blocks[b].term = blocks[b].term.take().map(|x| match x {
+                    Term::Call(e, _) => Term::Call(e, last),
+                    x => x,
+                });
+            }
+        }
+        Function { name: format!("sub_{addr:x}"), addr, abi: Abi::SysV, blocks }
+    }
+
+    fn back(&mut self, stmts: &mut Vec<Stmt>) -> Term {
+        let w = self.pick(&[1, 8, 16, 32, 32, 64, 64]);
+        let e = self.expr(w, 2);
+        if self.below(12) > 0 {
+            stmts.push(Stmt::Set(Loc::Reg(0), if w == 64 { e } else { Expr::zext(64, e) }));
+        }
+        let up = Expr::bin(BinOp::Add, Expr::reg(RSP), Expr::int(64, 8));
+        stmts.push(Stmt::Set(Loc::Reg(RSP), up));
+        Term::Ret(Expr::load(8, Expr::bin(BinOp::Sub, Expr::reg(RSP), Expr::int(64, 8))))
+    }
+
+    /// Calls one of the others, and keeps the registers for arguments in temporaries of their own.
+    fn call(&mut self, n: usize, stmts: &mut Vec<Stmt>, _: &mut [Block]) -> Term {
+        let others = self.others.clone();
+        let (to, count, _) = self.pick(&others);
+        for (i, r) in Abi::SysV.args().iter().enumerate() {
+            stmts.push(Stmt::Set(Loc::Tmp(100 + i as u32, 64), Expr::reg(*r)));
+        }
+        for r in Abi::SysV.args().iter().take(count).skip(2) {
+            if self.below(3) > 0 {
+                stmts.push(Stmt::Set(Loc::Reg(*r), self.expr(64, 2)));
+            }
+        }
+        Term::Call(Expr::int(64, to.into()), n + 1)
+    }
+}
+
+fn whole(w: Width) -> bool {
+    matches!(w, 1 | 8 | 16 | 32 | 64 | 128)
+}
+
+/// The other functions, as the interpreter calls them.
+struct Outside<'a> {
+    all: &'a BTreeMap<u64, Function>,
+    steps: usize,
+}
+
+impl World for Outside<'_> {
+    fn havoc(&mut self, _: Loc) -> u128 {
+        0
+    }
+
+    fn call(&mut self, target: u64, s: &mut State) -> bool {
+        self.steps += 1;
+        let rsp = s.get(Loc::Reg(RSP));
+        s.store(rsp as u64 - 8, 8, 0x1234);
+        s.set(Loc::Reg(RSP), rsp - 8);
+        let mine = |l: &Loc| matches!(l, Loc::Tmp(..));
+        let kept: Vec<(Loc, u128)> = s.locs.iter().filter(|x| mine(x.0)).map(|x| (*x.0, *x.1)).collect();
+        let back = self.steps < 50 && matches!(run(&self.all[&target], s, self, 200), End::Ret(_));
+        s.locs.retain(|l, _| !mine(l));
+        s.locs.extend(kept);
+        back
+    }
+}
+
+fn start(n: u64) -> State {
+    let mut s = State { fill: n, ..State::default() };
+    for r in 0..16u8 {
+        let x = mix(n << 8 | u64::from(r));
+        let v = match n % 4 {
+            0 => x % 5,
+            1 => x % 300,
+            2 => u64::MAX - x % 3,
+            _ => x,
+        };
+        s.set(Loc::Reg(r), v.into());
+    }
+    s.set(Loc::Reg(7), (AT + SIZE / 2).into());
+    s.set(Loc::Reg(6), (AT + SIZE / 2 + 256).into());
+    s.set(Loc::Reg(RSP), 0x6000_0000);
+    s.set(Loc::Xmm(1), u128::from(mix(n)) << 64 | u128::from(mix(!n)));
+    s
+}
+
+fn memory(byte: impl Fn(u64) -> u8) -> u64 {
+    (0..SIZE).fold(0, |h: u64, i| h.rotate_left(5).wrapping_mul(0x100_0000_01b3) ^ u64::from(byte(AT + i)))
+}
+
+const HARNESS: &str = "
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static u64 mix(u64 x)
+{
+    x += 0x9e3779b97f4a7c15;
+    x = (x ^ x >> 30) * 0xbf58476d1ce4e5b9;
+    x = (x ^ x >> 27) * 0x94d049bb133111eb;
+    return x ^ x >> 31;
+}
+
+static void before(u64 function, u64 fill)
+{
+    printf(\"%llu %llu \", (unsigned long long)function, (unsigned long long)fill);
+    fflush(stdout);
+    for (u64 i = 0; i < SIZE; i++)
+        ((u8 *)AT)[i] = mix(fill ^ mix(AT + i));
+    const u64 *r = REGISTERS[fill];
+    rax = r[0], rcx = r[1], rdx = r[2], rbx = r[3], rsi = r[6], rdi = r[7], r8 = r[8], r9 = r[9];
+    r10 = 0, r11 = r[11], r12 = r[12], r13 = r[13], r14 = r[14], r15 = r[15];
+    xmm1 = (u128)mix(fill) << 64 | mix(~fill);
+    zf = 0;
+}
+
+u64 undefined(void) { return 0; }
+
+static void after(u64 result)
+{
+    u64 h = 0;
+    for (u64 i = 0; i < SIZE; i++)
+        h = rotl64(h, 5) * 0x100000001b3 ^ ((u8 *)AT)[i];
+    printf(\"%llx %llx\\n\", (unsigned long long)result, (unsigned long long)h);
+}
+";
+
+struct Case {
+    f: Function,
+    text: String,
+    /// What the interpreter says of each input: the result, if there is one, and the memory.
+    want: BTreeMap<u64, (Option<u64>, u64)>,
+}
+
+#[test]
+fn a_c_compiler_agrees_with_the_interpreter() {
+    if Command::new("cc").arg("--version").output().is_err() {
+        println!("not checked: cc is not installed");
+        return;
+    }
+    // For a longer look: FIREFLY_ROUNDS=20.
+    let rounds = std::env::var("FIREFLY_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    (0..rounds).for_each(round);
+}
+
+fn round(round: u64) {
+    let mut names = Names::default();
+    let mut all = BTreeMap::new();
+    let mut cases: Vec<Case> = Vec::new();
+    let mut narrow = [0usize; 3];
+    for n in 0..400u64 {
+        let known = |(a, c): (&u64, &Callee)| {
+            let shape = c.shape.as_ref().unwrap();
+            (*a, shape.arguments.len(), shape.result > 0)
+        };
+        let others = names.functions.iter().map(known);
+        let others = others.rev().filter(|o| o.0 / 0x10 % 2 == 1).take(8).collect();
+        let mut m = Maker { n: round << 48 | n << 32, set: vec![], sizes: [0; 2], others };
+        let addr = 0x1000 + n * 0x10;
+        let mut f = m.function(addr);
+        f.check().unwrap_or_else(|e| panic!("{e}\n{f}"));
+        all.insert(addr, f.clone());
+        let mut want = BTreeMap::new();
+        for input in 0..INPUTS {
+            let mut s = start(input);
+            if matches!(run(&f, &mut s, &mut Outside { all: &all, steps: 0 }, 200), End::Ret(_)) {
+                want.insert(input, (Some(s.get(Loc::Reg(0)) as u64), memory(|a| s.byte(a))));
+            }
+        }
+        // Every other one in the form that the simplifier gives it.
+        if n % 2 == 0
+            && let Some(o) = simplify(&f, &Options::default(), &mut Nobody)
+        {
+            f = o.function;
+        }
+        let shape: Shape = shape(&f, &names);
+        if shape.result < 64 {
+            for w in want.values_mut() {
+                let r = w.0.take().filter(|_| shape.result > 0);
+                assert!(r.is_none_or(|r| u128::from(r) <= mask(shape.result)), "{r:?} in {} bits\n{f}", shape.result);
+                w.0 = r;
+            }
+        }
+        narrow[0] += usize::from(shape.result < 64);
+        narrow[1] += shape.arguments.iter().filter(|k| matches!(k, Kind::Pointer(_))).count();
+        narrow[2] += shape.arguments.iter().filter(|k| matches!(k, Kind::Number(w) if *w < 64)).count();
+        let text = pseudo_c(&f, &names);
+        names.functions.insert(addr, Callee { name: f.name.clone(), shape: Some(shape) });
+        cases.push(Case { f, text, want });
+    }
+    let (made, compared) = compare(&cases, &names);
+    println!("{made} functions, {compared} runs, {narrow:?} results, pointers and numbers with a type");
+    assert!(compared > 3000 && narrow.iter().all(|n| *n > 50), "{compared} {narrow:?}");
+}
+
+/// Compiles all functions into one program, and compares each of its lines.
+fn compare(cases: &[Case], names: &Names) -> (usize, usize) {
+    let doc = include_str!("../../../../docs/c-text.md");
+    let prelude = doc.split("```c\n").nth(1).and_then(|t| t.split("```").next()).expect("the definitions");
+    // Only the compiler looks at this one: its callees are not there.
+    let far = "fn far @ 1 sysv {
+        bb0: rax = mem64[rdi] rsi = rdi + 1 rdi = 5 call rax then bb1
+        bb1: mem32[rbx] = rax[31:0] call mem64[rbx + 8] then bb2
+        bb2: rsp = rsp + 8 ret mem64[rsp - 8]
+    }";
+    let far = pseudo_c(&firefly_ir::text::parse(far).unwrap(), &Names::default());
+    assert!(far.contains("((fn *)rax)(5, rsi)") && far.contains("((fn *)*(u64 *)(rbx + 8))()"), "{far}");
+    let row = |n: u64| (0..16).map(|r| format!("{:#x}ull,", start(n).get(Loc::Reg(r)))).collect::<String>();
+    let table: String = (0..INPUTS).map(|n| format!("    {{{}}},\n", row(n))).collect();
+    let mut c = format!(
+        "{prelude}\n#define AT {AT:#x}ull\n#define SIZE {SIZE}ull\nstatic const u64 REGISTERS[][16] = {{\n{table}}};\n{HARNESS}\n{far}\n"
+    );
+    let mut main = String::from(
+        "int main(void)
+{
+    alarm(20);
+    if (mmap((void *)AT, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) != (void *)AT)
+        return 7;
+",
+    );
+    let cast = |k: &Kind| match k {
+        Kind::Number(w) => format!("(u{w})"),
+        Kind::Pointer(n) => format!("(u{} *)", u16::from(*n) * 8),
+    };
+    for (n, case) in cases.iter().enumerate() {
+        let _ = write!(c, "{}\nstatic void run_{n}(void)\n{{\n", case.text);
+        let shape = names.functions[&case.f.addr].shape.as_ref().unwrap();
+        for input in case.want.keys() {
+            let value = |r: u8| format!("REGISTERS[{input}][{r}]");
+            let args = shape.arguments.iter().zip(Abi::SysV.args()).map(|(k, r)| cast(k) + &value(*r));
+            let call = format!("{}({})", case.f.name, args.collect::<Vec<_>>().join(", "));
+            let _ = writeln!(c, "    before({n}, {input});");
+            let _ = match shape.result {
+                0 => writeln!(c, "    {call};\n    after(0);"),
+                _ => writeln!(c, "    after({call});"),
+            };
+        }
+        c.push_str("}\n\n");
+        let _ = writeln!(main, "    run_{n}();");
+    }
+    c += &main;
+    c.push_str("    return 0;\n}\n");
+    let dir = tempfile::tempdir().unwrap();
+    let (source, program) = (dir.path().join("all.c"), dir.path().join("all"));
+    std::fs::write(&source, &c).unwrap();
+    let flags = ["-std=gnu11", "-O1", "-fno-inline", "-w", "-fwrapv", "-fno-strict-aliasing", "-o"];
+    let out = Command::new("cc").args(flags).arg(&program).arg(&source).output().unwrap();
+    if !out.status.success() {
+        let kept = std::env::temp_dir().join("firefly-c-text.c");
+        std::fs::write(&kept, &c).unwrap();
+        panic!("{}\n{}", kept.display(), String::from_utf8_lossy(&out.stderr).chars().take(4000).collect::<String>());
+    }
+    let out = Command::new(&program).output().unwrap();
+    if out.status.code() == Some(7) {
+        println!("not checked: the memory at {AT:#x} is taken");
+        return (cases.len(), usize::MAX);
+    }
+    let text = String::from_utf8(out.stdout).unwrap();
+    if !out.status.success() {
+        let mut last = text.lines().last().unwrap_or("").split(' ').filter_map(|n| n.parse::<usize>().ok());
+        let n = last.next().unwrap_or(0);
+        panic!("{:?} with input {:?} of\n{}\n{}", out.status, last.next(), cases[n].f, cases[n].text);
+    }
+    let mut compared = 0;
+    for line in text.lines() {
+        let mut f = line.split(' ');
+        let mut next = |radix| u64::from_str_radix(f.next().unwrap(), radix).unwrap();
+        let (n, input, result, h) = (next(10), next(10), next(16), next(16));
+        let case = &cases[n as usize];
+        let want = case.want[&input];
+        let registers: String =
+            (0..16).map(|r| format!("{} = {:#x}\n", Loc::Reg(r), start(input).get(Loc::Reg(r)))).collect();
+        assert!(
+            (want.0.unwrap_or(0), want.1) == (result, h),
+            "{:#x} is returned and not {:#x?}, and memory is {} in\n{}\n{}\nwith input {input}:\n{registers}",
+            result,
+            want.0,
+            if want.1 == h { "right" } else { "wrong" },
+            case.text,
+            case.f
+        );
+        compared += 1;
+    }
+    assert_eq!(compared, cases.iter().map(|c| c.want.len()).sum::<usize>());
+    (cases.len(), compared)
+}
+
+/// Functions as only a hostile file has them. Their text need not be pretty, but it has to be there soon.
+#[test]
+fn very_large_functions() {
+    let make = |blocks: &str| firefly_ir::text::parse(&format!("fn f @ 1 sysv {{\n{blocks}}}")).unwrap();
+    let end = |b: usize| format!("bb{b}:\n  rsp = rsp + 8\n  ret mem64[rsp - 8]\n");
+    // Each block jumps on, or to the end.
+    let chain = |n: usize| {
+        let all = (0..n).map(|b| format!("bb{b}:\n  rax = rax + {b}\n  if rdi == {b} goto bb{} else bb{n}\n", b + 1));
+        all.collect::<String>() + &end(n)
+    };
+    // Loops in loops: the first half goes in, the second half goes back or out.
+    let loops = |n: usize| {
+        let mut all: String = (0..n).map(|b| format!("bb{b}:\n  rcx = rcx * 3 + rax\n  goto bb{}\n", b + 1)).collect();
+        for b in n..2 * n {
+            all += &format!("bb{b}:\n  rax = rax + rcx\n  if rax == {b} goto bb{} else bb{}\n", 2 * n - 1 - b, b + 1);
+        }
+        all + &end(2 * n)
+    };
+    let long: String = (0..100_000).map(|n| format!("  mem64[rdi + {n}] = rax * {n} + mem64[rsi + {n}]\n")).collect();
+    let cases: String = (0..10_000).map(|n| format!("{n}: bb{}, ", 1 + n % 50)).collect();
+    let branches: String = (1..51).map(|b| format!("bb{b}:\n  rax = rdi + {b}\n  goto bb51\n")).collect();
+    for (name, text) in [
+        ("a short chain", chain(2900)),
+        ("a long chain", chain(20_000)),
+        ("nested loops", loops(1400)),
+        ("many nested loops", loops(10_000)),
+        ("one long block", format!("bb0:\n{long}  rax = rsi\n  rsp = rsp + 8\n  ret mem64[rsp - 8]\n")),
+        ("a wide switch", format!("bb0:\n  switch rdi {{ {cases}else: bb51 }}\n{branches}{}", end(51))),
+    ] {
+        let f = make(&text);
+        let started = Instant::now();
+        let takes = shape(&f, &Names::default()).arguments.len();
+        let c = pseudo_c(&f, &Names::default());
+        println!("{name}: {} blocks, {} bytes of C, {:?}", f.blocks.len(), c.len(), started.elapsed());
+        assert!(c.ends_with("}\n") && c.contains("return") && takes > 0, "{name}");
+        assert!(c.len() < 200 * text.len(), "{name}: {} bytes of C from {}", c.len(), text.len());
+        assert!(started.elapsed() < Duration::from_secs(20), "{name}: {:?}", started.elapsed());
+    }
+}

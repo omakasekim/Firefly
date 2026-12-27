@@ -209,7 +209,10 @@ fn names_and_their_review() {
     assert_eq!(agreed, [serde_json::json!(true), serde_json::Value::Null, serde_json::json!(false)]);
     // The name of the file stays; the guess stands beside it.
     let md = fs::read_to_string(p.path(DIR).join("report.md")).unwrap();
-    assert!(md.contains("u64 sub(") && md.contains("triple_sum") && md.contains("a reviewer disagrees"), "{md}");
+    assert!(
+        md.contains("u32 sub(u32 edi)") && md.contains("triple_sum") && md.contains("a reviewer disagrees"),
+        "{md}"
+    );
 }
 
 #[test]

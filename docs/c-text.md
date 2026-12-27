@@ -1,0 +1,75 @@
+# The C text
+
+Firefly shows every function as C. This text is there for reading: the checks work on the intermediate representation
+([language.md](language.md)), and the text is made from the form that passed them. The part that writes it is tested, not
+proven: a test compiles the text of random functions with a C compiler and compares what they do with the interpreter.
+
+What it leaves out, because no caller can use it:
+
+- changes of `rsp`, where nothing is read or written by way of it;
+- flags and registers that a callee may change, at the end of a function;
+- what stays in `rax`, `rdx` or `xmm0`, if on some way to the end it is what the caller had there. A function whose `rax`
+  is left out is a `void` one.
+
+What it adds, because the code shows it:
+
+- A parameter is a number with as many bits as are read of it. `ecx` and `cl` are the names of the lower 32 and 8 bits of
+  `rcx`, as in assembly.
+- A parameter is a pointer such as `u32 *rdi` if the function only reads and writes values of one size with it.
+- The result has the smallest type that holds what is returned, `bool` if it is always 0 or 1.
+- A comment before the end, such as `/* left in rdx: edi & esi */`, names a new value in `rdx` or `xmm0`. It can be a second
+  result, or only what a computation left behind.
+- Values that only hold small numbers have a small type.
+
+These types come from the code, which does not say everything that the source said. An `int` is a `u32` here, with a cast to
+`i32` where the sign matters. A parameter that is never read is missing if no other one follows it, and a structure is a
+number to which offsets are added.
+
+A call of a function that Firefly knows has the arguments that this function reads. For any other one they are the registers
+that were set right before the call, which can be too few or too many.
+
+## Definitions
+
+With these lines in front, and a declaration for each function that is called, a C compiler takes the text. It has to be told
+that signed numbers wrap around and that memory can be read as another type than it was written as: `-fwrapv
+-fno-strict-aliasing`.
+
+C leaves open what a shift by the width of a number or more gives, and a division by 0. Firefly means 0 for the first, with the
+sign in all bits for `>>` of a signed number, and all ones for the second. In compiled code neither happens: the processor
+cuts off the count of a shift, and stops at a division by 0.
+
+```c
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef unsigned __int128 u128;
+typedef int8_t i8;
+typedef int16_t i16;
+typedef int32_t i32;
+typedef int64_t i64;
+typedef __int128 i128;
+
+/* Registers and flags of which a function reads what the caller left there. */
+u64 rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, fsbase, gsbase;
+u128 xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15;
+bool cf, zf, sf, of, pf;
+
+static inline u8 rotl8(u8 x, int n) { return x << n | x >> (8 - n); }
+static inline u8 rotr8(u8 x, int n) { return x >> n | x << (8 - n); }
+static inline u16 rotl16(u16 x, int n) { return x << n | x >> (16 - n); }
+static inline u16 rotr16(u16 x, int n) { return x >> n | x << (16 - n); }
+static inline u32 rotl32(u32 x, int n) { return x << n | x >> (32 - n); }
+static inline u32 rotr32(u32 x, int n) { return x >> n | x << (32 - n); }
+static inline u64 rotl64(u64 x, int n) { return x << n | x >> (64 - n); }
+static inline u64 rotr64(u64 x, int n) { return x >> n | x << (64 - n); }
+
+/* A value that the processor leaves open, or that is not modelled. */
+u64 undefined(void);
+
+/* What a computed address is taken for where it is called. */
+typedef u64 fn();
+```

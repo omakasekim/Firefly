@@ -1,88 +1,23 @@
-//! A function as C-like text, for reading. It is not meant for a compiler: `u32` and `i32` are numbers of 32 bits
-//! without and with a sign, and arithmetic wraps around.
+//! A function as C-like text, for reading. `u32` and `i32` are numbers of 32 bits without and with a sign. With the few
+//! definitions in `docs/c-text.md` a C compiler takes it, and a test compares what comes out with the interpreter.
 //!
-//! The text is made from the checked form of a function and shows all it does. Only the changes of the stack
-//! pointer are left out where nothing is read or written by way of it. It has no part in any check.
+//! The text is made from the checked form of a function and has no part in any check. It leaves out what no caller can
+//! use, and the changes of the stack pointer where nothing is read or written by way of it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 
-use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Function, Loc, REGS, RSP, Stmt, Term, UnOp, Width};
+use firefly_ir::{Abi, BinOp, Block, Expr, Function, Loc, RSP, Stmt, Term, Width};
 use firefly_simplify::{dominators, loops, order};
 
-/// What is known of the functions that are called.
-#[derive(Clone, Debug, Default)]
-pub struct Names {
-    pub functions: BTreeMap<u64, Callee>,
-    /// A better name for the function itself, if somebody has one.
-    pub own: Option<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Callee {
-    pub name: String,
-    /// How many registers it takes arguments from. `None`: not known.
-    pub arguments: Option<usize>,
-}
-
-/// The number of argument registers that a function reads before it writes them.
-pub fn arguments(f: &Function) -> usize {
-    let live = live_registers(f);
-    let read = |r: &u8| live.contains(&Loc::Reg(*r));
-    f.abi.args().iter().rposition(read).map_or(0, |i| i + 1)
-}
-
-/// Registers whose value at the entry matters for something else than being the same at the return.
-fn live_registers(f: &Function) -> HashSet<Loc> {
-    let mut live: Vec<HashSet<Loc>> = vec![HashSet::new(); f.blocks.len()];
-    let add = |e: &Expr, now: &mut HashSet<Loc>| {
-        e.visit(&mut |e| {
-            if let Expr::Loc(l) = e {
-                now.insert(*l);
-            }
-        });
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (i, b) in f.blocks.iter().enumerate().rev() {
-            let targets = b.term.iter().flat_map(Term::targets);
-            let mut now: HashSet<Loc> = targets.flat_map(|t| live[t].iter().copied()).collect();
-            match &b.term {
-                Some(Term::If(e, ..) | Term::Switch(e, ..) | Term::Ret(e)) => add(e, &mut now),
-                Some(Term::Call(e, _)) => {
-                    now.retain(|l| !matches!(l, Loc::Reg(r) if !f.abi.preserved().contains(r)));
-                    add(e, &mut now);
-                }
-                _ => {}
-            }
-            for s in b.stmts.iter().rev() {
-                match s {
-                    Stmt::Set(l, e) => {
-                        now.remove(l);
-                        add(e, &mut now);
-                    }
-                    Stmt::Havoc(l) => {
-                        now.remove(l);
-                    }
-                    Stmt::Store { addr, value, .. } => {
-                        add(addr, &mut now);
-                        add(value, &mut now);
-                    }
-                }
-            }
-            if now != live[i] {
-                live[i] = now;
-                changed = true;
-            }
-        }
-    }
-    live.into_iter().next().unwrap_or_default()
-}
+use crate::cexpr::{Places, Printer, number, unsigned};
+pub use crate::shape::{Callee, Kind, Names, Shape, shape};
+use crate::shape::{Role, Shown, at_end, callee, element, given, shown};
 
 struct Writer<'a> {
     f: &'a Function,
     names: &'a Names,
+    shown: &'a Shown,
     out: String,
     indent: usize,
     rank: Vec<usize>,
@@ -98,61 +33,36 @@ struct Writer<'a> {
     behind: HashSet<usize>,
     done: HashSet<usize>,
     labels: BTreeSet<usize>,
-    arguments: usize,
-    /// Whether something is read or written by way of rsp, so that its changes matter.
-    stack: bool,
 }
 
 /// How a line begins behind which control does not go on.
 const LEAVES: [&str; 5] = ["return", "break;", "continue;", "goto ", "__builtin_trap"];
 const MARK: &str = "\u{1}";
 
-/// Puts a last block that only hands over the result behind each block that goes to it: `return x;` in every
-/// branch reads better than a variable that is set there and returned below.
-fn return_early(f: &Function) -> Option<Function> {
-    let short = |b: &Block| {
-        let rax = b.stmts.iter().filter(|s| matches!(s, Stmt::Set(Loc::Reg(0), _))).count();
-        let rsp = b.stmts.iter().filter(|s| matches!(s, Stmt::Set(Loc::Reg(RSP), _))).count();
-        matches!(b.term, Some(Term::Ret(_))) && rax == 1 && rax + rsp == b.stmts.len()
-    };
-    let mut new = f.clone();
-    let mut any = false;
-    for b in &mut new.blocks {
-        let Some(Term::Goto(t)) = b.term else { continue };
-        let last = &f.blocks[t];
-        if !short(last) {
-            continue;
-        }
-        any = true;
-        b.term.clone_from(&last.term);
-        for s in &last.stmts {
-            let mut s = s.clone();
-            // The value itself, if it was put into a temporary just before.
-            if let (Stmt::Set(Loc::Reg(0), e), Some(Stmt::Set(t @ Loc::Tmp(..), v))) = (&s, b.stmts.last())
-                && once(e, *t)
-            {
-                s = Stmt::Set(Loc::Reg(0), firefly_simplify::put(e, *t, v));
-                b.stmts.pop();
-            }
-            b.stmts.push(s);
-        }
-    }
-    any.then_some(new)
-}
-
-fn once(e: &Expr, l: Loc) -> bool {
-    let mut n = 0;
-    e.visit(&mut |e| n += usize::from(*e == Expr::Loc(l)));
-    n == 1
-}
+/// A function with more blocks than this is written as blocks and jumps: no reader would see its loops, and to find them takes
+/// too long in one that was made for that.
+const MANY: usize = 3000;
 
 /// The function as text.
 pub fn pseudo_c(f: &Function, names: &Names) -> String {
-    let early = return_early(f);
-    let f = early.as_ref().unwrap_or(f);
+    if f.blocks.len() < 200 {
+        return write(f, names);
+    }
+    // It goes as deep as blocks lie inside of each other.
+    let made = std::thread::scope(|s| {
+        let stack = std::thread::Builder::new().stack_size(1 << 28);
+        stack.spawn_scoped(s, || write(f, names)).ok()?.join().ok()
+    });
+    made.unwrap_or_else(|| format!("/* {} cannot be written as C */\n", f.name))
+}
+
+fn write(f: &Function, names: &Names) -> String {
+    let shown = shown(f, names);
+    let f = &shown.f;
     let n = f.blocks.len();
     let next = |b: usize| f.blocks[b].term.iter().flat_map(Term::targets).collect::<Vec<_>>();
     let order = order(n, next);
+    let many = n > MANY;
     let mut rank = vec![usize::MAX; n];
     order.iter().enumerate().for_each(|(i, b)| rank[*b] = i);
     let mut preds = vec![Vec::new(); n];
@@ -163,94 +73,103 @@ pub fn pseudo_c(f: &Function, names: &Names) -> String {
             }
         }
     }
-    let dom = dominators(&order, &rank, &preds);
     let mut children = vec![Vec::new(); n];
-    for b in order.iter().skip(1) {
-        children[dom[*b]].push(*b);
+    let mut heads = HashSet::new();
+    if !many {
+        let dom = dominators(&order, &rank, &preds);
+        order.iter().skip(1).for_each(|b| children[dom[*b]].push(*b));
+        heads.extend(order.iter().copied().filter(|b| preds[*b].iter().any(|p| rank[*p] >= rank[*b])));
     }
     let forward = (0..n).map(|b| preds[b].iter().filter(|p| rank[**p] < rank[b]).count()).collect();
-    let heads = order.iter().copied().filter(|b| preds[*b].iter().any(|p| rank[*p] >= rank[*b])).collect();
     let mut w = Writer {
         f,
         names,
+        shown: &shown,
         out: String::new(),
         indent: 1,
         rank,
         children,
         forward,
-        loops: loops(f),
+        loops: if many { Vec::new() } else { loops(f) },
         heads,
         around: Vec::new(),
         behind: HashSet::new(),
         done: HashSet::new(),
         labels: BTreeSet::new(),
-        arguments: arguments(f),
-        stack: uses_stack(f),
     };
     let mut head = w.head();
-    w.tree(0, None);
+    if many {
+        for (i, b) in order.iter().enumerate() {
+            w.done.insert(*b);
+            let _ = writeln!(w.out, "{MARK}{b}");
+            w.statements(*b);
+            w.end(*b, order.get(i + 1).copied());
+        }
+    } else {
+        w.tree(0, None);
+    }
     // What a jump goes to and no other way leads to: only in graphs that are not reducible.
     while let Some(b) = w.labels.iter().copied().find(|b| !w.done.contains(b)) {
         w.tree(b, None);
     }
     let labels = w.labels.clone();
+    let mut label = String::new();
     for line in w.out.lines() {
         // Labels that nobody jumps to are left out.
         if let Some(l) = line.trim_start().strip_prefix(MARK) {
             if l.parse().is_ok_and(|b: usize| labels.contains(&b)) {
-                let _ = writeln!(head, "L{l}:");
+                let _ = writeln!(label, "L{l}:");
             }
             continue;
         }
+        if !label.is_empty() {
+            head.push_str(&label);
+            label.clear();
+            // C wants a statement behind a label.
+            if line.trim_start().starts_with('}') {
+                head.insert(head.len() - 1, ';');
+            }
+        }
         head.push_str(line);
         head.push('\n');
+    }
+    if !label.is_empty() {
+        let _ = writeln!(head, "{};", label.trim_end());
+    }
+    // The end of the text is the end of the function.
+    if let Some(rest) = head.strip_suffix("\n    return;\n").filter(|r| !r.ends_with(':')) {
+        head.truncate(rest.len() + 1);
     }
     head.push_str("}\n");
     head
 }
 
-fn unsigned(w: Width) -> String {
-    if w == 1 { "bool".into() } else { format!("u{w}") }
-}
-
-/// Whether C has a type of this width (with one of 128 bits, as compilers do).
-fn whole(w: Width) -> bool {
-    matches!(w, 8 | 16 | 32 | 64 | 128)
-}
-
-/// Binding strength of the operators of C, the strongest highest.
-mod prec {
-    pub const TERNARY: u8 = 1;
-    pub const OR: u8 = 4;
-    pub const XOR: u8 = 5;
-    pub const AND: u8 = 6;
-    pub const EQUAL: u8 = 7;
-    pub const LESS: u8 = 8;
-    pub const SHIFT: u8 = 9;
-    pub const ADD: u8 = 10;
-    pub const MUL: u8 = 11;
-    pub const UNARY: u8 = 12;
-    pub const ATOM: u8 = 13;
-}
-
 impl Writer<'_> {
     fn head(&self) -> String {
         let name = self.names.own.as_deref().unwrap_or(&self.f.name);
-        let args: Vec<String> =
-            self.f.abi.args().iter().take(self.arguments).map(|r| format!("u64 {}", REGS[usize::from(*r)])).collect();
+        let shape = &self.shown.shape;
+        let args: Vec<String> = shape
+            .arguments
+            .iter()
+            .zip(self.f.abi.args())
+            .map(|(k, r)| match k {
+                Kind::Number(w) => format!("{} {}", unsigned(*w), self.shown.argument(*r)),
+                Kind::Pointer(n) => format!("{} *{}", unsigned(n * 8), self.shown.argument(*r)),
+            })
+            .collect();
         let args = if args.is_empty() { "void".into() } else { args.join(", ") };
-        let kind = if self.returns_value() { "u64" } else { "void" };
+        let kind = if shape.result == 0 { "void".into() } else { unsigned(shape.result) };
         let mut s = format!("{kind} {name}({args})\n{{\n");
-        // Temporaries by width.
-        let mut all: BTreeMap<Width, BTreeSet<u32>> = BTreeMap::new();
-        for x in self.f.blocks.iter().flat_map(|b| &b.stmts) {
-            if let Stmt::Set(Loc::Tmp(n, w), _) | Stmt::Havoc(Loc::Tmp(n, w)) = x {
-                all.entry(*w).or_default().insert(*n);
-            }
+        let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for l in &self.shown.variables {
+            all.entry(unsigned(l.width())).or_default().push(self.shown.name(*l));
         }
-        for (w, n) in &all {
-            let names: Vec<String> = n.iter().map(|n| format!("v{n}")).collect();
-            let _ = writeln!(s, "    {} {};", unsigned(*w), names.join(", "));
+        let mut all: Vec<_> = all.into_iter().collect();
+        // Small ones first.
+        all.sort_by_key(|(t, _)| (t.len(), t.clone()));
+        all.sort_by_key(|(t, _)| t != "bool");
+        for (t, names) in &all {
+            let _ = writeln!(s, "    {t} {};", names.join(", "));
         }
         if !all.is_empty() {
             s.push('\n');
@@ -258,15 +177,14 @@ impl Writer<'_> {
         s
     }
 
-    /// Whether something puts a value into rax: a statement or a call.
-    fn returns_value(&self) -> bool {
-        let sets = |b: &Block| b.stmts.iter().any(|s| matches!(s, Stmt::Set(Loc::Reg(0), _)));
-        let calls = self.f.blocks.iter().any(|b| matches!(b.term, Some(Term::Call(..))));
-        calls || self.f.blocks.iter().any(sets)
+    fn c(&self) -> Printer<'_> {
+        Printer(self)
     }
 
     fn line(&mut self, text: &str) {
-        let _ = writeln!(self.out, "{}{text}", "    ".repeat(self.indent));
+        for l in text.lines() {
+            let _ = writeln!(self.out, "{}{l}", "    ".repeat(self.indent.min(24)));
+        }
     }
 
     // ----- control flow -----
@@ -308,7 +226,7 @@ impl Writer<'_> {
             _ => None,
         };
         if let Some((c, body, not)) = test.filter(|t| self.loops[t.1].contains(&b) && t.1 != b) {
-            let c = self.condition(c, not);
+            let c = self.c().condition(c, not);
             self.line(&format!("while ({c}) {{"));
             self.indent += 1;
             let joins = self.joins(b, true);
@@ -320,7 +238,7 @@ impl Writer<'_> {
             self.indent += 1;
             self.statements(b);
             self.indent -= 1;
-            let c = self.condition(c, not);
+            let c = self.c().condition(c, not);
             self.line(&format!("}} while ({c});"));
         } else {
             self.line("for (;;) {");
@@ -381,7 +299,7 @@ impl Writer<'_> {
 
     /// Goes from `from` to `to`: the block itself, if this is the only way to it, or a jump.
     fn way(&mut self, from: usize, to: usize, next: Option<usize>) {
-        let own = self.children[from].contains(&to) && self.forward[to] == 1 && !self.behind.contains(&to);
+        let own = self.forward[to] == 1 && !self.behind.contains(&to) && self.children[from].contains(&to);
         if own && !self.done.contains(&to) && self.rank[to] > self.rank[from] {
             self.tree(to, next);
         } else {
@@ -396,11 +314,25 @@ impl Writer<'_> {
         match self.around.last() {
             Some((head, _)) if *head == to => self.line("continue;"),
             Some((_, Some(after))) if *after == to => self.line("break;"),
+            _ if self.only_returns(to) => self.line("return;"),
             _ => {
                 self.labels.insert(to);
                 self.line(&format!("goto L{to};"));
             }
         }
+    }
+
+    /// Whether a block is nothing but the way back to a caller that gets no result.
+    fn only_returns(&self, b: usize) -> bool {
+        self.shown.shape.result == 0 && self.empty_return(b)
+    }
+
+    /// Whether a block returns and does nothing else.
+    fn empty_return(&self, b: usize) -> bool {
+        let block = &self.f.blocks[b];
+        let set = |l: Loc| block.stmts.iter().any(|s| matches!(s, Stmt::Set(m, _) if *m == l));
+        let nothing = self.shown.roles[b].iter().all(|r| *r == Role::Elsewhere) && !set(Loc::Reg(0));
+        nothing && matches!(&block.term, Some(Term::Ret(e)) if usual(block, e))
     }
 
     /// What `f` writes, as text.
@@ -429,13 +361,17 @@ impl Writer<'_> {
                 let turn = empty(&one) || (!empty(&two) && leaves(&two) && !leaves(&one));
                 let (one, two, not) = if turn { (two, one, true) } else { (one, two, false) };
                 if empty(&one) {
+                    // Somebody may want to jump there all the same.
+                    self.out += &one;
+                    self.out += &two;
                     return;
                 }
-                let c = self.condition(c, not);
+                let c = self.c().condition(c, not);
                 self.line(&format!("if ({c}) {{"));
                 self.out += &one;
                 if empty(&two) {
                     self.line("}");
+                    self.out += &two;
                     return;
                 }
                 let last = one.lines().last().unwrap_or("").trim();
@@ -452,7 +388,7 @@ impl Writer<'_> {
                 }
             }
             Some(Term::Switch(e, cases, other)) => {
-                let e = self.expr(e, 0);
+                let e = self.c().value(e);
                 self.line(&format!("switch ({e}) {{"));
                 let mut by: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
                 cases.iter().filter(|c| c.1 != *other).for_each(|c| by.entry(c.1).or_default().push(c.0));
@@ -473,15 +409,33 @@ impl Writer<'_> {
             }
             Some(Term::Call(e, t)) => {
                 let call = self.call(b, e);
-                self.line(&call);
+                let only = self.children[b].contains(t) && self.forward[*t] == 1 && !self.heads.contains(t);
+                if only && self.shown.shape.result > 0 && self.empty_return(*t) {
+                    // Hands on what the callee returns.
+                    self.done.insert(*t);
+                    self.line(&format!("return {call};"));
+                    return;
+                }
+                let to = self.shown.name(self.shown.returned);
+                let nothing =
+                    callee(&f.blocks[b], self.names).and_then(|c| c.shape.as_ref()).is_some_and(|s| s.result == 0);
+                match (self.shown.wanted[b], nothing) {
+                    (true, false) => self.line(&format!("{to} = {call};")),
+                    (true, true) => self.line(&format!("{call};\n{to} = undefined();")),
+                    (false, _) => self.line(&format!("{call};")),
+                }
                 self.way(b, *t, next);
             }
             Some(Term::Ret(e)) => {
-                self.odd_return(b, e);
-                let text = match self.at_end(b, 0) {
-                    Some((_, e)) => format!("return {};", self.expr(e, 0)),
-                    None if self.returns_value() => "return rax;".into(),
-                    None => "return;".into(),
+                if !usual(&f.blocks[b], e) {
+                    let t = self.c().value(e);
+                    self.line(&format!("/* returns to {t} */"));
+                }
+                let result = self.shown.shape.result;
+                let text = match at_end(&f.blocks[b], Loc::Reg(0)) {
+                    _ if result == 0 => "return;".into(),
+                    Some((_, e)) => format!("return {};", self.c().fit(e, result)),
+                    None => format!("return {};", self.shown.name(self.shown.returned)),
                 };
                 self.line(&text);
             }
@@ -517,295 +471,95 @@ impl Writer<'_> {
     // ----- statements -----
 
     fn statements(&mut self, b: usize) {
-        let f = self.f;
-        let block = &f.blocks[b];
-        let ret = matches!(block.term, Some(Term::Ret(_)));
-        let call = matches!(block.term, Some(Term::Call(..)));
-        for (n, s) in block.stmts.iter().enumerate() {
-            match s {
-                Stmt::Set(Loc::Reg(RSP), e) if is_stack(e) && !self.stack => {}
-                // Written at the return, or as arguments.
-                Stmt::Set(Loc::Reg(0), _) if ret && self.at_end(b, 0).is_some_and(|x| x.0 == n) => {}
-                Stmt::Set(l @ Loc::Reg(r), e) if ret && self.at_end(b, *r).is_some_and(|x| x.0 == n) => {
-                    let e = self.expr(e, 0);
-                    let what = if *r == 2 { "left in" } else { "changed for the caller:" };
-                    self.line(&format!("/* {what} {l} = {e} */"));
+        for (s, role) in self.f.blocks[b].stmts.iter().zip(&self.shown.roles[b]) {
+            let line = match (role, s) {
+                (Role::Elsewhere, _) => continue,
+                (Role::Remark, Stmt::Set(l, e)) => {
+                    let what =
+                        if matches!(l, Loc::Reg(2) | Loc::Xmm(_)) { "left in" } else { "changed for the caller:" };
+                    format!("/* {what} {l}: {} */", self.c().value(e))
                 }
-                Stmt::Set(Loc::Reg(r), _)
-                    if call
-                        && self.f.abi.args().iter().take(self.given(b)).any(|a| a == r)
-                        && self.at_end(b, *r).is_some_and(|x| x.0 == n) => {}
-                Stmt::Set(l, e) => {
-                    let (l, e) = (self.loc(*l), self.expr(e, 0));
-                    self.line(&format!("{l} = {e};"));
+                (_, Stmt::Set(l, e)) => self.assign(&self.shown.name(*l), &Expr::Loc(*l), e, l.width()),
+                (_, Stmt::Store { bytes, addr, value }) => {
+                    self.assign(&self.c().memory(*bytes, addr), &Expr::load(*bytes, addr.clone()), value, bytes * 8)
                 }
-                Stmt::Store { bytes, addr, value } => {
-                    let (a, v) = (self.memory(*bytes, addr), self.expr(value, 0));
-                    self.line(&format!("{a} = {v};"));
-                }
-                Stmt::Havoc(l) => {
-                    let l = self.loc(*l);
-                    self.line(&format!("{l} = undefined();"));
-                }
+                (_, Stmt::Havoc(l)) => format!("{} = undefined();", self.shown.name(*l)),
+            };
+            self.line(&line);
+        }
+    }
+
+    fn assign(&self, to: &str, old: &Expr, e: &Expr, w: Width) -> String {
+        if let Expr::Bin(op, a, b) = e
+            && w > 1
+        {
+            let turned = matches!(op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor);
+            let by = if **a == *old { Some(b) } else { (turned && **b == *old).then_some(a) };
+            if let Some(change) = by.and_then(|by| self.c().change(*op, by)) {
+                return format!("{to}{change};");
             }
         }
+        format!("{to} = {};", self.c().fit(e, w))
     }
 
-    /// The last value that a block gives a register, if it can as well be written where the block ends: nothing
-    /// in between reads the register or changes what the value is made of.
-    fn at_end(&self, b: usize, r: u8) -> Option<(usize, &Expr)> {
-        let stmts = &self.f.blocks[b].stmts;
-        let l = Loc::Reg(r);
-        let n = stmts.iter().rposition(|s| matches!(s, Stmt::Set(m, _) | Stmt::Havoc(m) if *m == l))?;
-        let Stmt::Set(_, e) = &stmts[n] else { return None };
-        let reads = firefly_simplify::reads;
-        let mut loads = false;
-        e.visit(&mut |e| loads |= matches!(e, Expr::Load(..)));
-        let free = |s: &Stmt| match s {
-            Stmt::Set(m, x) => !reads(e, *m) && !reads(x, l),
-            Stmt::Havoc(m) => !reads(e, *m),
-            Stmt::Store { addr, value, .. } => !loads && !reads(addr, l) && !reads(value, l),
-        };
-        stmts[n + 1..].iter().all(free).then_some((n, e))
-    }
-
-    /// How many arguments the call at the end of a block is shown with.
-    fn given(&self, b: usize) -> usize {
+    fn call(&self, b: usize, target: &Expr) -> String {
         let block = &self.f.blocks[b];
-        let callee = match &block.term {
-            Some(Term::Call(Expr::Const(_, a), _)) => self.names.functions.get(&(*a as u64)),
-            _ => None,
-        };
-        let set = |r: &u8| block.stmts.iter().any(|s| matches!(s, Stmt::Set(Loc::Reg(x), _) if x == r));
-        let args = self.f.abi.args();
-        callee.and_then(|c| c.arguments).unwrap_or_else(|| args.iter().rposition(set).map_or(0, |i| i + 1))
-    }
-
-    /// A return that does not go to where the function was called from.
-    fn odd_return(&mut self, b: usize, target: &Expr) {
-        let up = self.f.blocks[b].stmts.iter().rev().find_map(|s| match s {
-            Stmt::Set(Loc::Reg(RSP), e) => Some(e.to_string()),
-            _ => None,
+        let known = callee(block, self.names);
+        let kinds = known.and_then(|c| c.shape.as_ref()).map_or(&[][..], |s| &s.arguments);
+        let mine = &self.shown.shape.arguments;
+        let given = self.f.abi.args().iter().take(given(block, self.f.abi, self.names)).enumerate().map(|(i, r)| {
+            let set = at_end(block, Loc::Reg(*r)).map(|x| x.1);
+            let same = match set {
+                None => Some(i),
+                Some(Expr::Loc(Loc::Reg(x))) => self.f.abi.args().iter().position(|a| a == x),
+                Some(_) => None,
+            };
+            match (set, kinds.get(i)) {
+                // A pointer that is handed on.
+                (_, Some(Kind::Pointer(n))) if same.and_then(|i| mine.get(i)) == Some(&Kind::Pointer(*n)) => {
+                    self.shown.argument(self.f.abi.args()[same.unwrap_or(i)])
+                }
+                (Some(e), Some(Kind::Pointer(n))) => format!("({} *){}", unsigned(n * 8), self.c().operand(e)),
+                (None, Some(Kind::Pointer(n))) => format!("({} *){}", unsigned(n * 8), self.shown.argument(*r)),
+                (Some(e), Some(Kind::Number(w))) => self.c().fit(e, *w),
+                (Some(e), None) => self.c().fit(e, 64),
+                (None, _) => self.shown.argument(*r),
+            }
         });
-        let usual = matches!(
-            (up.as_deref(), target.to_string().as_str()),
-            (Some(_), "mem64[rsp - 8]") | (None, "mem64[rsp]" | "mem64[rsp - 8]")
-        ) || matches!(target, Expr::Loc(Loc::Tmp(..)));
-        if !usual {
-            let t = self.expr(target, 0);
-            self.line(&format!("/* returns to {t} */"));
-        }
-    }
-
-    fn call(&mut self, b: usize, target: &Expr) -> String {
-        let f = self.f;
-        let args = f.abi.args();
-        let callee = if let Expr::Const(_, a) = target { self.names.functions.get(&(*a as u64)) } else { None };
-        let given: Vec<String> = args
-            .iter()
-            .take(self.given(b))
-            .map(|r| match self.at_end(b, *r) {
-                Some((_, e)) => self.expr(e, 0),
-                None => REGS[usize::from(*r)].into(),
-            })
-            .collect();
-        let name = match (callee, target) {
+        let given: Vec<String> = given.collect();
+        let name = match (known, target) {
             (Some(c), _) => c.name.clone(),
             (None, Expr::Const(_, a)) => format!("sub_{a:x}"),
-            (None, e) => format!("(*{})", self.expr(e, prec::UNARY)),
+            (None, e) => format!("((fn *){})", self.c().operand(e)),
         };
-        format!("rax = {name}({});", given.join(", "))
+        format!("{name}({})", given.join(", "))
     }
+}
 
-    // ----- expressions -----
-
+impl Places for Writer<'_> {
     fn loc(&self, l: Loc) -> String {
-        match l {
-            Loc::Tmp(n, _) => format!("v{n}"),
-            l => l.to_string(),
-        }
+        self.shown.name(l)
     }
 
-    fn memory(&self, bytes: u8, addr: &Expr) -> String {
-        format!("*(u{} *)({})", u16::from(bytes) * 8, self.expr(addr, 0))
-    }
-
-    fn condition(&self, c: &Expr, not: bool) -> String {
-        if !not {
-            return self.expr(c, 0);
-        }
-        let turned = match c {
-            Expr::Cmp(op, a, b) => Some(match op {
-                CmpOp::Eq => Expr::Cmp(CmpOp::Ne, a.clone(), b.clone()),
-                CmpOp::Ne => Expr::Cmp(CmpOp::Eq, a.clone(), b.clone()),
-                CmpOp::Ult => Expr::Cmp(CmpOp::Ule, b.clone(), a.clone()),
-                CmpOp::Ule => Expr::Cmp(CmpOp::Ult, b.clone(), a.clone()),
-                CmpOp::Slt => Expr::Cmp(CmpOp::Sle, b.clone(), a.clone()),
-                CmpOp::Sle => Expr::Cmp(CmpOp::Slt, b.clone(), a.clone()),
-            }),
-            Expr::Un(UnOp::Not, a) => Some((**a).clone()),
-            Expr::Extract(k, l, a) if k == l => return self.bit(*k, a, false),
-            _ => None,
-        };
-        match turned {
-            Some(c) => self.expr(&c, 0),
-            None => format!("!{}", self.expr(c, prec::UNARY)),
-        }
-    }
-
-    fn signed(&self, e: &Expr) -> String {
-        let w = e.width().unwrap_or(64);
-        match e {
-            Expr::Const(w, c) => firefly_ir::eval::signed(*w, *c).to_string(),
-            Expr::Extract(_, 0, a) if whole(w) => format!("(i{w}){}", self.expr(a, prec::UNARY)),
-            e => format!("(i{w}){}", self.expr(e, prec::UNARY)),
-        }
-    }
-
-    /// Whether bit `k` is set, or not.
-    fn bit(&self, k: u8, a: &Expr, set: bool) -> String {
-        let (test, w) = (if set { "!=" } else { "==" }, k + 1);
-        if whole(w) {
-            // The sign.
-            return format!("(i{w}){} {} 0", self.expr(a, prec::UNARY), if set { "<" } else { ">=" });
-        }
-        match k {
-            0 => format!("({} & 1) {test} 0", self.expr(a, prec::AND)),
-            _ => format!("({} >> {k} & 1) {test} 0", self.expr(a, prec::SHIFT)),
-        }
-    }
-
-    /// Bits `hi` to `lo`, in the types that C has.
-    fn bits(&self, hi: u8, lo: u8, a: &Expr) -> (String, u8) {
-        use prec::*;
-        let w = hi - lo + 1;
-        if w == 1 {
-            return (self.bit(hi, a, true), EQUAL);
-        }
-        if whole(w) {
-            return match lo {
-                0 => (format!("(u{w}){}", self.expr(a, UNARY)), UNARY),
-                _ => (format!("(u{w})({} >> {lo})", self.expr(a, SHIFT)), UNARY),
-            };
-        }
-        if whole(hi + 1) {
-            let a = if a.width() == Ok(hi + 1) {
-                self.expr(a, SHIFT)
-            } else {
-                format!("(u{}){}", hi + 1, self.expr(a, UNARY))
-            };
-            return (format!("{a} >> {lo}"), SHIFT);
-        }
-        let a = if lo == 0 { self.expr(a, AND) } else { format!("{} >> {lo}", self.expr(a, SHIFT)) };
-        (format!("{a} & {}", number(firefly_ir::mask(w))), AND)
-    }
-
-    /// Parts of a value that were put together again in another order, or the same part several times.
-    fn joined(&self, a: &Expr, b: &Expr, w: Width) -> (String, u8) {
-        use prec::*;
-        let low = b.width().unwrap_or(0);
-        if let (Expr::Extract(h, 0, x), Expr::Extract(top, l, y)) = (a, b)
-            && x == y
-            && *l == h + 1
-            && top + 1 == w
-            && whole(w)
-        {
-            let x = if x.width() == Ok(w) { self.expr(x, 0) } else { format!("(u{w}){}", self.expr(x, UNARY)) };
-            return (if low <= w / 2 { format!("rotl{w}({x}, {low})") } else { format!("rotr{w}({x}, {l})") }, ATOM);
-        }
-        let (mut parts, mut rest) = (vec![], b);
-        parts.push(a);
-        while let Expr::Concat(p, q) = rest {
-            parts.push(p);
-            rest = q;
-        }
-        parts.push(rest);
-        if parts.len() > 2 && parts.iter().all(|p| *p == rest) {
-            let each = rest.width().unwrap_or(1);
-            let ones = (0..parts.len()).fold(0u128, |n, k| n | 1 << (k * usize::from(each)));
-            return (format!("(u{w}){} * {}", self.expr(rest, UNARY), number(ones)), MUL);
-        }
-        (format!("(u{w}){} << {low} | {}", self.expr(a, UNARY), self.expr(b, OR + 1)), OR)
-    }
-
-    fn expr(&self, e: &Expr, around: u8) -> String {
-        use prec::*;
-        let two =
-            |a: &Expr, op: &str, b: &Expr, p: u8| (format!("{} {op} {}", self.expr(a, p), self.expr(b, p + 1)), p);
-        let signed = |a: &Expr, op: &str, b: &Expr, p: u8| (format!("{} {op} {}", self.signed(a), self.signed(b)), p);
-        let w = e.width().unwrap_or(64);
-        let (text, p) = match e {
-            Expr::Const(1, c) => ((if *c == 1 { "true" } else { "false" }).to_string(), ATOM),
-            Expr::Const(_, c) => (number(*c), ATOM),
-            Expr::Loc(l) => (self.loc(*l), ATOM),
-            Expr::Load(n, a) => (self.memory(*n, a), UNARY),
-            Expr::Un(UnOp::Not, a) if w == 1 => (self.condition(a, true), if is_test(a) { TERNARY } else { UNARY }),
-            Expr::Un(op, a) => (format!("{}{}", if *op == UnOp::Not { "~" } else { "-" }, self.expr(a, UNARY)), UNARY),
-            Expr::Bin(op, a, b) => match op {
-                BinOp::Add => two(a, "+", b, ADD),
-                BinOp::Sub => two(a, "-", b, ADD),
-                BinOp::Mul => two(a, "*", b, MUL),
-                BinOp::UDiv => two(a, "/", b, MUL),
-                BinOp::URem => two(a, "%", b, MUL),
-                BinOp::SDiv => signed(a, "/", b, MUL),
-                BinOp::SRem => signed(a, "%", b, MUL),
-                BinOp::And => two(a, "&", b, AND),
-                BinOp::Or => two(a, "|", b, OR),
-                BinOp::Xor => two(a, "^", b, XOR),
-                BinOp::Shl => two(a, "<<", b, SHIFT),
-                BinOp::LShr => two(a, ">>", b, SHIFT),
-                BinOp::AShr => (format!("{} >> {}", self.signed(a), self.expr(b, SHIFT + 1)), SHIFT),
-            },
-            Expr::Cmp(op, a, b) => match op {
-                CmpOp::Eq => two(a, "==", b, EQUAL),
-                CmpOp::Ne => two(a, "!=", b, EQUAL),
-                CmpOp::Ult => two(a, "<", b, LESS),
-                CmpOp::Ule => two(a, "<=", b, LESS),
-                CmpOp::Slt => signed(a, "<", b, LESS),
-                CmpOp::Sle => signed(a, "<=", b, LESS),
-            },
-            Expr::Ite(c, a, b) => {
-                let c = self.expr(c, TERNARY + 1);
-                (format!("{c} ? {} : {}", self.expr(a, TERNARY + 1), self.expr(b, TERNARY)), TERNARY)
-            }
-            Expr::Zext(_, a) => (format!("({}){}", unsigned(w), self.expr(a, UNARY)), UNARY),
-            Expr::Sext(_, a) => (format!("(i{w}){}", self.signed_operand(a)), UNARY),
-            Expr::Extract(hi, lo, a) => self.bits(*hi, *lo, a),
-            Expr::Concat(a, b) => self.joined(a, b, w),
-        };
-        if p < around { format!("({text})") } else { text }
-    }
-
-    fn signed_operand(&self, a: &Expr) -> String {
-        if matches!(a, Expr::Const(..)) { format!("({})", self.signed(a)) } else { self.signed(a) }
+    fn item(&self, bytes: u8, addr: &Expr) -> Option<(String, Expr)> {
+        let (r, index) = element(addr, bytes, self.f.abi)?;
+        let at = self.f.abi.args().iter().position(|a| *a == r)?;
+        let kind = self.shown.shape.arguments.get(at)?;
+        (*kind == Kind::Pointer(bytes)).then(|| (self.shown.name(Loc::Reg(r)), index))
     }
 }
 
-fn is_test(e: &Expr) -> bool {
-    matches!(e, Expr::Cmp(..) | Expr::Un(UnOp::Not, _))
-}
-
-fn number(c: u128) -> String {
-    if c < 10 { c.to_string() } else { format!("{c:#x}") }
-}
-
-/// Whether rsp is used for more than to come back from the function.
-fn uses_stack(f: &Function) -> bool {
-    let rsp = |e: &Expr| firefly_simplify::reads(e, Loc::Reg(RSP));
-    f.blocks.iter().flat_map(|b| &b.stmts).any(|s| match s {
-        Stmt::Set(Loc::Reg(RSP), e) => !is_stack(e),
-        Stmt::Set(_, e) => rsp(e),
-        Stmt::Store { addr, value, .. } => rsp(addr) || rsp(value),
-        Stmt::Havoc(_) => false,
-    })
-}
-
-/// `rsp` and a constant.
-fn is_stack(e: &Expr) -> bool {
-    match e {
-        Expr::Bin(BinOp::Add | BinOp::Sub, a, b) => **a == Expr::Loc(Loc::Reg(RSP)) && matches!(**b, Expr::Const(..)),
-        _ => false,
-    }
+/// Whether a function goes back to where it was called from.
+fn usual(b: &Block, target: &Expr) -> bool {
+    let up = b.stmts.iter().rev().find_map(|s| match s {
+        Stmt::Set(Loc::Reg(RSP), e) => Some(e.to_string()),
+        _ => None,
+    });
+    matches!(target, Expr::Loc(Loc::Tmp(..)))
+        || matches!(
+            (up.as_deref(), target.to_string().as_str()),
+            (Some(_), "mem64[rsp - 8]") | (None, "mem64[rsp]" | "mem64[rsp - 8]")
+        )
 }
 
 /// The calling convention as the text form names it.
@@ -834,7 +588,7 @@ mod tests {
              bb1: t0:32 = rsi[31:0] + 1 goto bb4 bb2: t0:32 = mem32[rsi] goto bb4 bb3: rax = 0 rsp = rsp + 8 ret mem64[rsp - 8]
              bb4: rax = zx64(t0:32) {RET}"
         ));
-        for want in ["u64 f(", "return (u64)((u32)rsi + 1);", "return (u64)*(u32 *)(rsi);", "return 0;"] {
+        for want in ["u32 f(u64 rdi, u64 rsi)", "return (u32)rsi + 1;", "return *(u32 *)rsi;", "return 0;"] {
             assert!(text.contains(want), "{text}");
         }
         assert!(!text.contains("break") && !text.contains("rax"), "{text}");
@@ -848,23 +602,36 @@ mod tests {
     #[test]
     fn parts_of_values() {
         for (e, want) in [
-            ("zx64(rdi[31:3])", "(u64)((u32)rdi >> 3)"),
-            ("zx64(rdi[17:2])", "(u64)(u16)(rdi >> 2)"),
-            ("zx64(rdi[9:2])", "(u64)(u8)(rdi >> 2)"),
-            ("zx64(rdi[8:2])", "(u64)(rdi >> 2 & 0x7f)"),
-            ("zx64(rdi[4:0])", "(u64)(rdi & 0x1f)"),
-            ("ite(rdi[0:0], rsi, rdx)", "(rdi & 1) != 0 ? rsi : rdx"),
-            ("ite(~rdi[5:5], rsi, rdx)", "(rdi >> 5 & 1) == 0 ? rsi : rdx"),
-            ("ite(rdi[31:31], rsi, rdx)", "(i32)rdi < 0 ? rsi : rdx"),
-            ("zx64(cat(rdi[26:0], rdi[31:27]))", "(u64)rotl32((u32)rdi, 5)"),
-            ("zx64(cat(rdi[12:0], rdi[31:13]))", "(u64)rotr32((u32)rdi, 13)"),
+            ("zx64(rdi[31:3])", "edi >> 3"),
+            ("zx64(rdi[17:2])", "(u16)(edi >> 2)"),
+            ("zx64(rdi[9:2])", "(u8)(di >> 2)"),
+            ("zx64(rdi[8:2])", "(di >> 2) & 0x7f"),
+            ("zx64(rdi[4:0])", "dil & 0x1f"),
+            ("ite(rdi[0:0], rsi, rdx)", "(dil & 1) ? rsi : rdx"),
+            ("ite(~rdi[5:5], rsi, rdx)", "!(dil & 0x20) ? rsi : rdx"),
+            ("ite(rdi[31:31], rsi, rdx)", "(i32)edi < 0 ? rsi : rdx"),
+            ("zx64(rdi[5:5])", "(dil >> 5) & 1"),
+            ("zx64(cat(rdi[26:0], rdi[31:27]))", "rotl32(edi, 5)"),
+            ("zx64(cat(rdi[12:0], rdi[31:13]))", "rotr32(edi, 13)"),
             ("cat(rdi[56:0], rdi[63:57])", "rotl64(rdi, 7)"),
             (
                 "cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], cat(rdi[7:0], rdi[7:0])))))))",
-                "(u64)(u8)rdi * 0x101010101010101",
+                "dil * 0x101010101010101",
             ),
-            ("cat(rdi[31:0], rsi[31:0])", "(u64)(u32)rdi << 32 | (u32)rsi"),
+            ("cat(rdi[31:0], rsi[31:0])", "((u64)edi << 32) | esi"),
             ("ite(rdi[31:0] <s rsi[31:0], rdi, rsi)", "(i32)rdi < (i32)rsi ? rdi : rsi"),
+            // C computes with int: what overflows there is cut off where it matters.
+            ("zx64(rdi[7:0] + rsi[7:0])", "(u8)(dil + sil)"),
+            ("zx64(zx32(rdi[7:0]) + zx32(rsi[7:0]))", "dil + sil"),
+            ("zx64(rdi[31:0] + 1) * rsi", "(u64)(edi + 1) * rsi"),
+            ("zx64(rdi[31:0]) + rsi", "edi + rsi"),
+            ("sx64(rdi[31:0]) + rsi", "(i32)edi + rsi"),
+            ("sx64(rdi[31:0])", "(i64)(i32)edi"),
+            ("1 << zx64(rdi[5:0])", "(u64)1 << (dil & 0x3f)"),
+            ("zx64(~(rdi[7:0]))", "(u8)~dil"),
+            ("zx64(rdi[31:0] >>s 3)", "(u32)((i32)edi >> 3)"),
+            ("ite(rdi <s 0x80000000, 1, 2)", "(i64)rdi < 2147483648 ? 1 : 2"),
+            ("ite((rdi & 4) == 0, 1, 2)", "(rdi & 4) == 0 ? 1 : 2"),
         ] {
             let text = c(&format!("bb0: rax = {e} {RET}"));
             assert!(text.contains(&format!("return {want};")), "{e}: {text}");
@@ -881,17 +648,17 @@ mod tests {
         ));
         assert_eq!(
             text,
-            "u64 f(u64 rdi)
+            "u32 f(u32 edi)
 {
     u32 v0, v1;
 
     v0 = 0;
     v1 = 0;
-    while ((i32)v0 < (i32)rdi) {
-        v1 = v0 + v1;
-        v0 = v0 + 1;
+    while ((i32)v0 < (i32)edi) {
+        v1 += v0;
+        v0++;
     }
-    return (u64)v1;
+    return v1;
 }
 "
         );
@@ -910,11 +677,13 @@ mod tests {
             text,
             "u64 f(u64 rdi, u64 rsi)
 {
+    u64 rax;
+
     if (rsi != 0) {
         rax = sub_2000(rdi + 1);
         return rax * 2;
     }
-    *(u8 *)(rdi) = 7;
+    *(u8 *)rdi = 7;
     return 1;
 }
 "

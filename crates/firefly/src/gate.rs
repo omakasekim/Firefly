@@ -9,10 +9,7 @@ use std::time::Instant;
 use firefly_ir::{Function, Term, text};
 use firefly_lift::Image;
 use firefly_prove::{Certificate, Constant, Counterexample, Error, Solver, StackArgs, Verdict};
-use firefly_simplify as simple;
 use firefly_store::Level;
-
-use crate::oracle::Z3;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -43,7 +40,7 @@ impl Default for Settings {
 
 /// How much is compared. Each step that leaves something out names it as an assumption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Strict {
+pub(crate) enum Strict {
     /// Also rdx and xmm0 at the return, and what lies on the stack at calls.
     Full,
     /// Of the results only rax.
@@ -94,12 +91,12 @@ pub struct Proven {
     pub certificates: Vec<Certificate>,
 }
 
-fn has_calls(f: &Function) -> bool {
+pub(crate) fn has_calls(f: &Function) -> bool {
     f.blocks.iter().any(|b| matches!(b.term, Some(Term::Call(..))))
 }
 
 /// Whether every callee is known to take nothing from the stack.
-fn no_stack_arguments(f: &Function, s: &Settings) -> bool {
+pub(crate) fn no_stack_arguments(f: &Function, s: &Settings) -> bool {
     f.blocks.iter().all(|b| match &b.term {
         Some(Term::Call(firefly_ir::Expr::Const(_, a), _)) => s.callee_args.get(&(*a as u64)) == Some(&0),
         Some(Term::Call(..)) => false,
@@ -132,7 +129,7 @@ fn constants(image: &Image, f: [&Function; 2]) -> Vec<Constant> {
     out
 }
 
-fn once(a: &Function, b: &Function, strict: Strict, ms: u64, s: &Settings) -> Result<Judged, Error> {
+pub(crate) fn once(a: &Function, b: &Function, strict: Strict, ms: u64, s: &Settings) -> Result<Judged, Error> {
     let mut o = firefly_prove::Options {
         solver: s.solver.clone(),
         total_ms: ms,
@@ -205,10 +202,10 @@ fn better(old: Option<Judged>, new: Judged) -> Option<Judged> {
     }
 }
 
-struct Budget(Instant, u64);
+pub(crate) struct Budget(pub Instant, pub u64);
 
 impl Budget {
-    fn left(&self) -> u64 {
+    pub fn left(&self) -> u64 {
         self.1.saturating_sub(self.0.elapsed().as_millis() as u64)
     }
 }
@@ -248,7 +245,7 @@ pub fn judge(original: &Function, now: Option<&Proven>, candidate: &Function, s:
     best.ok_or_else(|| Error::Input("nothing was compared".into()))
 }
 
-fn distinct(all: Vec<String>) -> Vec<String> {
+pub(crate) fn distinct(all: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for a in all {
         if !out.contains(&a) {
@@ -256,72 +253,6 @@ fn distinct(all: Vec<String>) -> Vec<String> {
         }
     }
     out
-}
-
-/// What the built-in simplifier made of a function.
-#[derive(Clone, Debug)]
-pub struct Built {
-    pub judged: Judged,
-    pub patterns: Vec<String>,
-}
-
-/// Simplifies a function without any model and checks the result. If the simplest form cannot be proven, forms
-/// that differ less from the original are tried. `None`: there is nothing to simplify.
-pub fn builtin(original: &Function, s: &Settings) -> Result<Option<Built>, Error> {
-    let time = Budget(Instant::now(), s.total_ms);
-    let solver = Solver { timeout_ms: s.solver.timeout_ms.min(2000), ..s.solver.clone() };
-    let mut oracle = Z3::new(solver, s.total_ms / 4);
-    let base = simple::Options { keep_stack_arguments: !no_stack_arguments(original, s), ..Default::default() };
-    let one = simple::Options { returns_rdx: false, returns_xmm0: false, ..base.clone() };
-    let steps = [
-        (base, Strict::Full),
-        (one.clone(), Strict::OneResult),
-        (simple::Options { keep_stack_arguments: false, ..one.clone() }, Strict::NoStackArguments),
-        (simple::Options { mba: false, unflatten: false, ..one.clone() }, Strict::OneResult),
-        (simple::Options { mba: false, unflatten: false, promote_frame: false, ..one }, Strict::OneResult),
-    ];
-    let mut best: Option<Built> = None;
-    let mut seen: Vec<(String, Strict)> = Vec::new();
-    for (n, (options, strict)) in steps.into_iter().enumerate() {
-        if strict == Strict::NoStackArguments && !has_calls(original) {
-            continue;
-        }
-        let left = time.left();
-        if left < 1000 && n > 0 {
-            break;
-        }
-        let Some(o) = simple::simplify(original, &options, &mut oracle) else { continue };
-        let key = (o.function.to_string(), strict);
-        if seen.contains(&key) {
-            continue;
-        }
-        seen.push(key);
-        // The first try may not eat what the others need.
-        let j = once(original, &o.function, strict, if n == 0 { left / 2 } else { left }, s)?;
-        let done = j.level == Some(Level::Proven);
-        let new = Built { judged: j, patterns: o.patterns.iter().map(|p| p.name().to_string()).collect() };
-        let rank = |b: &Built| b.judged.level.map_or(9, |l| l as u8);
-        if best.as_ref().is_none_or(|b| rank(&new) < rank(b)) {
-            best = Some(new);
-        }
-        if done {
-            break;
-        }
-    }
-    // What nobody reads can be left out nearly always, and that alone makes a function much shorter.
-    if best.as_ref().is_none_or(|b| b.judged.level != Some(Level::Proven))
-        && let Some(f) = simple::sweep(original)
-    {
-        let j = once(original, &f, Strict::Full, time.left().max(5000), s)?;
-        if j.level == Some(Level::Proven) {
-            // The simpler form that has no proof is not lost sight of: its reason goes along.
-            let why = best.and_then(|b| b.judged.limit);
-            let limit = why.map(|w| format!("a much simpler form was made too, but has no proof: {w}"));
-            let patterns = vec![simple::Pattern::DeadCode.name().to_string()];
-            return Ok(Some(Built { judged: Judged { limit, ..j }, patterns }));
-        }
-    }
-    Ok(best)
 }
 
 /// Checks again what a list of certificates is worth: that they lead from the one function to the other, that the
@@ -415,19 +346,5 @@ mod tests {
         assert!(verify(&text(&a), &text(&c), &[], &s.solver).is_err());
         let names: Vec<String> = pack(&j.certificates).unwrap().1.into_iter().map(|q| q.0).collect();
         assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), names.len(), "{names:?}");
-    }
-
-    #[test]
-    fn the_built_in_simplifier_goes_through_the_same_check() {
-        let s = Settings::default();
-        let a = f(&format!(
-            "bb0: t0:32 = rdi[31:0] if (t0:32 * (t0:32 + 1) & 1) == 0 goto bb1 else bb2
-             bb1: rax = zx64((t0:32 | rsi[31:0]) + (t0:32 & rsi[31:0])) {RET}
-             bb2: rax = 0 {RET}"
-        ));
-        let b = builtin(&a, &s).unwrap().unwrap();
-        assert_eq!(b.judged.level, Some(Level::Proven));
-        assert_eq!(b.judged.function.blocks.len(), 1);
-        assert!(builtin(&f(&format!("bb0: rax = rdi {RET}")), &s).unwrap().is_none());
     }
 }

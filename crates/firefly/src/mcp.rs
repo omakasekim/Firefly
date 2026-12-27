@@ -13,13 +13,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::SystemTime;
 
 use firefly_ir::{Function, text};
-use firefly_lift::{Edge, Limits};
+use firefly_lift::{Cfg, CfgBlock, Edge, Limits};
 use firefly_store::{Level, Status, Store};
+use firefly_triage::Triage;
 use serde_json::{Map, Value, json};
 
+use crate::builtin::builtin;
 use crate::gate::{self, Judged, Proven, Settings};
 use crate::sample::{self, Loaded};
-use crate::text::{address, short};
+use crate::text::{address, hex_addresses, short};
 use crate::{emulate, pseudo, report, work};
 
 /// The newest first.
@@ -28,6 +30,8 @@ const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 const MESSAGE: u64 = 16 << 20;
 /// Bytes of one text in a result.
 const TEXT: usize = 200_000;
+/// Lines of disassembly in a result: half a megabyte is more than anybody asked for.
+const LINES: usize = 4000;
 /// Calls that wait while one is worked on.
 const QUEUE: usize = 64;
 
@@ -55,7 +59,7 @@ pub fn tools() -> Value {
         tool(
             "triage_binary",
             "Triage a binary",
-            "Hashes, format, sections, imports, exports and libraries of a binary, and what is odd about it. The file is only read.",
+            "What a binary is and what stands out in it: hashes, headers, sections, imports, exports, indicators (made harmless), constants of known algorithms, names behind API hashes, and findings with weights. The file is only read.",
             true,
             schema(&["path"], json!({"path": path}))
         ),
@@ -75,6 +79,22 @@ pub fn tools() -> Value {
             )
         ),
         tool(
+            "list_strings",
+            "List strings",
+            "The strings of a binary, also UTF-16, built on the stack, or hidden behind Base64, ROT13 or a key of one byte, with the functions that use them.",
+            true,
+            schema(
+                &["path"],
+                json!({
+                    "path": path,
+                    "query": {"type": "string", "description": "Only strings that contain this"},
+                    "function": {"type": "string", "description": "Only strings that this function uses: name or address"},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 200}
+                })
+            )
+        ),
+        tool(
             "get_cfg_slice",
             "Get a part of the control-flow graph",
             "Disassembled blocks of a function with their successors, from one block on.",
@@ -84,7 +104,8 @@ pub fn tools() -> Value {
                 json!({
                     "path": path, "function": function,
                     "from": {"type": "string", "description": "Address of the first block. Default: the entry"},
-                    "depth": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 8, "description": "Steps along the edges"}
+                    "depth": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 8, "description": "Steps along the edges"},
+                    "bytes": {"type": "boolean", "default": false, "description": "Also the bytes of each instruction"}
                 })
             )
         ),
@@ -148,6 +169,19 @@ pub fn tools() -> Value {
             )
         ),
         tool(
+            "second_opinion",
+            "Ask another tool",
+            "The control-flow graph of a function as Rizin, radare2 or Ghidra sees it, in the form of get_cfg_slice, and where it differs from Firefly's. Without a function: which functions only one of the two finds. The server has to allow it with --backends.",
+            true,
+            schema(
+                &["path"],
+                json!({
+                    "path": path, "function": function,
+                    "tool": {"type": "string", "enum": ["rizin", "radare2", "ghidra"], "description": "Default: the first that is installed"}
+                })
+            )
+        ),
+        tool(
             "annotate_symbol",
             "Annotate a function",
             "Stores a name, a signature or a comment for a function. It is kept as a guess and shown as one.",
@@ -183,6 +217,8 @@ type Cache = HashMap<PathBuf, (u64, Option<SystemTime>, Arc<Loaded>)>;
 struct Server {
     allow: Vec<PathBuf>,
     sessions: Option<PathBuf>,
+    /// Whether other tools may be started.
+    backends: bool,
     settings: Settings,
     cache: Mutex<Cache>,
 }
@@ -203,6 +239,14 @@ impl Arguments<'_> {
 
     fn need(&self, key: &str) -> Result<&str, String> {
         self.text(key)?.ok_or_else(|| format!("`{key}` is missing"))
+    }
+
+    fn yes(&self, key: &str) -> Result<bool, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("`{key}` is true or false")),
+        }
     }
 
     fn number(&self, key: &str, low: u64, high: u64, default: u64) -> Result<u64, String> {
@@ -259,6 +303,37 @@ fn judged(j: &Judged, patterns: &[String]) -> Value {
         v["counterexample"] = json!({ "difference": c.difference, "input": c.input });
     }
     v
+}
+
+/// Blocks as short as they can be written: a model pays for every character. Those beyond [`LINES`] are left out.
+fn blocks<'a>(all: impl Iterator<Item = &'a CfgBlock>, bytes: bool) -> Vec<Value> {
+    let mut lines = 0;
+    let block = |b: &CfgBlock| {
+        let code: Vec<String> = b
+            .lines
+            .iter()
+            .map(|l| {
+                if bytes {
+                    format!("{:#x} [{}] {}", l.addr, l.bytes, l.text)
+                } else {
+                    format!("{:#x} {}", l.addr, l.text)
+                }
+            })
+            .collect();
+        let next: Vec<String> = b.next.iter().map(ToString::to_string).collect();
+        json!({"addr": b.addr, "code": code, "next": next})
+    };
+    all.take_while(|b| {
+        lines += b.lines.len();
+        lines <= LINES
+    })
+    .map(block)
+    .collect()
+}
+
+/// The graph of a function, with holes where something is not modelled.
+fn graph(l: &Loaded, addr: u64) -> Result<Cfg, String> {
+    firefly_lift::cfg(&l.image, addr, &Limits { holes: true, ..Limits::default() }).map_err(|e| e.to_string())
 }
 
 impl Server {
@@ -318,6 +393,10 @@ impl Server {
         let Some(dir) = self.folder(l) else { return Ok(None) };
         let e = |e: firefly_store::Error| e.to_string();
         let mut s = Store::open(&dir, &l.about).map_err(e)?;
+        if s.meta("triage").map_err(e)?.is_none() {
+            let t = serde_json::to_string(&crate::triage::run(l, vec![])).map_err(|e| e.to_string())?;
+            s.set_meta("triage", &t).map_err(e)?;
+        }
         if s.function(f.addr).map_err(e)?.is_none_or(|f| f.status != Status::Lifted) {
             work::store_lifted(&mut s, &l.image, f, true)?;
         }
@@ -328,15 +407,17 @@ impl Server {
         match name {
             "triage_binary" => self.triage(a),
             "list_functions" => self.list(a),
+            "list_strings" => self.strings(a),
+            "second_opinion" => self.second(a, cancel),
             "get_cfg_slice" => self.slice(a),
             "lift_to_ir" => {
                 let l = self.load(a)?;
                 let f = sample::find(&l.image, a.need("function")?)?;
                 let x = work::lift(&l.image, f.addr, true).map_err(|e| format!("not lifted: {e}"))?;
-                Ok(json!({
+                Ok(hex_addresses(json!({
                     "ir": cut(&x.function.to_string()), "assumptions": x.assumptions, "calls": x.calls,
                     "not_modelled": x.holes, "note": UNTRUSTED,
-                }))
+                })))
             }
             "get_pseudo_code" => self.pseudo(a),
             "propose_simplification" => self.propose(a, cancel),
@@ -352,25 +433,96 @@ impl Server {
         }
     }
 
+    /// What the triage says: the stored result, or a new one.
+    fn look(&self, l: &Loaded) -> Result<Triage, String> {
+        if let Some(s) = self.stored(l)?
+            && let Some(t) = work::stored_triage(&s)?
+        {
+            return Ok(t);
+        }
+        Ok(crate::triage::run(l, vec![]))
+    }
+
     fn triage(&self, a: &Arguments) -> Answer {
         let l = self.load(a)?;
-        let i = &*l.image;
-        let first = |n: usize, v: Value| match v {
-            Value::Array(mut x) => {
-                x.truncate(n);
-                Value::Array(x)
+        let t = self.look(&l)?;
+        fn first<T: Clone>(n: usize, v: &[T]) -> &[T] {
+            &v[..n.min(v.len())]
+        }
+        let indicators: Vec<_> = t.iocs.iter().filter(|i| !i.common).take(300).collect();
+        Ok(hex_addresses(json!({
+            "sample": l.about, "file": t.file, "calling_convention": pseudo::abi_name(l.image.abi), "hashes": t.hashes,
+            "findings": first(100, &t.findings), "indicators": indicators,
+            "constants": first(200, &t.crypto), "api_hashes": first(300, &t.api_hashes),
+            "headers": t.facts, "sections": first(200, &t.sections), "libraries": first(200, &l.image.libraries),
+            "imports": first(1000, &t.imports), "import_count": t.imports.len(),
+            "exports": first(1000, &t.exports), "export_count": t.exports.len(),
+            "string_count": t.strings.len(), "yara": t.yara, "notes": t.notes,
+            "meaning": "weights say what to look at first, not whether the file is malicious", "note": UNTRUSTED,
+        })))
+    }
+
+    fn strings(&self, a: &Arguments) -> Answer {
+        let l = self.load(a)?;
+        let query = a.text("query")?.unwrap_or("").to_lowercase();
+        let user = a.text("function")?.map(|f| sample::find(&l.image, f)).transpose()?.map(|f| f.addr);
+        let (offset, limit) = (a.number("offset", 0, u64::MAX, 0)?, a.number("limit", 1, 1000, 200)?);
+        let t = self.look(&l)?;
+        let hits: Vec<_> = t
+            .strings
+            .iter()
+            .filter(|s| s.text.to_lowercase().contains(&query) && user.is_none_or(|u| s.used_by.contains(&u)))
+            .collect();
+        let shown: Vec<Value> = hits
+            .iter()
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(limit as usize)
+            .map(|s| {
+                json!({
+                    "text": short(&s.text, 1000), "stored_as": s.encoding, "offset": s.offset,
+                    "addr": s.addr, "used_by": s.used_by[..s.used_by.len().min(50)],
+                })
+            })
+            .collect();
+        Ok(hex_addresses(json!({"total": hits.len(), "strings": shown, "note": UNTRUSTED})))
+    }
+
+    /// Another tool's view in the same form as ours.
+    fn second(&self, a: &Arguments, cancel: &Arc<AtomicBool>) -> Answer {
+        use firefly_backends::{Tool, available, cfg, differences, functions, missing};
+        if !self.backends {
+            return Err("this server starts no other tools: it was started without --backends".into());
+        }
+        let l = self.load(a)?;
+        let tool = match a.text("tool")? {
+            Some(t) => {
+                Tool::ALL.into_iter().find(|x| x.to_string() == t).ok_or("`tool` is rizin, radare2 or ghidra")?
             }
-            v => v,
+            None => {
+                let all = available();
+                let first = all.iter().find(|b| b.path.is_some()).map(|b| b.tool);
+                first.ok_or("neither rizin nor radare2 nor ghidra is installed")?
+            }
         };
-        Ok(json!({
-            "sample": l.about, "format": i.format, "architecture": i.arch, "kind": i.kind,
-            "calling_convention": pseudo::abi_name(i.abi), "base": format!("{:#x}", i.base),
-            "entry": i.entry.map(|e| format!("{e:#x}")),
-            "sections": first(200, json!(i.sections)), "libraries": first(200, json!(i.libraries)),
-            "imports": first(1000, json!(i.imports)), "import_count": i.imports.len(),
-            "exports": first(1000, json!(i.exports)), "export_count": i.exports.len(),
-            "notes": first(200, json!(i.notes)), "note": UNTRUSTED,
-        }))
+        let options = firefly_backends::Options { cancel: Some(cancel.clone()), ..Default::default() };
+        let Some(name) = a.text("function")? else {
+            let ours = firefly_lift::functions(&l.image);
+            let theirs = functions(tool, &l.image, &options)?;
+            let (a, b) = missing(&ours, &theirs);
+            return Ok(hex_addresses(json!({
+                "tool": tool, "functions": theirs.len(), "functions_of_firefly": ours.len(),
+                "only_firefly": &a[..a.len().min(1000)], "only_tool": &b[..b.len().min(1000)], "note": UNTRUSTED,
+            })));
+        };
+        let f = sample::find(&l.image, name)?;
+        let ours = graph(&l, f.addr)?;
+        let theirs = cfg(tool, &l.image, f.addr, &options)?;
+        let all = differences(&ours, &theirs);
+        Ok(hex_addresses(json!({
+            "tool": tool, "function": f.addr, "blocks_in_function": theirs.blocks.len(),
+            "blocks": blocks(theirs.blocks.iter(), false), "same": all.is_empty(), "difference_count": all.len(),
+            "differences": &all[..all.len().min(500)], "note": UNTRUSTED,
+        })))
     }
 
     fn list(&self, a: &Arguments) -> Answer {
@@ -390,7 +542,7 @@ impl Server {
             .map(|f| {
                 let addr = format!("{:#x}", f.addr);
                 let result = results.get(&addr);
-                json!({"address": addr, "name": short(&f.name, 300), "size": f.size, "import": f.stub, "result": result})
+                json!({"addr": addr, "name": short(&f.name, 300), "size": f.size, "import": f.stub, "result": result})
             })
             .collect();
         Ok(json!({"total": hits.len(), "functions": shown, "note": UNTRUSTED}))
@@ -400,8 +552,8 @@ impl Server {
         let l = self.load(a)?;
         let f = sample::find(&l.image, a.need("function")?)?;
         let depth = a.number("depth", 0, 1000, 8)?;
-        let c = firefly_lift::cfg(&l.image, f.addr, &Limits { holes: true, ..Limits::default() })
-            .map_err(|e| e.to_string())?;
+        let bytes = a.yes("bytes")?;
+        let c = graph(&l, f.addr)?;
         let from = match a.text("from")? {
             Some(t) => address(t).ok_or("`from` is not an address")?,
             None => c.addr,
@@ -417,21 +569,11 @@ impl Server {
             };
             edge = edge.iter().flat_map(next).filter(|t| seen.insert(*t)).collect();
         }
-        // Half a megabyte of listing is more than anybody asked for.
-        let mut lines = 0;
-        let blocks: Vec<_> = c
-            .blocks
-            .iter()
-            .filter(|b| seen.contains(&b.addr))
-            .take_while(|b| {
-                lines += b.lines.len();
-                lines <= 4000
-            })
-            .collect();
-        Ok(json!({
-            "function": format!("{:#x}", c.addr), "name": short(&c.name, 300), "blocks_in_function": c.blocks.len(),
-            "blocks_reached": seen.len(), "blocks": blocks, "calls": c.calls, "not_modelled": c.holes, "note": UNTRUSTED,
-        }))
+        Ok(hex_addresses(json!({
+            "function": c.addr, "name": short(&c.name, 300), "blocks_in_function": c.blocks.len(),
+            "blocks_reached": seen.len(), "blocks": blocks(c.blocks.iter().filter(|b| seen.contains(&b.addr)), bytes),
+            "calls": c.calls, "not_modelled": c.holes, "note": UNTRUSTED,
+        })))
     }
 
     fn pseudo(&self, a: &Arguments) -> Answer {
@@ -472,7 +614,7 @@ impl Server {
                 };
                 (gate::judge(&x.function, now.as_ref(), &c, &s).map_err(|e| e.to_string())?, given, "mcp")
             }
-            None => match gate::builtin(&x.function, &s).map_err(|e| e.to_string())? {
+            None => match builtin(&x.function, &s).map_err(|e| e.to_string())? {
                 Some(b) => (b.judged, b.patterns, work::BUILTIN),
                 None => return Ok(json!({"result": "nothing to simplify", "assumptions": x.assumptions})),
             },
@@ -606,7 +748,7 @@ struct Job {
 
 type Running = Mutex<HashMap<String, Arc<AtomicBool>>>;
 
-pub fn serve(allow: &[PathBuf], sessions: Option<&Path>, settings: Settings) -> Result<(), String> {
+pub fn serve(allow: &[PathBuf], sessions: Option<&Path>, backends: bool, settings: Settings) -> Result<(), String> {
     let real = |p: &PathBuf| match p.canonicalize() {
         Ok(r) if r.is_dir() => Ok(r),
         Ok(_) => Err(format!("{}: not a folder", p.display())),
@@ -617,7 +759,7 @@ pub fn serve(allow: &[PathBuf], sessions: Option<&Path>, settings: Settings) -> 
     if let Some(s) = sessions {
         std::fs::create_dir_all(s).map_err(|e| format!("{}: {e}", s.display()))?;
     }
-    let server = Server { allow, sessions: sessions.map(Into::into), settings, cache: Mutex::default() };
+    let server = Server { allow, sessions: sessions.map(Into::into), backends, settings, cache: Mutex::default() };
     let running: Running = Mutex::default();
     let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE);
     std::thread::scope(|scope| {

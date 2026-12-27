@@ -16,6 +16,9 @@ pub const LARGEST: u64 = 512 << 20;
 pub struct Loaded {
     pub path: PathBuf,
     pub image: Arc<Image>,
+    /// The whole file, or the code where it holds hexadecimal digits.
+    pub data: Vec<u8>,
+    pub decoded: bool,
     pub about: firefly_store::Sample,
 }
 
@@ -46,7 +49,7 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 pub fn load(path: &Path, raw: Option<Raw>) -> Result<Loaded, String> {
-    let data = read(path)?;
+    let mut data = read(path)?;
     let about = firefly_store::Sample {
         name: path.file_name().map(|n| crate::text::short(&n.to_string_lossy(), 200)).unwrap_or_default(),
         size: data.len() as u64,
@@ -54,14 +57,12 @@ pub fn load(path: &Path, raw: Option<Raw>) -> Result<Loaded, String> {
     };
     let image = match raw {
         Some(r) => {
-            let code = if r.hex {
+            if r.hex {
                 let text =
                     std::str::from_utf8(&data).map_err(|_| format!("{}: not hexadecimal text", path.display()))?;
-                firefly_lift::from_hex(text).map_err(|e| format!("{}: {e}", path.display()))?
-            } else {
-                data
-            };
-            Image::raw(&code, r.base, r.abi)
+                data = firefly_lift::from_hex(text).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Image::raw(&data, r.base, r.abi)
         }
         None => Image::parse(&data),
     };
@@ -69,7 +70,7 @@ pub fn load(path: &Path, raw: Option<Raw>) -> Result<Loaded, String> {
         let hint = if raw.is_none() { ". For bytes without a header use --raw ADDRESS" } else { "" };
         format!("{}: {e}{hint}", path.display())
     })?;
-    Ok(Loaded { path: path.into(), image: Arc::new(image), about })
+    Ok(Loaded { path: path.into(), image: Arc::new(image), data, decoded: raw.is_some_and(|r| r.hex), about })
 }
 
 impl Loaded {

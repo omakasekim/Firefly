@@ -21,7 +21,7 @@ fn tools() -> Vec<Tool> {
             (_, help) => {
                 assert_ne!(std::env::var("FIREFLY_BACKENDS").as_deref(), Ok("all"), "{help:?}");
                 assert!(help.as_ref().is_some_and(|h| h.contains("missing")), "{help:?}");
-                println!("without {}", b.tool);
+                println!("not checked: {} is not installed", b.tool);
             }
         }
     }

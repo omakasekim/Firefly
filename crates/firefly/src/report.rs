@@ -7,11 +7,12 @@ use std::path::PathBuf;
 
 use firefly_ir::text;
 use firefly_store::{Exchange, Level, Manifest, Note, Rejected, Sample, Status, Store, write_atomic};
+use firefly_triage::Triage;
 use serde::Serialize;
 
 use crate::pseudo::{Callee, Names, pseudo_c};
-use crate::text::{code, count, html, markdown, short};
-use crate::work;
+use crate::text::{code, count, hex_addresses, html, markdown, short};
+use crate::{triage, work};
 
 pub const TOOL: &str = concat!("firefly ", env!("CARGO_PKG_VERSION"));
 
@@ -22,6 +23,9 @@ pub struct Report {
     pub solver: String,
     pub sample: Sample,
     pub counts: Counts,
+    /// What the file is and what stands out in it.
+    #[serde(serialize_with = "with_hex")]
+    pub triage: Option<Triage>,
     pub functions: Vec<Item>,
     pub rejected: Vec<Rejected>,
     pub agent_calls: usize,
@@ -67,6 +71,8 @@ pub struct Item {
     pub folder: Option<String>,
     pub calls: Vec<Target>,
     pub called_by: Vec<Target>,
+    /// Strings, constants and hashes that the triage found in it.
+    pub facts: Vec<String>,
     pub notes: Vec<Note>,
     /// What was said about the work on it, by stage.
     pub work: Vec<(String, String)>,
@@ -86,6 +92,11 @@ pub struct Target {
     pub name: String,
 }
 
+fn with_hex<S: serde::Serializer>(t: &Option<Triage>, s: S) -> Result<S::Ok, S::Error> {
+    let v = serde_json::to_value(t).map_err(serde::ser::Error::custom)?;
+    hex_addresses(v).serialize(s)
+}
+
 pub fn make(store: &Store) -> Result<Report, String> {
     let e = |e: firefly_store::Error| e.to_string();
     let sample = store.sample().map_err(e)?.ok_or("the analysis has no sample")?;
@@ -96,6 +107,7 @@ pub fn make(store: &Store) -> Result<Report, String> {
     let rejected = store.rejected().map_err(e)?;
     let names: Names = work::names(store).map_err(e)?;
     let name = |a: u64| names.functions.get(&a).map_or_else(|| format!("sub_{a:x}"), |c: &Callee| c.name.clone());
+    let triage = work::stored_triage(store)?;
     let mut counts = Counts { functions: functions.len(), guesses: notes.len(), ..Counts::default() };
     counts.refuted = rejected.iter().filter(|r| r.outcome == "refuted").count();
     let mut items = Vec::new();
@@ -167,6 +179,7 @@ pub fn make(store: &Store) -> Result<Report, String> {
             folder: original.as_ref().map(|_| Store::folder(f).to_string_lossy().into_owned()),
             calls: targets.into_iter().collect(),
             called_by: sources.into_iter().collect(),
+            facts: triage.as_ref().map(|t| triage::facts(t, f.addr, f.size)).unwrap_or_default(),
             notes: notes.iter().filter(|n| n.addr == f.addr).cloned().collect(),
             work: store.task_notes(f.addr).map_err(e)?,
         });
@@ -177,6 +190,7 @@ pub fn make(store: &Store) -> Result<Report, String> {
         solver: store.meta("solver").map_err(e)?.unwrap_or_default(),
         sample,
         counts,
+        triage,
         functions: items,
         rejected,
         agent_calls: store.exchanges().map_err(e)?.len(),
@@ -318,7 +332,11 @@ pub fn to_markdown(r: &Report) -> String {
     for (w, m) in LEVELS {
         let _ = writeln!(o, "- **{w}**: {m}");
     }
-    o += "\n## Functions\n\n| Address | Name | Result | Size | Patterns |\n|---|---|---|---|---|\n";
+    o.push('\n');
+    if let Some(t) = &r.triage {
+        o += &triage::to_markdown(t);
+    }
+    o += "## Functions\n\n| Address | Name | Result | Size | Patterns |\n|---|---|---|---|---|\n";
     for i in &r.functions {
         let patterns = markdown(&i.patterns.join(", "));
         let _ = writeln!(o, "| `{}` | {} | {} | {} | {patterns} |", i.addr, code(&i.name), level_word(i), change(i));
@@ -346,6 +364,12 @@ pub fn to_markdown(r: &Report) -> String {
             o += "\nAssumptions:\n\n";
             for a in &i.assumptions {
                 let _ = writeln!(o, "- {}", markdown(a));
+            }
+        }
+        if !i.facts.is_empty() {
+            o += "\nSeen in it:\n\n";
+            for f in &i.facts {
+                let _ = writeln!(o, "- {}", markdown(f));
             }
         }
         if !i.notes.is_empty() {
@@ -545,6 +569,9 @@ pub fn to_html(r: &Report) -> String {
         let _ = write!(o, "<dt>{w}</dt><dd>{}</dd>", html(&m.replace('`', "")));
     }
     o += "</dl></div></details>\n";
+    if let Some(t) = &r.triage {
+        o += &triage::to_html(t);
+    }
     let graph = picture(r);
     if !graph.is_empty() {
         let _ = write!(o, "<h2>Call graph</h2>\n{graph}");
@@ -611,6 +638,10 @@ fn html_function(o: &mut String, r: &Report, i: &Item) {
     }
     if let Some(p) = &i.pseudo_c {
         let _ = writeln!(o, "<pre>{}</pre>", html(p));
+    }
+    if !i.facts.is_empty() {
+        let all: String = i.facts.iter().map(|f| format!("<li>{}</li>", html(f))).collect();
+        let _ = writeln!(o, "<ul>{all}</ul>");
     }
     if !i.notes.is_empty() {
         o.push_str("<ul>");

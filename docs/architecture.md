@@ -33,6 +33,10 @@ the function's own frame becomes values; branches that always go one way are fou
 over a state variable is resolved by following each value of the state. Then it writes the graph back as blocks, keeps what
 has an effect, and tidies up. It may be wrong: the gate decides.
 
+Where sums mixed with bit operations hide what is computed, it goes in small steps: first the shape of the function and its
+memory, then a few expressions at a time, each step with a proof of its own. A certificate may therefore have several links, each
+from one form to the next. What cannot be proven alone is left as it was.
+
 If the gate does not accept the whole result in time, weaker ones are tried: one that keeps more of what the caller might look at,
 and at last one in which only dead code is gone.
 

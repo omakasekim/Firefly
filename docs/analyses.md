@@ -4,12 +4,12 @@
 
 | File | Content |
 |---|---|
-| `report.html` | the report in one file, without scripts and without anything from the network |
-| `report.md`, `report.json` | the same for other readers and for programs (`firefly-report/1`) |
+| `report.html` | the report in one file, without scripts and without anything from the network: what stands out in the file, then each function with its simplified form, how sure it is, and why |
+| `report.md`, `report.json` | the same for other readers and for programs (`firefly-report/1`); addresses are hexadecimal text |
 | `verification.log` | one line for each function and each claim: proven, bounded, tested, guess, refused |
 | `callgraph.dot` | the call graph for Graphviz, coloured by result |
 | `transcript.jsonl` | every question to an agent and its answer |
-| `functions/ADDRESS_NAME/` | `original.ffir`, `simplified.ffir`, `change.diff`, and `proof/` with the certificate and its questions as SMT-LIB |
+| `functions/ADDRESS_NAME/` | `original.ffir`, `simplified.ffir`, `change.diff`, and `proof/` with the certificate and its questions as SMT-LIB; if the proof was made in steps, one certificate for each |
 | `MANIFEST.json` | the sample's hash and the SHA-256 of all files above (`firefly-manifest/1`) |
 | `session.db` | the analysis itself, an SQLite database. All others are made from it by `firefly report` |
 

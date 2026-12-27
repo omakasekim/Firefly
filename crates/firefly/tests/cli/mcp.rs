@@ -106,7 +106,7 @@ fn a_whole_session() {
     let before = std::fs::read(&sample).unwrap();
     let mut c = Client::new(&p, &["--allow", ".", "--sessions", "kept"]);
     let t = c.good("triage_binary", json!({"path": "sample.elf"}));
-    assert_eq!((&t["format"], &t["entry"]), (&json!("elf"), &json!("0x401000")));
+    assert_eq!((&t["file"]["format"], &t["file"]["entry"]), (&json!("ELF"), &json!("0x401000")), "{t}");
     let l = c.good("list_functions", json!({"path": sample, "query": "OPA"}));
     assert_eq!((&l["total"], &l["functions"][0]["name"]), (&json!(1), &json!("opaque")));
     let f = |extra: Value| {
@@ -116,6 +116,16 @@ fn a_whole_session() {
     };
     let g = c.good("get_cfg_slice", f(json!({"depth": 1})));
     assert_eq!((&g["blocks_reached"], &g["blocks_in_function"]), (&json!(3), &json!(4)), "{g}");
+    assert_eq!(
+        (&g["blocks"][0]["addr"], &g["blocks"][0]["code"][0]),
+        (&json!("0x401000"), &json!("0x401000 push rbp"))
+    );
+    assert_eq!(g["blocks"][0]["next"].as_array().unwrap().len(), 2);
+    let g = c.good("get_cfg_slice", f(json!({"depth": 0, "bytes": true})));
+    assert_eq!(
+        (g["blocks"].as_array().unwrap().len(), &g["blocks"][0]["code"][0]),
+        (1, &json!("0x401000 [55] push rbp"))
+    );
     let ir = c.good("lift_to_ir", f(json!({})))["ir"].as_str().unwrap().to_string();
     // A wrong one, then the built-in simplifier.
     let wrong =
@@ -129,7 +139,7 @@ fn a_whole_session() {
     let r = c.good("propose_simplification", f(json!({"candidate": ir})));
     assert_eq!(r["stored"], false, "a longer form replaces nothing: {r}");
     let r = c.good("get_pseudo_code", f(json!({})));
-    assert!(r["result"] == "proven" && r["code"].as_str().unwrap().contains("return (u64)((u32)rsi + 1);"), "{r}");
+    assert!(r["result"] == "proven" && r["code"].as_str().unwrap().contains("return esi + 1;"), "{r}");
     assert_eq!(c.good("verify_equivalence", json!({"original": ir, "candidate": simple}))["result"], "proven");
     assert_eq!(c.good("verify_equivalence", json!({"original": ir, "candidate": wrong}))["result"], "refuted");
     let r = c.good("emulate_slice", f(json!({"registers": {"rsi": 41, "rdi": "0x7"}})));
@@ -149,6 +159,64 @@ fn a_whole_session() {
     let dir = std::fs::read_dir(p.path("kept")).unwrap().next().unwrap().unwrap().path();
     p.run(&["verify", dir.to_str().unwrap(), "--sample", "sample.elf"]).ends(0);
     assert_eq!(std::fs::read(&sample).unwrap(), before);
+}
+
+/// A sample of our own that has what malware has: hidden strings, names behind hashes, keys.
+#[test]
+fn what_a_file_hides() {
+    let p = Place::new();
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/bin/suspect.exe");
+    std::fs::copy(file, p.path("s.exe")).unwrap();
+    let mut c = Client::new(&p, &["--allow", "."]);
+    let of = |extra: Value| {
+        let mut v = json!({"path": "s.exe"});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let t = c.good("triage_binary", of(json!({})));
+    assert_eq!((&t["file"]["format"], &t["calling_convention"]), (&json!("PE"), &json!("windows")));
+    assert_eq!(t["hashes"]["sha256"], t["sample"]["sha256"]);
+    let has = |list: &str, key: &str, value: &str| t[list].as_array().unwrap().iter().any(|x| x[key] == value);
+    assert!(has("api_hashes", "name", "VirtualAlloc") && has("api_hashes", "hash", "0x91afca54"), "{t}");
+    assert!(has("constants", "algorithm", "AES"), "{t}");
+    assert!(has("indicators", "defanged", "hxxp://198[.]51[.]100[.]23/key"), "{t}");
+    assert!(t["findings"][0]["addr"].as_str().unwrap().starts_with("0x14000"), "{t}");
+
+    let l = c.good("list_strings", of(json!({"query": "198.51"})));
+    assert_eq!((&l["total"], &l["strings"][0]["stored_as"]), (&json!(1), &json!({"xor": 0x5a})), "{l}");
+    let user = c.good("list_strings", of(json!({})))["strings"].as_array().unwrap().iter().find_map(|s| {
+        let used = s["used_by"].as_array().unwrap();
+        used.first().map(|f| (f.as_str().unwrap().to_string(), s["text"].clone()))
+    });
+    let (function, text) = user.expect("a string that some function uses");
+    let l = c.good("list_strings", of(json!({"function": function, "limit": 1000})));
+    assert!(l["strings"].as_array().unwrap().iter().any(|s| s["text"] == text), "{function} {text}: {l}");
+    assert_eq!(c.good("list_strings", of(json!({"offset": 100_000})))["strings"], json!([]));
+    c.bad("list_strings", of(json!({"function": "nobody"})));
+    c.bad("list_strings", of(json!({"limit": 0})));
+
+    // Other programs only if that was allowed.
+    assert!(c.bad("second_opinion", of(json!({}))).contains("--backends"));
+    c.end();
+}
+
+#[test]
+fn another_tool_gives_its_view() {
+    let p = Place::new();
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/bin/table.elf"), p.path("t.elf")).unwrap();
+    let mut c = Client::new(&p, &["--allow", ".", "--backends"]);
+    c.bad("second_opinion", json!({"path": "t.elf", "tool": "sh"}));
+    let (v, bad) = c.call("second_opinion", json!({"path": "t.elf", "function": "clamp"}));
+    if bad {
+        println!("not checked: none of Rizin, radare2 and Ghidra is installed");
+        assert!(v["error"].as_str().unwrap().contains("is installed"), "{v}");
+    } else {
+        assert_eq!((&v["same"], &v["difference_count"]), (&json!(true), &json!(0)), "{v}");
+        assert!(v["blocks"][0]["code"][0].as_str().unwrap().starts_with(v["function"].as_str().unwrap()), "{v}");
+        let all = c.good("second_opinion", json!({"path": "t.elf"}));
+        assert!(all["functions"].as_u64().unwrap() > 0, "{all}");
+    }
+    c.end();
 }
 
 #[test]

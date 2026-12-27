@@ -21,10 +21,8 @@ fn one_command_from_a_binary_to_a_report() {
     assert_eq!((&f["level"], &f["source"], &f["after"][0]), (&"proven".into(), &"builtin".into(), &1.into()));
     assert!(f["patterns"].as_array().unwrap().contains(&"opaque-predicate".into()));
     let c = p.run(&["show", "sample.elf.firefly", "mba"]).ends(0).out();
-    assert!(
-        c.contains("return (u64)((u32)rdi + (u32)rsi);") || c.contains("return (u64)((u32)rsi + (u32)rdi);"),
-        "{c}"
-    );
+    assert!(c.starts_with("u32 mba(u32 edi, u32 esi)\n{"), "{c}");
+    assert!(c.contains("return edi + esi;") || c.contains("return esi + edi;"), "{c}");
     assert_eq!(function(&j, "calls")["calls"][0]["name"], "twice");
     // Everything can be checked again, also against the sample.
     let v = p.run(&["verify", "sample.elf.firefly", "--sample", "sample.elf"]).ends(0).out();
