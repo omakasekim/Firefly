@@ -39,6 +39,9 @@ pub struct Frame {
     pub parts: Vec<(i64, u8)>,
     /// The lowest `rsp` (as an offset) at any call.
     pub lowest_call: Option<i64>,
+    pub highest_call: Option<i64>,
+    /// The end of the highest access.
+    pub top: i64,
 }
 
 /// More parts than this are left in memory.
@@ -232,18 +235,21 @@ pub fn study(f: &Function) -> Frame {
         }
     }
     w.seen = Some(Vec::new());
-    let mut lowest_call = None;
+    let (mut lowest_call, mut highest_call) = (None, None);
     for (i, s) in entry.iter().enumerate() {
         let Some(mut s) = s.clone() else { continue };
         w.block(i, &mut s);
         if let (Some(Term::Call(..)), Kind::Frame(o)) = (&f.blocks[i].term, sp(&s)) {
             lowest_call = Some(lowest_call.map_or(o, |l: i64| l.min(o)));
+            highest_call = Some(highest_call.map_or(o, |l: i64| l.max(o)));
         }
     }
     if w.escaped {
         return Frame::default();
     }
-    Frame { private: true, parts: split(w.seen.unwrap_or_default()), lowest_call }
+    let seen = w.seen.unwrap_or_default();
+    let top = seen.iter().map(|x| x.0.saturating_add(x.1.into())).max().unwrap_or(0);
+    Frame { private: true, parts: split(seen), lowest_call, highest_call, top }
 }
 
 /// Cuts accesses that overlap at each other's bounds.

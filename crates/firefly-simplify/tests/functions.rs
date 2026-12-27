@@ -340,3 +340,39 @@ fn random_functions() {
     }
     assert!(shorter > 1200, "{shorter}");
 }
+
+#[test]
+fn arguments_on_the_stack() {
+    let of = |body: &str| firefly_simplify::stack_arguments(&function(body));
+    assert_eq!(of("bb0: rax = rdi ret mem64[rsp]"), Some(0));
+    assert_eq!(of("bb0: rsp = rsp - 0x18 rax = zx64(mem32[rsp + 0x28]) rsp = rsp + 0x18 ret mem64[rsp]"), Some(12));
+    // A tail call hands them on.
+    assert_eq!(of("bb0: t0:64 = mem64[rsp] rsp = rsp + 8 call 0x10 then bb1 bb1: ret t0:64"), None);
+    assert_eq!(of("bb0: rax = mem64[rsp + 8 + rdi] ret mem64[rsp]"), None);
+}
+
+/// Answers with what it is told, and keeps what it was asked.
+struct Script(Vec<(String, String)>, bool);
+
+impl firefly_simplify::Oracle for Script {
+    fn always(&mut self, given: &[firefly_ir::Expr], c: &firefly_ir::Expr) -> Option<bool> {
+        let given: Vec<String> = given.iter().map(ToString::to_string).collect();
+        self.0.push((given.join(", "), c.to_string()));
+        (self.1 && !given.is_empty()).then_some(true)
+    }
+}
+
+#[test]
+fn the_way_to_a_branch_is_told() {
+    let f = function(
+        "bb0: if rdi <u 5 goto bb1 else bb2
+         bb1: t0:64 = rdi * rsi + rdi if t0:64 != 77 goto bb2 else bb3
+         bb2: rax = 1 rsp = rsp + 8 ret mem64[rsp - 8]
+         bb3: rax = 2 rsp = rsp + 8 ret mem64[rsp - 8]",
+    );
+    let mut s = Script(vec![], true);
+    let o = simplify(&f, &Options::default(), &mut s).unwrap();
+    assert!(s.0.contains(&("rdi <u 5".into(), "rdi + rsi * rdi != 0x4d".into())), "{:?}", s.0);
+    assert!(o.patterns.contains(&Pattern::OpaquePredicate));
+    assert_eq!(size(&o.function).blocks, 1);
+}

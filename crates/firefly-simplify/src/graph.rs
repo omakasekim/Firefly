@@ -622,6 +622,26 @@ impl Graph {
 
     /// `a < b | a == b` is `a <= b`, and what goes with it.
     fn two_tests(&mut self, op: BinOp, x: (CmpOp, V, V), y: (CmpOp, V, V)) -> Option<V> {
+        // p < c | p == c is p < c + 1, and c < p & p != c + 1 is c + 1 < p. The equation may be on p without what
+        // is added to it.
+        for (x, y) in [(x, y), (y, x)] {
+            let (p, c) = match (op, x.0, y.0) {
+                (BinOp::Or, CmpOp::Ult | CmpOp::Slt, CmpOp::Eq) => (x.1, x.2),
+                (BinOp::And, CmpOp::Ult | CmpOp::Slt, CmpOp::Ne) => (x.2, x.1),
+                _ => continue,
+            };
+            let (Some(c), Some(k)) = (self.as_const(c), self.as_const(y.2)) else { continue };
+            let w = self.width(p);
+            let next = c.wrapping_add(1) & mask(w);
+            let least = if x.0 == CmpOp::Ult { 0 } else { 1 << (w - 1) };
+            let at = if op == BinOp::Or { c } else { next };
+            let (base, d) = self.offset(p);
+            if next == least || !((p == y.1 && k == at) || (base == Some(y.1) && k.wrapping_add(d) & mask(w) == at)) {
+                continue;
+            }
+            let n = self.int(w, next);
+            return Some(if op == BinOp::Or { self.cmp(x.0, p, n) } else { self.cmp(x.0, n, p) });
+        }
         for (x, y) in [(x, y), (y, x)] {
             if (x.1, x.2) != (y.1, y.2) && (x.1, x.2) != (y.2, y.1) {
                 continue;
@@ -908,6 +928,9 @@ impl Graph {
             }
             return self.intern(Node::Cmp(op, a, b), 1);
         }
+        if let Some(v) = self.quotient_fits(a, b).or_else(|| self.quotient_fits(b, a)) {
+            return if ne { self.not(v) } else { v };
+        }
         match (self.node(a), self.node(b)) {
             (Node::Zext(x), Node::Zext(y)) | (Node::Sext(x), Node::Sext(y)) if self.width(x) == self.width(y) => {
                 return self.cmp(op, x, y);
@@ -933,6 +956,32 @@ impl Graph {
             }
         }
         self.intern(Node::Cmp(op, a, b), 1)
+    }
+
+    /// A division instruction faults if the quotient of the wide numbers is not that of the narrow ones made
+    /// wider. When `a` is the one and `b` the other: the condition under which they are equal.
+    fn quotient_fits(&mut self, a: V, b: V) -> Option<V> {
+        let Node::Bin(op, x, y) = self.node(a) else { return None };
+        let (inner, signed) = match (op, self.node(b)) {
+            (BinOp::UDiv, Node::Zext(i)) => (i, false),
+            (BinOp::SDiv, Node::Sext(i)) => (i, true),
+            _ => return None,
+        };
+        let w = self.width(inner);
+        let (p, q) = (self.narrow(x, w, signed)?, self.narrow(y, w, signed)?);
+        if self.bin(op, p, q) != inner {
+            return None;
+        }
+        if !signed {
+            // By 0 the quotient is all ones, in both widths.
+            let zero = self.int(w, 0);
+            return Some(self.cmp(CmpOp::Ne, q, zero));
+        }
+        // Only the least number by -1 leaves the range.
+        let (least, minus) = (self.int(w, 1 << (w - 1)), self.int(w, mask(w)));
+        let (l, m) = (self.cmp(CmpOp::Eq, p, least), self.cmp(CmpOp::Eq, q, minus));
+        let both = self.bin(BinOp::And, l, m);
+        Some(self.not(both))
     }
 
     pub fn ite(&mut self, c: V, a: V, b: V) -> V {

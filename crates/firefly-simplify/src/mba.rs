@@ -265,7 +265,12 @@ fn both(a: &Bits, b: &Bits, f: impl Fn(u64, u64) -> u64) -> Option<Bits> {
     (out.len() <= CLASSES).then_some(out)
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(g: &'a Graph, w: Width) -> Reader<'a> {
+        let (atoms, sums, memo) = (Vec::new(), Vec::new(), HashMap::new());
+        Reader { g, w, atoms, sums, memo, visits: 0, again: false, constants: 0 }
+    }
+
     fn constant(&mut self, c: u128) -> Bits {
         self.constants += 1;
         let all = mask(self.w);
@@ -770,6 +775,83 @@ fn two_factors(s: &Sum, w: Width) -> Vec<(Sum, Sum, Sum)> {
     out
 }
 
+/// A signed comparison made of the sign and the overflow of a difference: `sf != of` is `a < b`.
+///
+/// With d the sign of `a - b`, x and y the signs of a and b, `a < b` is `d ^ ((x ^ y) & (x ^ d))`. A function of
+/// these bits and others can be written with `a < b` in the place of d if it does not depend on d wherever
+/// `a < b` does not.
+fn compare_signs(g: &mut Graph, v: V) -> V {
+    let mut best = v;
+    let found = {
+        let mut r = Reader::new(g, 1);
+        let Some(b) = r.bits(v) else { return v };
+        let [(_, f)] = b.as_slice() else { return v };
+        let f = *f;
+        let mut found = Vec::new();
+        for (i, d) in r.atoms.clone().into_iter().enumerate() {
+            let Node::Extract(hi, lo, sub) = r.g.node(d) else { continue };
+            if hi != lo || hi + 1 != r.g.width(sub) {
+                continue;
+            }
+            let sides = match r.g.node(sub) {
+                Node::Bin(BinOp::Sub, a, b) => (a, Side::Value(b)),
+                Node::Bin(BinOp::Add, a, c) => match r.g.as_const(c) {
+                    Some(c) => (a, Side::Minus(c)),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            found.push((i, f, hi, sides, r.atoms.clone()));
+        }
+        found
+    };
+    for (i, f, top, (a, b), atoms) in found {
+        let w = top + 1;
+        let b = match b {
+            Side::Value(b) => b,
+            Side::Minus(c) => g.int(w, c.wrapping_neg()),
+        };
+        let (x, y) = (g.extract(top, top, a), g.extract(top, top, b));
+        // The signs as functions of the atoms there are; new atoms may come behind.
+        let mut r = Reader::new(g, 1);
+        r.atoms = atoms;
+        let (Some(x), Some(y)) = (r.bits(x), r.bits(y)) else { continue };
+        let ([(_, x)], [(_, y)]) = (x.as_slice(), y.as_slice()) else { continue };
+        let (x, y) = (*x, *y);
+        let mut atoms = r.atoms;
+        let d = TABLE[i];
+        let less = d ^ ((x ^ y) & (x ^ d));
+        // Rows in which d is 0 and 1, side by side in the rows where it is 0.
+        let step = 1 << i;
+        let at = |t: u64| (t & !d, (t & d) >> step);
+        let ((f0, f1), (l0, l1)) = (at(f), at(less));
+        let free = !(l0 ^ l1) & !d;
+        if (f0 ^ f1) & free != 0 {
+            continue;
+        }
+        // For each value of `a < b` that occurs the value of f; the other one can be anything.
+        let zero = (f0 & !l0) | (f1 & !l1 & l0);
+        let one = (f0 & l0) | (f1 & l1 & !l0);
+        let (only0, only1) = (free & !l0, free & l0);
+        atoms[i] = g.cmp(CmpOp::Slt, a, b);
+        for turn in [0, u64::MAX] {
+            let z = zero | (only1 & (one ^ turn));
+            let o = one | (only0 & (zero ^ turn));
+            let t = (z & !d) | ((o & !d) << step);
+            let n = Writer { g, w: 1, atoms: atoms.clone() }.function(t);
+            if g.cost(n) < g.cost(best) {
+                best = n;
+            }
+        }
+    }
+    best
+}
+
+enum Side {
+    Value(V),
+    Minus(u128),
+}
+
 /// A shorter form of `v`, or `v`.
 pub fn shorten(g: &mut Graph, v: V) -> V {
     let w = g.width(v);
@@ -793,16 +875,13 @@ pub fn shorten(g: &mut Graph, v: V) -> V {
     if !shape {
         return v;
     }
-    let mut r = Reader {
-        g,
-        w,
-        atoms: Vec::new(),
-        sums: Vec::new(),
-        memo: HashMap::new(),
-        visits: 0,
-        again: false,
-        constants: 0,
-    };
+    if w == 1 {
+        let c = compare_signs(g, v);
+        if c != v {
+            return if agree(g, v, c) { c } else { v };
+        }
+    }
+    let mut r = Reader::new(g, w);
     let Some(s) = r.sum(v) else { return v };
     if !r.again && r.constants < 2 {
         return v;
@@ -899,6 +978,11 @@ mod tests {
             ),
             ("(rdi * (rdi + 1)) & 1", 64, "0:64"),
             ("(rdi | rsi) + (rdi & rsi) == rdi + rsi", 1, "1:1"),
+            ("((rdi - rsi)[63:63] ^ ((rdi ^ rsi) & (rdi ^ (rdi - rsi)))[63:63])", 1, "rdi <s rsi"),
+            ("~((t0:32 - 5)[31:31] ^ ((t0:32 ^ 5) & (t0:32 ^ (t0:32 - 5)))[31:31]) & (t0:32 != 5)", 1, "5 <s t0:32"),
+            ("(rdi - 1 <u 3) | (rdi == 4)", 1, "rdi - 1 <u 4"),
+            ("(2 <u rdi - 1) & (rdi != 4)", 1, "3 <u rdi - 1"),
+            ("cat(0:32, t0:32) /u zx64(t1:32) == zx64((cat(0:32, t0:32) /u zx64(t1:32))[31:0])", 1, "t1:32 != 0"),
             ("(rdi + 3) * (rsi + 5) - 15 - 5 * rdi - 3 * rsi", 64, "rdi * rsi"),
         ] {
             let got = short(long, w);

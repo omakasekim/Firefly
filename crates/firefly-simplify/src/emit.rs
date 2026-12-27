@@ -7,12 +7,13 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use firefly_ir::{Abi, BinOp, Block as IrBlock, Expr, Function, Loc, RSP, Stmt, Term, UnOp, Width, mask};
+use firefly_ir::{Abi, BinOp, Block as IrBlock, CmpOp, Expr, Function, Loc, RSP, Stmt, Term, UnOp, Width, mask};
 
 use crate::Options;
 use crate::frame::{Frame, clobber};
 use crate::graph::{Graph, Leaf, Node, V};
 use crate::ssa::{Effect, End, Ssa, Var, order};
+use crate::tidy::reads;
 
 /// A value used more than once gets a name from this size on.
 const SHORT: u32 = 5;
@@ -53,10 +54,7 @@ struct Emit<'a> {
 }
 
 /// Locations that a call reads: arguments, the number of vector arguments in al, the static chain in r10.
-fn call_reads(abi: Abi, options: &Options, target: Option<u64>) -> Vec<Loc> {
-    if let Some(l) = target.and_then(|t| options.callee_reads.get(&t)) {
-        return l.iter().copied().chain([Loc::Reg(RSP)]).collect();
-    }
+fn call_reads(abi: Abi) -> Vec<Loc> {
     let xmm = if abi == Abi::SysV { 8 } else { 4 };
     let regs = abi.args().iter().copied().chain([0, 10, RSP]);
     regs.map(Loc::Reg).chain((0..xmm).map(Loc::Xmm)).collect()
@@ -154,13 +152,6 @@ fn common(dom: &[usize], rank: &[usize], mut a: usize, mut b: usize) -> usize {
     a
 }
 
-/// Whether the expression reads the location.
-fn reads(e: &Expr, l: Loc) -> bool {
-    let mut yes = false;
-    e.visit(&mut |e| yes |= *e == Expr::Loc(l));
-    yes
-}
-
 fn replace(e: &Expr, l: Loc, by: &Expr) -> Expr {
     let r = |e: &Expr| replace(e, l, by);
     match e {
@@ -196,6 +187,22 @@ fn plus(e: Expr, w: Width, c: u128) -> Expr {
         Expr::bin(BinOp::Sub, e, Expr::int(w, c.wrapping_neg()))
     } else {
         Expr::bin(BinOp::Add, e, Expr::int(w, c))
+    }
+}
+
+/// Some conditions read better turned round, with the two ways changed: without `~`, with the constant on the
+/// right, and with `<` for `<=`.
+fn opposite(c: &Expr) -> Option<Expr> {
+    match c {
+        Expr::Un(UnOp::Not, c) => Some((**c).clone()),
+        Expr::Cmp(op @ (CmpOp::Ult | CmpOp::Slt), a, b) => match (&**a, &**b) {
+            // 5 < x is not x < 6. The constant is not the greatest: that comparison would be decided.
+            (Expr::Const(w, c), x) => Some(Expr::cmp(*op, x.clone(), Expr::int(*w, c.wrapping_add(1)))),
+            _ => None,
+        },
+        Expr::Cmp(CmpOp::Ule, a, b) => Some(Expr::cmp(CmpOp::Ult, (**b).clone(), (**a).clone())),
+        Expr::Cmp(CmpOp::Sle, a, b) => Some(Expr::cmp(CmpOp::Slt, (**b).clone(), (**a).clone())),
+        _ => None,
     }
 }
 
@@ -315,9 +322,7 @@ impl Emit<'_> {
 
     /// What the registers that the call reads have to hold.
     fn call_values(&mut self, b: usize) -> Vec<(Loc, V)> {
-        let End::Call(t, _) = self.block(b).end else { return Vec::new() };
-        let target = self.g.as_const(t).map(|t| t as u64);
-        let out = call_reads(self.f.abi, self.options, target);
+        let out = call_reads(self.f.abi);
         let out: Vec<(Loc, V)> = out.into_iter().map(|l| (l, self.block(b).out[self.var(l)])).collect();
         out.into_iter().map(|(l, v)| (l, self.shorten(v))).collect()
     }
@@ -722,9 +727,10 @@ impl Emit<'_> {
                     let (x, y) = (self.edge(b, x, &mut blocks)?, self.edge(b, y, &mut blocks)?);
                     match c {
                         Expr::Const(_, c) => Term::Goto(if c == 1 { x } else { y }),
-                        // The opposite of a condition is written by changing the ways.
-                        Expr::Un(UnOp::Not, c) => Term::If((*c).clone(), y, x),
-                        c => Term::If(c, x, y),
+                        c => match opposite(&c) {
+                            Some(c) => Term::If(c, y, x),
+                            None => Term::If(c, x, y),
+                        },
                     }
                 }
                 End::Switch(v, cases, other) => {

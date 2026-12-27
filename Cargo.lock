@@ -62,6 +62,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "firefly"
+version = "0.1.0"
+dependencies = [
+ "firefly-ir",
+ "firefly-lift",
+ "firefly-prove",
+ "firefly-simplify",
+]
+
+[[package]]
 name = "firefly-ir"
 version = "0.1.0"
 dependencies = [

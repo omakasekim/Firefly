@@ -1,0 +1,19 @@
+[package]
+name = "firefly"
+description = "Verifiable binary triage and deobfuscation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+firefly-ir = { path = "../firefly-ir" }
+firefly-lift = { path = "../firefly-lift" }
+firefly-prove = { path = "../firefly-prove" }
+firefly-simplify = { path = "../firefly-simplify" }
+
+[lints]
+workspace = true

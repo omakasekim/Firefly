@@ -73,7 +73,7 @@ fn skip_empty(f: &mut Function) {
     }
 }
 
-fn entries(f: &Function) -> Vec<usize> {
+pub fn entries(f: &Function) -> Vec<usize> {
     let mut n = vec![0; f.blocks.len()];
     n[0] = 1;
     for b in order(f.blocks.len(), |b| next(f, b)) {
@@ -303,5 +303,30 @@ fn rename(e: &Expr, name: &mut impl FnMut(Loc) -> Loc) -> Expr {
         Expr::Sext(w, a) => Expr::sext(*w, rename(a, name)),
         Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, rename(a, name)),
         Expr::Concat(a, b) => Expr::concat(rename(a, name), rename(b, name)),
+    }
+}
+
+/// Whether the expression reads the location.
+pub fn reads(e: &Expr, l: Loc) -> bool {
+    let mut yes = false;
+    e.visit(&mut |e| yes |= *e == Expr::Loc(l));
+    yes
+}
+
+/// The expression with `by` in the place of a location.
+pub fn put(e: &Expr, l: Loc, by: &Expr) -> Expr {
+    let r = |e: &Expr| put(e, l, by);
+    match e {
+        Expr::Loc(m) if *m == l => by.clone(),
+        Expr::Const(..) | Expr::Loc(_) => e.clone(),
+        Expr::Load(n, a) => Expr::load(*n, r(a)),
+        Expr::Un(op, a) => Expr::un(*op, r(a)),
+        Expr::Bin(op, a, b) => Expr::bin(*op, r(a), r(b)),
+        Expr::Cmp(op, a, b) => Expr::cmp(*op, r(a), r(b)),
+        Expr::Ite(c, a, b) => Expr::ite(r(c), r(a), r(b)),
+        Expr::Zext(w, a) => Expr::zext(*w, r(a)),
+        Expr::Sext(w, a) => Expr::sext(*w, r(a)),
+        Expr::Extract(hi, lo, a) => Expr::extract(*hi, *lo, r(a)),
+        Expr::Concat(a, b) => Expr::concat(r(a), r(b)),
     }
 }

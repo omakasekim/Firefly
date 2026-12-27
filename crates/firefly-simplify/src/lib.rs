@@ -18,7 +18,7 @@ mod unflatten;
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use firefly_ir::{Expr, Flag, Function, Loc, Seg, Term};
+use firefly_ir::{Expr, Flag, Function, Loc, Seg, Stmt, Term, UnOp};
 use graph::{Graph, V};
 
 /// Answers whether a condition is the same in every state. It may say that it does not know.
@@ -49,9 +49,6 @@ pub struct Options {
     pub keep_stack_arguments: bool,
     pub returns_rdx: bool,
     pub returns_xmm0: bool,
-    /// What functions at known addresses read when they are called. Others are taken to read every register
-    /// that can carry an argument.
-    pub callee_reads: HashMap<u64, Vec<Loc>>,
     pub time: Duration,
 }
 
@@ -64,7 +61,6 @@ impl Default for Options {
             keep_stack_arguments: true,
             returns_rdx: true,
             returns_xmm0: true,
-            callee_reads: HashMap::new(),
             time: Duration::from_secs(20),
         }
     }
@@ -212,22 +208,96 @@ fn round(f: &Function, options: &Options) -> Option<(Function, BTreeSet<Pattern>
 /// Asks the oracle about the branches. Whether one was decided.
 fn decide(f: &mut Function, oracle: &mut dyn Oracle, asked: &mut HashMap<String, Option<bool>>) -> bool {
     let mut any = false;
+    let entries = tidy::entries(f);
+    let mut only_from: Vec<Option<usize>> = vec![None; f.blocks.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        for t in block.term.iter().flat_map(Term::targets) {
+            only_from[t] = (entries[t] == 1).then_some(b);
+        }
+    }
     for b in 0..f.blocks.len() {
         let Some(Term::If(c, x, y)) = &f.blocks[b].term else { continue };
-        let answer = match asked.get(&c.to_string()) {
-            Some(a) => *a,
-            None => {
-                let a = oracle.always(&[], c);
-                asked.insert(c.to_string(), a);
-                a
-            }
-        };
+        let (condition, given) = context(f, &only_from, b, c);
+        let key = format!("{given:?} {condition}");
+        let answer = *asked.entry(key).or_insert_with(|| {
+            // What decides alone is known sooner than what needs the way there.
+            let alone = oracle.always(&[], &condition);
+            if alone.is_none() && !given.is_empty() { oracle.always(&given, &condition) } else { alone }
+        });
         if let Some(a) = answer {
             f.blocks[b].term = Some(Term::Goto(if a { *x } else { *y }));
             any = true;
         }
     }
     any
+}
+
+/// How many blocks back what is known at a branch is collected.
+const BACK: usize = 6;
+/// A condition does not grow beyond this many nodes by what is put in for temporaries.
+const GROWN: usize = 400;
+
+/// The condition of a branch on the values at an earlier point, and what is known to be true there: the
+/// conditions of the branches that led to it.
+fn context(f: &Function, only_from: &[Option<usize>], b: usize, c: &Expr) -> (Expr, Vec<Expr>) {
+    let mut now = vec![c.clone()];
+    let mut at = b;
+    for _ in 0..BACK {
+        for s in f.blocks[at].stmts.iter().rev() {
+            if !before(&mut now, s) {
+                return split(now);
+            }
+        }
+        let Some(p) = only_from[at] else { break };
+        match &f.blocks[p].term {
+            Some(Term::If(d, x, y)) if x != y => {
+                now.push(if *x == at { d.clone() } else { Expr::un(UnOp::Not, d.clone()) });
+            }
+            Some(Term::Goto(_)) => {}
+            _ => break,
+        }
+        at = p;
+    }
+    split(now)
+}
+
+fn split(mut all: Vec<Expr>) -> (Expr, Vec<Expr>) {
+    let first = all.remove(0);
+    (first, all)
+}
+
+/// Turns expressions on the values after a statement into the same on the values before it. `false`: that
+/// cannot be done, and nothing was changed.
+fn before(all: &mut [Expr], s: &Stmt) -> bool {
+    match s {
+        Stmt::Set(l, e) => {
+            let new: Vec<Expr> = all.iter().map(|x| tidy::put(x, *l, e)).collect();
+            let small = |e: &Expr| {
+                let mut n = 0;
+                e.visit(&mut |_| n += 1);
+                n <= GROWN
+            };
+            if !new.iter().all(small) {
+                return false;
+            }
+            all.clone_from_slice(&new);
+            true
+        }
+        Stmt::Store { .. } => {
+            let mut loads = false;
+            all.iter().for_each(|e| e.visit(&mut |e| loads |= matches!(e, Expr::Load(..))));
+            !loads
+        }
+        Stmt::Havoc(l) => !all.iter().any(|e| tidy::reads(e, *l)),
+    }
+}
+
+/// How many bytes of arguments the function takes from the stack of its caller. `None`: it cannot be told,
+/// because the frame escapes or the arguments are handed on to another function.
+pub fn stack_arguments(f: &Function) -> Option<u32> {
+    let frame = frame::study(f);
+    // Above the return address.
+    (frame.private && frame.highest_call.is_none_or(|c| c < 8)).then(|| (frame.top - 8).max(0) as u32)
 }
 
 /// Every place of the machine.
