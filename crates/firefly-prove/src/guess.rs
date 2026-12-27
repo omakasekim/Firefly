@@ -294,16 +294,22 @@ impl Place {
             {
                 continue;
             }
-            let holds = |v: &Value, all: &[Sample]| all.iter().all(|s| value(v, s) == Some(s.values[n]));
-            let fits = |v: &Value| {
+            let holds =
+                |v: &Value, h: u8, all: &[Sample]| all.iter().all(|s| value(v, s) == Some(s.values[n] & mask(h)));
+            // All of the item, or its lower half: a value of 64 bits in a vector register, one of 32 in another.
+            let fits = |v: &Value, h: u8| {
                 let mut own = false;
                 v.items(&mut |s, i| own |= (s, i) == self.items[n]);
-                !own && v.width() == Some(w) && holds(v, &self.samples) && !holds(v, &any)
+                !own && v.width() == Some(h) && holds(v, h, &self.samples) && !holds(v, h, &any)
             };
             for side in Side::BOTH {
-                let found = exprs.iter().zip(&sides).find(|(v, s)| **s == Some(side) && fits(v));
-                if let Some((v, _)) = found {
+                let find = |h: u8| exprs.iter().zip(&sides).find(|(v, s)| **s == Some(side) && fits(v, h));
+                if let Some((v, _)) = find(w) {
                     push(Fact(CmpOp::Eq, item(n), v.clone()));
+                } else if w >= 64
+                    && let Some((v, _)) = find(w / 2)
+                {
+                    push(Fact(CmpOp::Eq, Value::Extract(w / 2 - 1, 0, Box::new(item(n))), v.clone()));
                 }
             }
         }
