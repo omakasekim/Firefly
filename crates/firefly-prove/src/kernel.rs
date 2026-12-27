@@ -317,6 +317,13 @@ pub fn check_shape(f: [&Function; 2], p: &Proof) -> Result<(), Refusal> {
         if !calls.insert(*c) {
             return bad("a call is there twice".into());
         }
+        let is_call = |s: usize| {
+            let node = p.covers[s].nodes.get(c[s]);
+            node.is_some_and(|n| matches!(f[s].blocks[n.block].term, Some(Term::Call(..))))
+        };
+        if !is_call(0) || !is_call(1) {
+            return bad("a call is where none is".into());
+        }
     }
     let (mut a, mut b) = (BTreeSet::new(), BTreeSet::new());
     for (x, y) in &p.havoc {
@@ -1648,6 +1655,25 @@ impl<'a> Kernel<'a> {
         }
         s.push_str("))\n(check-sat)\n");
         Asked { text: s, also: roots.split_off(all), merges }
+    }
+
+    pub fn relation(&self, cut: usize) -> &Relation {
+        &self.proof.cuts[cut].relation
+    }
+
+    /// One text that asks for each goal alone whether it can fail. The answers are only good for taking guesses away.
+    pub fn each(&self, o: &Obligation, goals: &[&Goal]) -> String {
+        use std::fmt::Write;
+        let roots: Vec<T> = o.given.iter().copied().chain(goals.iter().map(|g| g.term)).collect();
+        let mut s = String::from("(set-logic QF_ABV)\n");
+        self.t.smt(&roots, &mut s);
+        for g in &o.given {
+            let _ = writeln!(s, "(assert (= {} #b1))", self.t.smt_ref(*g));
+        }
+        for g in goals {
+            let _ = writeln!(s, "(push 1)\n(assert (= {} #b0))\n(check-sat)\n(pop 1)", self.t.smt_ref(g.term));
+        }
+        s
     }
 
     /// The parts of conditions that share a variable with the goals and do not speak of memory. To know less is

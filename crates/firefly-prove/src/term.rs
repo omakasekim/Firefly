@@ -235,7 +235,37 @@ impl Terms {
                 URem if c == 1 => return self.int(w, 0),
                 Shl | LShr if c >= u128::from(w) => return self.int(w, 0),
                 Sub => return self.add_int(a, c.wrapping_neg()),
+                // One shape for what compilers write in two ways.
+                Mul | UDiv if c.is_power_of_two() => {
+                    let k = self.int(w, c.trailing_zeros().into());
+                    return self.bin(if op == Mul { Shl } else { LShr }, a, k);
+                }
+                URem if c.is_power_of_two() => {
+                    let m = self.int(w, c - 1);
+                    return self.bin(And, a, m);
+                }
                 _ => {}
+            }
+            if let Node::Bin(o, x, y) = self.node(a)
+                && let Some(y) = self.as_int(y)
+            {
+                // The shifts are below the width here: greater ones are gone.
+                match (o, op) {
+                    (Shl, Shl) | (LShr, LShr) => {
+                        let sum = y + c;
+                        if sum >= u128::from(w) {
+                            return self.int(w, 0);
+                        }
+                        let k = self.int(w, sum);
+                        return self.bin(op, x, k);
+                    }
+                    (Shl, Mul) | (Mul, Shl) => {
+                        let (k, c) = if o == Shl { (y, c) } else { (c, y) };
+                        let c = self.int(w, eval::bin(Shl, w, c, k));
+                        return self.bin(Mul, x, c);
+                    }
+                    _ => {}
+                }
             }
             let inner = match self.node(a) {
                 Node::Bin(o, x, y) if o == op => self.as_int(y).map(|y| (x, y)),

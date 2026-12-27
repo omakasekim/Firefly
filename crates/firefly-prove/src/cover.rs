@@ -44,11 +44,13 @@ struct Env {
     locs: BTreeMap<Loc, Known>,
     /// For each byte of the frame the value that it is a part of, and which byte of how many.
     slots: BTreeMap<i64, (Known, u8, u8)>,
+    /// A callee may have the address of something in the frame.
+    open: bool,
 }
 
 impl Env {
-    fn entry(f: &Function) -> Env {
-        let mut e = Env::default();
+    fn entry(f: &Function, open: bool) -> Env {
+        let mut e = Env { open, ..Env::default() };
         e.locs.insert(Loc::Reg(RSP), Known::Sp(0));
         for l in locs(f) {
             if matches!(l, Loc::Tmp(..)) {
@@ -232,6 +234,9 @@ impl Env {
         if let Known::Sp(rsp) = rsp {
             self.slots.retain(|k, _| *k >= rsp);
         }
+        if self.open {
+            self.slots.clear();
+        }
     }
 
     /// The targets of a block's end that are possible, by their number.
@@ -269,7 +274,7 @@ enum From {
     Jump,
 }
 
-fn explore(f: &Function, keys: &[Item], limit: usize) -> Option<(Cover, Vec<Env>)> {
+fn explore(f: &Function, keys: &[Item], limit: usize, open: bool) -> Option<(Cover, Vec<Env>)> {
     // What comes after a call has a node of its own, as the sides meet there. A block that is also reached in another
     // way would have to be a meeting point then too.
     type Key = (From, usize, Values);
@@ -277,7 +282,7 @@ fn explore(f: &Function, keys: &[Item], limit: usize) -> Option<(Cover, Vec<Env>
     let mut nodes: Vec<(Key, Env)> = vec![];
     let start: Key = (From::Entry, 0, vec![None; keys.len()]);
     ids.insert(start.clone(), 0);
-    nodes.push((start, Env::entry(f)));
+    nodes.push((start, Env::entry(f, open)));
     let mut todo = VecDeque::from([0]);
     let mut steps = 0;
     // Where a way out of a node goes: the choices of one item, or a single one.
@@ -522,6 +527,8 @@ pub struct Facts {
     /// Small expressions of the function without loads. One side may keep the value of one that the other computes
     /// again and again.
     pub exprs: Vec<Expr>,
+    /// Whether a call gets an address in the frame.
+    pub open: bool,
 }
 
 const NODES: usize = 3000;
@@ -529,7 +536,12 @@ const NODES: usize = 3000;
 const COPIES: usize = 1000;
 
 pub fn facts(f: &Function) -> Option<Facts> {
-    let (plain, envs) = explore(f, &[], NODES.max(f.blocks.len() * 2 + 2))?;
+    let limit = NODES.max(f.blocks.len() * 2 + 2);
+    let (mut plain, mut envs) = explore(f, &[], limit, false)?;
+    let open = gives_away(f, &plain, &envs);
+    if open {
+        (plain, envs) = explore(f, &[], limit, true)?;
+    }
     let next = successors(&plain);
     let (inside, _) = cyclic(&next, &BTreeSet::new());
     let mut before: Vec<Vec<usize>> = vec![vec![]; next.len()];
@@ -606,7 +618,7 @@ pub fn facts(f: &Function) -> Option<Facts> {
         if keys.is_empty() || keys.len() > 24 {
             continue;
         }
-        if let Some((c, _)) = explore(f, &keys, COPIES)
+        if let Some((c, _)) = explore(f, &keys, COPIES, open)
             && c != plain
             && !finer.contains(&c)
         {
@@ -618,7 +630,7 @@ pub fn facts(f: &Function) -> Option<Facts> {
     let mut best: Option<Cover> = None;
     for i in single.into_iter().take(24) {
         keys.push(i);
-        match explore(f, &keys, COPIES) {
+        match explore(f, &keys, COPIES, open) {
             Some((c, _)) if c != plain => best = Some(c),
             _ => {
                 keys.pop();
@@ -628,7 +640,19 @@ pub fn facts(f: &Function) -> Option<Facts> {
     finer.extend(best.filter(|c| !finer.contains(c)));
     let (live, written, pieces) = liveness(f, &plain, &envs);
     let loads = loads(f);
-    Some(Facts { plain, finer, live, written, pieces, compared, numbers, loads, exprs: exprs(f) })
+    Some(Facts { plain, finer, live, written, pieces, compared, numbers, loads, exprs: exprs(f), open })
+}
+
+fn gives_away(f: &Function, plain: &Cover, envs: &[Env]) -> bool {
+    plain.nodes.iter().zip(envs).any(|(node, env)| {
+        let b = &f.blocks[node.block];
+        if !matches!(b.term, Some(Term::Call(..))) {
+            return false;
+        }
+        let mut env = env.clone();
+        b.stmts.iter().for_each(|s| env.step(s));
+        arguments(f.abi).into_iter().any(|l| matches!(env.item(Item::Loc(l)), Known::Sp(o) if o < 0))
+    })
 }
 
 /// Whether an expression has a location in it, or `None` if it has a load or more nodes than are left.

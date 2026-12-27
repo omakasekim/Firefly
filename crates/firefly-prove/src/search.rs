@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use firefly_ir::interp::State;
+use firefly_ir::interp::{State, mix};
 use firefly_ir::{Function, Loc, Stmt};
 
 use crate::bounded::{Bound, has_loop, unroll, unused_trap};
@@ -17,7 +17,7 @@ use crate::concrete::{self, Differ, Eyes, Run, Stop};
 use crate::cover::{self, Facts, cyclic, successors};
 use crate::guess::{Place, Sample, sort};
 use crate::kernel::{Extra, Goal, Kernel, Meet, Obligation, Refusal, Tag, Tainted, To, targets};
-use crate::proof::{Constant, Cover, Cut, Edge, How, Item, Memory, Pointer, Proof, Side, Site, Value, Way};
+use crate::proof::{Constant, Cover, Cut, Edge, How, Item, Memory, Pointer, Proof, Relation, Side, Site, Value, Way};
 use crate::solver::{Clock, Sat, Solver};
 use crate::term::{Node, T};
 use crate::{Assumption, Counterexample, Error, Input, Options, StackArgs, Tested, Verdict};
@@ -76,6 +76,10 @@ enum Attempt {
 
 /// More rounds of weakening than this mean that something is wrong with the approach.
 const ROUNDS: usize = 600;
+/// So many states are made from one that the solver found, each with so many attempts. With few of them, every flag is
+/// equal to some bit of some register.
+const VARIED: u32 = 24;
+const TRIES: usize = 60;
 const TRACES: usize = 48;
 /// So long a question may take before its terms are brought into normal form.
 const FIRST_MS: u64 = 1000;
@@ -373,6 +377,10 @@ impl<'a> Search<'a> {
         if !self.o.private_frame {
             models = vec![Memory::Flat];
         }
+        if facts.iter().any(|f| f.open) {
+            // The other two would refuse the call.
+            models = vec![Memory::Flat];
+        }
         let mut why = String::new();
         'plans: for covers in &plans {
             if !self.alive()? {
@@ -416,6 +424,54 @@ impl<'a> Search<'a> {
             why = format!("the functions differ for some undefined values ({w}); {why}");
         }
         Ok(Verdict::Unknown { why })
+    }
+
+    /// Calls that no run came to: where only one call can come next on each side, it is the same one. A wrong pair
+    /// costs time and nothing else.
+    fn calls_in_step(
+        &self,
+        covers: &[Cover; 2],
+        next: &[Vec<Vec<usize>>; 2],
+        known: &BTreeSet<[usize; 2]>,
+    ) -> BTreeSet<[usize; 2]> {
+        let is_call = |s: usize, n: usize| {
+            let b = &self.f[s].blocks[covers[s].nodes[n].block];
+            matches!(b.term, Some(firefly_ir::Term::Call(..)))
+        };
+        let following = |s: usize, from: usize| {
+            let (mut calls, mut seen, mut todo) = (vec![], BTreeSet::new(), vec![from]);
+            while let Some(n) = todo.pop() {
+                if !seen.insert(n) {
+                    continue;
+                }
+                if is_call(s, n) {
+                    calls.push(n);
+                } else {
+                    todo.extend(&next[s][n]);
+                }
+            }
+            calls
+        };
+        let mut paired: [BTreeSet<usize>; 2] = [0, 1].map(|s: usize| known.iter().map(|c| c[s]).collect());
+        let mut out = BTreeSet::new();
+        let mut todo: Vec<[usize; 2]> = known.iter().copied().collect();
+        // From the entry and from behind each call.
+        let mut starts = vec![[0, 0]];
+        loop {
+            while let Some([a, b]) = todo.pop() {
+                starts.extend(next[0][a].iter().zip(&next[1][b]).map(|(a, b)| [*a, *b]));
+            }
+            let Some([a, b]) = starts.pop() else { return out };
+            if let ([a], [b]) = (&following(0, a)[..], &following(1, b)[..])
+                && !paired[0].contains(a)
+                && !paired[1].contains(b)
+            {
+                paired[0].insert(*a);
+                paired[1].insert(*b);
+                out.insert([*a, *b]);
+                todo.push([*a, *b]);
+            }
+        }
     }
 
     /// The nodes that the runs of both sides pass, for one input.
@@ -491,6 +547,8 @@ impl<'a> Search<'a> {
             let of = |s: usize| t[s].iter().copied().filter(move |n| is_call(s, *n));
             calls.extend(of(0).zip(of(1)).map(|(a, b)| [a, b]));
         }
+        let pairs = self.calls_in_step(covers, &next, &calls);
+        calls.extend(&pairs);
         // Where each run comes to a node, told by the number of meeting points it has passed. Two nodes can become a
         // meeting point exactly if this is the same for both.
         let visits = |s: usize, inside: &BTreeSet<usize>, cuts: &BTreeSet<usize>| {
@@ -588,6 +646,9 @@ impl<'a> Search<'a> {
                     continue 'choice;
                 }
                 meet.extend(x.into_iter().zip(y).map(|(a, b)| [a, b]));
+            }
+            for [a, b] in &pairs {
+                meet.extend(next[0][*a].iter().zip(&next[1][*b]).map(|(a, b)| [*a, *b]));
             }
             meet.remove(&[0, 0]);
             let m = Meeting { cuts: meet.into_iter().collect(), calls: calls.iter().copied().collect() };
@@ -687,7 +748,10 @@ impl<'a> Search<'a> {
 
     /// Takes away what does not hold until the rest follows from itself.
     fn weaken(&mut self, mut w: Work) -> Result<Attempt, Error> {
-        let mut done: HashSet<String> = HashSet::new();
+        // For each cut that was shown: what it rests on. These are its own relation and those of the cuts that it leads
+        // to. New cuts and cuts with nothing to ask are not looked for, so the last round goes through all of them again.
+        let mut done: HashMap<usize, Vec<(usize, Relation)>> = HashMap::new();
+        let mut frame = None;
         for _ in 0..ROUNDS {
             if !self.alive()? {
                 return Ok(Attempt::Stuck("out of time".into()));
@@ -696,10 +760,16 @@ impl<'a> Search<'a> {
             if let Err(e) = crate::kernel::check_shape(self.f, &proof) {
                 return Ok(Attempt::Stuck(e.to_string()));
             }
-            let mut changed = false;
+            // What is known of the frame is the same for all.
+            if frame.as_ref() != Some(&proof.written) {
+                done.clear();
+                frame = Some(proof.written.clone());
+            }
+            let (mut changed, mut skipped) = (false, false);
             for cut in 0..proof.cuts.len() {
-                let key = format!("{cut} {:?}", proof.cuts);
-                if done.contains(&key) {
+                let same = |(c, r): &(usize, Relation)| proof.cuts[*c].relation == *r;
+                if done.get(&cut).is_some_and(|d| d.iter().all(same)) {
+                    skipped = true;
                     continue;
                 }
                 w.ways.retain(|w, _| w.0 != cut);
@@ -735,7 +805,13 @@ impl<'a> Search<'a> {
                     // What was found may have made other relations weaker, this one included.
                     break;
                 }
-                done.insert(key);
+                let mut rests = BTreeSet::from([cut]);
+                rests.extend(obligations.iter().filter_map(|o| if let To::Cut(c) = o.to { Some(c) } else { None }));
+                done.insert(cut, rests.into_iter().map(|c| (c, proof.cuts[c].relation.clone())).collect());
+            }
+            if !changed && skipped {
+                done.clear();
+                continue;
             }
             if !changed {
                 let way = |((cut, question, goal), how): (&(usize, usize, Option<usize>), &How)| Way {
@@ -807,6 +883,11 @@ impl<'a> Search<'a> {
         want.extend(o.goals.iter().map(|g| g.term));
         want.extend(o.goals.iter().filter_map(|g| g.at));
         want.extend(o.ways.iter().map(|x| x.1));
+        let to_cut = matches!(o.to, To::Cut(_));
+        let roots: Vec<T> = o.given.iter().chain(&o.values).copied().collect();
+        let (vars, bytes) = if to_cut { variables(k, &roots) } else { (vec![], vec![]) };
+        want.extend(&vars);
+        want.extend(bytes.iter().flat_map(|(b, a)| [*b, *a]));
         // From the entry a violation may be a real one. Then the assumption about the frame has to hold too.
         if cut == 0
             && !matches!(o.to, To::Cut(_))
@@ -838,6 +919,17 @@ impl<'a> Search<'a> {
                 let sample = Sample { sp, values: o.values.iter().map(|t| value(*t)).collect() };
                 let fits = w.places[c].items.len() == sample.values.len();
                 if fits && w.places[c].add(sample) {
+                    // One violation at a time would need a question for each value that is not the same.
+                    let numbers: Vec<u128> = w.numbers.iter().copied().chain([0, u128::MAX]).collect();
+                    let found = Found {
+                        sp,
+                        vars: vars.iter().map(|v| (*v, value(*v))).collect(),
+                        bytes: bytes.iter().map(|(b, a)| (value(*a) as u64, value(*b) as u8)).collect(),
+                    };
+                    for values in vary(k, o, &found, &numbers, self.questions as u64) {
+                        w.places[c].add(Sample { sp, values });
+                    }
+                    self.sift(k, o, c, w)?;
                     return Ok(Step::Weaker);
                 }
                 // The sample is known, and yet something fails: take it away by name.
@@ -857,6 +949,13 @@ impl<'a> Search<'a> {
                             Meet::Calls(at) if w.calls.len() < 400 => {
                                 let args = self.known_args(w.covers, *at);
                                 w.calls.push((*at, args));
+                                // Both go on behind it, and there they have to meet.
+                                let next = [0, 1].map(|s: usize| w.covers[s].nodes[at[s]].next.first());
+                                if let [Some(Edge::To(a)), Some(Edge::To(b))] = next
+                                    && !w.places.iter().any(|p| p.at == [*a, *b])
+                                {
+                                    w.add_place([*a, *b]);
+                                }
                                 return Ok(Step::Weaker);
                             }
                             _ => {}
@@ -879,6 +978,29 @@ impl<'a> Search<'a> {
             To::Frame => Ok(Step::Stuck(format!("it is not shown {first}"))),
             _ => Ok(Step::Stuck(format!("{first} is not shown to be the same"))),
         }
+    }
+
+    /// Takes away all facts that need not hold. There may be one for each number of the functions, and a sample refutes
+    /// only some of them.
+    fn sift(&mut self, k: &Kernel, o: &Obligation, cut: usize, w: &mut Work) -> Result<(), Error> {
+        let facts: Vec<&Goal> = o.goals.iter().filter(|g| matches!(g.tag, Tag::Fact(_))).collect();
+        if facts.len() < 2 || !self.alive()? {
+            return Ok(());
+        }
+        self.questions += 1;
+        let mut solver = self.solver();
+        solver.timeout_ms = solver.timeout_ms.min(FIRST_MS);
+        let answers = solver.hints(&k.each(o, &facts))?;
+        // The numbers of the facts are those of the relation as it was when the question was made.
+        let relation = &k.relation(cut).facts;
+        for (g, a) in facts.iter().zip(answers) {
+            if let (Tag::Fact(n), Sat::Yes) = (g.tag, a)
+                && let Some(f) = relation.get(n)
+            {
+                w.places[cut].banned_facts.insert(f.to_string());
+            }
+        }
+        Ok(())
     }
 
     /// Makes an input from a model of a violation on the way from the entry, and runs it.
@@ -968,6 +1090,86 @@ impl<'a> Search<'a> {
         };
         Ok(Attempt::Proven(Verdict::Proven { assumptions, certificate: Box::new(certificate) }))
     }
+}
+
+/// The variables of terms but for the stack pointer, and the bytes that they read from a memory as it was given, each
+/// with its address.
+fn variables(k: &Kernel, roots: &[T]) -> (Vec<T>, Vec<(T, T)>) {
+    let (mut vars, mut bytes) = (vec![], vec![]);
+    for t in k.t.reachable(roots) {
+        match k.t.node(t) {
+            Node::Var(..) if t != k.t.sp() => vars.push(t),
+            Node::Select(m, a) if matches!(k.t.node(m), Node::Mem(_)) => bytes.push((t, a)),
+            _ => {}
+        }
+    }
+    (vars, bytes)
+}
+
+/// A state in which the conditions of an obligation hold, as the solver found it.
+struct Found {
+    sp: u64,
+    vars: HashMap<T, u128>,
+    /// What was read from memory as it was given.
+    bytes: HashMap<u64, u8>,
+}
+
+/// Other states for which the conditions of an obligation hold, made from one by changing whatever may change. Returns
+/// the values that the obligation leads to.
+fn vary(k: &Kernel, o: &Obligation, start: &Found, numbers: &[u128], seed: u64) -> Vec<Vec<u128>> {
+    let roots: Vec<T> = o.given.iter().chain(&o.values).copied().collect();
+    let mut names: Vec<T> = start.vars.keys().copied().collect();
+    names.sort_unstable();
+    let run = |vars: &HashMap<T, u128>, byte: &dyn Fn(u64) -> u8| {
+        let var = |t: T| vars.get(&t).copied().unwrap_or(start.sp.into());
+        let got = k.t.eval(&roots, &var, &|_, a| byte(a));
+        let (given, values) = got.split_at(o.given.len());
+        given.iter().all(|g| *g == 1).then(|| values.to_vec())
+    };
+    let mut out = vec![];
+    for round in 0..VARIED {
+        let seed = mix(seed << 8 | u64::from(round));
+        let other = |a: u64| mix(seed ^ mix(a)) as u8;
+        let same = |a: u64| start.bytes.get(&a).copied().unwrap_or(0);
+        // Memory with other contents, if no condition speaks of it.
+        let free = run(&start.vars, &other).is_some();
+        let byte: &dyn Fn(u64) -> u8 = if free { &other } else { &same };
+        let mut now = start.vars.clone();
+        let mut last = None;
+        // All variables at once, and where that breaks a condition, each half for itself.
+        let mut todo = vec![&names[..]];
+        let mut tries = 0;
+        while let Some(part) = todo.pop() {
+            tries += 1;
+            if tries > TRIES {
+                break;
+            }
+            let mut next = now.clone();
+            for v in part {
+                let r = mix(seed ^ mix(u64::from(*v)));
+                // The numbers of the functions are where comparisons change.
+                let r = match round % 4 {
+                    0 => u128::from(r) << 64 | u128::from(mix(!r)),
+                    1 => u128::from(r & 0xff),
+                    _ => {
+                        let n = numbers.get((r >> 8) as usize % numbers.len().max(1)).copied().unwrap_or(0);
+                        n.wrapping_add([0, 0, 1, u128::MAX][r as usize % 4])
+                    }
+                };
+                next.insert(*v, r & firefly_ir::mask(k.t.width(*v)));
+            }
+            match run(&next, byte) {
+                Some(values) => (now, last) = (next, Some(values)),
+                None if part.len() > 1 => {
+                    let (a, b) = part.split_at(part.len() / 2);
+                    todo.extend([a, b]);
+                }
+                None => {}
+            }
+        }
+        out.extend(last);
+    }
+    out
 }
 
 /// Compares the values that the sides have at two nodes.
@@ -1155,6 +1357,12 @@ impl Work<'_> {
                 _ => None,
             })
             .collect();
+        // The frame has items of its own.
+        let own = |p: &(Side, Pointer)| {
+            let at = |s: &(u64, State, State)| of(s, (p.0, p.1.item())) as u64;
+            states.iter().all(|s| (at(s).wrapping_sub(s.0) as i64).unsigned_abs() <= crate::proof::STACK)
+        };
+        let pointers: Vec<(Side, Pointer)> = pointers.into_iter().filter(|p| !own(p)).collect();
         let mut found: Vec<(Side, Item)> = vec![];
         for x in place.items.iter().filter(|x| x.1.width() >= 8) {
             let values: Vec<u128> = states.iter().map(|s| of(s, *x)).collect();

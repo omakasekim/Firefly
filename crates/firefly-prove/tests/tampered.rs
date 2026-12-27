@@ -1,0 +1,234 @@
+//! A proof is a claim of the search, and the kernel has to refuse it when it is false, whoever wrote it. Here proofs
+//! of right candidates are changed at random and presented for wrong ones, and certificates are altered by hand.
+//!
+//! `FIREFLY_FORGERIES=3000 cargo test -p firefly-prove --release --test tampered` tries more of them, and
+//! `FIREFLY_SEED` other ones.
+
+mod common;
+
+use common::oracle::difference;
+use common::random::Rng;
+use common::{f, options, proven};
+use firefly_ir::{Function, Loc};
+use firefly_prove::certificate::make;
+use firefly_prove::proof::Proof;
+use firefly_prove::solver::Sat;
+use firefly_prove::{Assumption, Certificate, Options, Solver, Verdict, check};
+use serde_json::Value as Json;
+
+fn number(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn r(s: &str) -> String {
+    s.replace("RET", "t9:64 = mem64[rsp]\n rsp = rsp + 8\n ret t9:64")
+}
+
+const SUM: &str = "bb0:\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[3:0]) goto bb2 else bb3\nbb2:\n rax = rax + mem64[rsi + rcx * 8]\n mem64[rsi + rcx * 8] = rax\n rcx = rcx + 1\n goto bb1\nbb3:\n RET";
+const CALLS: &str = "bb0:\n mem64[rsp - 8] = rbx\n rsp = rsp - 0x28\n rbx = rsi\n rdi = rdi + 5\n call 0x4000 then bb1\nbb1:\n rdi = rbx\n call 0x5000 then bb2\nbb2:\n rax = rax ^ rbx\n rsp = rsp + 0x28\n rbx = mem64[rsp - 8]\n RET";
+const BRANCHES: &str = "bb0:\n t0:64 = rdi & 7\n mem64[rsp - 16] = t0:64\n if t0:64 == 5 goto bb1 else bb2\nbb1:\n rax = mem64[rsp - 16] + 3\n goto bb3\nbb2:\n rax = rdi * 3\n goto bb3\nbb3:\n mem32[rsi] = rax[31:0]\n RET";
+
+/// Words of a function, and what takes their place.
+type Change = (&'static str, &'static str);
+
+/// A function that is a right candidate for itself, and what is written differently in the wrong candidates.
+fn cases() -> Vec<(&'static str, Vec<Change>)> {
+    vec![
+        (
+            SUM,
+            vec![
+                ("rcx = rcx + 1", "rcx = rcx + 2"),
+                ("rcx = 0\n rax = 0", "rcx = 1\n rax = 0"),
+                ("rcx = 0\n rax = 0", "rcx = 0\n rax = 1"),
+                ("rdi[3:0]", "rdi[2:0]"),
+                ("<u zx64", "<=u zx64"),
+                ("mem64[rsi + rcx * 8] = rax", "mem64[rsi + rcx * 8 + 8] = rax"),
+            ],
+        ),
+        (
+            CALLS,
+            vec![
+                ("rdi = rdi + 5", "rdi = rdi + 4"),
+                ("call 0x5000", "call 0x4000"),
+                ("rdi = rbx", "rdi = rbx + 1"),
+                ("rbx = mem64[rsp - 8]", "rbx = mem64[rsp - 16]"),
+                ("rax = rax ^ rbx", "rax = rax | rbx"),
+            ],
+        ),
+        (
+            BRANCHES,
+            vec![
+                ("== 5", "== 4"),
+                ("rax = rdi * 3", "rax = rdi * 5"),
+                ("mem32[rsi] = rax[31:0]", "mem16[rsi] = rax[15:0]"),
+                ("mem64[rsp - 16] + 3", "mem64[rsp - 24] + 3"),
+                ("rsp = rsp + 8", "rsp = rsp + 16"),
+            ],
+        ),
+    ]
+}
+
+fn quick() -> Options {
+    Options { outputs: vec![], ..options() }
+}
+
+fn certificate(a: &Function, b: &Function) -> Certificate {
+    match check(a, b, &quick()).unwrap().verdict {
+        Verdict::Proven { certificate, .. } => *certificate,
+        v => panic!("{v:?}\n{a}\n{b}"),
+    }
+}
+
+/// Every place in a document.
+fn places(j: &Json, at: String, out: &mut Vec<String>) {
+    match j {
+        Json::Array(a) => a.iter().enumerate().for_each(|(i, x)| places(x, format!("{at}/{i}"), out)),
+        Json::Object(o) => o.iter().for_each(|(k, x)| places(x, format!("{at}/{k}"), out)),
+        _ => {}
+    }
+    out.push(at);
+}
+
+/// Changes one place: drops, doubles or swaps an entry, or takes another number, word or subtree of the document.
+fn forge(j: &mut Json, r: &mut Rng) {
+    let mut all = vec![];
+    places(j, String::new(), &mut all);
+    let at = &all[r.below(all.len())];
+    let other = j.pointer(&all[r.below(all.len())]).cloned();
+    let Some(x) = j.pointer_mut(at) else { return };
+    match x {
+        Json::Array(a) if !a.is_empty() => {
+            let (i, k) = (r.below(a.len()), r.below(a.len()));
+            match r.below(4) {
+                0 | 1 => {
+                    a.remove(i);
+                }
+                2 => a.swap(i, k),
+                _ => a.push(a[i].clone()),
+            }
+        }
+        Json::Bool(b) => *b = !*b,
+        Json::Number(n) => {
+            let n = n.as_i64().unwrap_or(0);
+            *x = match r.below(8) {
+                k @ 0..=4 => n.wrapping_add([1, -1, 8, -8, n.wrapping_neg()][k]).into(),
+                5 => i64::MAX.into(),
+                6 => i64::MIN.into(),
+                _ => u64::MAX.into(),
+            };
+        }
+        Json::String(s) if s.starts_with("0x") => *x = ["0x0", "0x1", "0x5", "0xffffffffffffffff"][r.below(4)].into(),
+        Json::String(_) => {
+            let words = ["Split", "Private", "Flat", "Original", "Candidate", "Never", "Eq", "Ne", "Ule", "Slt"];
+            *x = words[r.below(words.len())].into();
+        }
+        _ => {
+            if let Some(o) = other {
+                *x = if r.below(2) == 0 { o } else { Json::Null };
+            }
+        }
+    }
+}
+
+/// How many questions have to be answered otherwise before the proof is accepted. `None` if it is refused at once.
+fn open(a: &Function, b: &Function, p: &Proof, solver: &Solver) -> Option<usize> {
+    let made = make([a, b], p, 100_000).ok()?;
+    if made.assumptions.iter().any(|a| matches!(a, Assumption::NoStackArgs(_) | Assumption::Constants(_))) {
+        // The result would name something that is not so.
+        return None;
+    }
+    Some(made.questions.iter().filter(|q| solver.check(&q.text).unwrap() != Sat::No).take(2).count())
+}
+
+#[test]
+fn no_proof_of_a_wrong_candidate_is_accepted() {
+    let mut r1 = Rng(number("FIREFLY_SEED", 1));
+    let solver = Solver { timeout_ms: 1000, ..Solver::default() };
+    let mut wrong = vec![];
+    for (right, changes) in cases() {
+        let right = r(right);
+        let a = f(&right);
+        let proof = serde_json::to_value(&certificate(&a, &a).proof).unwrap();
+        for (from, to) in changes {
+            assert!(right.contains(from), "{from}");
+            let b = f(&right.replacen(from, to, 1));
+            assert!(difference(&a, &b, &[], &[], &mut r1, 2000).is_some(), "{from} -> {to} shows no difference");
+            wrong.push((a.clone(), b, proof.clone()));
+        }
+    }
+    let (mut refused, mut near) = (0, 0);
+    for k in 0..number("FIREFLY_FORGERIES", 400) as usize {
+        let (a, b, proof) = &wrong[k % wrong.len()];
+        let mut j = proof.clone();
+        let mut p: Proof = serde_json::from_value(j.clone()).unwrap();
+        // The first time as it is, then with one change or more. Most changes make no proof at all; those are undone.
+        let mut left = if k < wrong.len() { 0 } else { 1 + r1.below(4) };
+        while left > 0 {
+            let mut next = j.clone();
+            forge(&mut next, &mut r1);
+            if let Ok(q) = serde_json::from_value::<Proof>(next.clone())
+                && q != p
+            {
+                (j, p) = (next, q);
+                left -= 1;
+            }
+        }
+        match open(a, b, &p, &solver) {
+            None => refused += 1,
+            Some(0) => panic!("accepted:\n{a}\n{b}\n{}", serde_json::to_string_pretty(&p).unwrap()),
+            Some(n) => near += usize::from(n == 1),
+        }
+    }
+    println!("{refused} refused at once, {near} failed at a single question");
+    // Forgeries that never come close would test nothing.
+    assert!(near > 20, "{near}");
+}
+
+/// A changed certificate is refused, even if each question that it holds is answered as it should be.
+#[test]
+fn altered_certificates() {
+    let (a, b) = (f(&r(SUM)), f(&r(&SUM.replace("rcx * 8", "(rcx << 3)"))));
+    let good = certificate(&a, &b);
+    let solver = Solver::default();
+    good.verify(&solver).unwrap();
+    let refused = |what: &str, change: &dyn Fn(&mut Certificate)| {
+        let mut c = good.clone();
+        change(&mut c);
+        assert_ne!(c, good, "{what}");
+        assert!(c.verify(&solver).is_err(), "{what}");
+        assert_ne!(c.hash().unwrap(), good.hash().unwrap(), "{what}");
+    };
+    refused("a question is missing", &|c| {
+        c.questions.pop();
+    });
+    refused("a question that says nothing", &|c| c.questions[0].text = "(assert false)\n(check-sat)\n".into());
+    refused("another explanation", &|c| c.questions[0].what = "all is well".into());
+    refused("no questions", &|c| c.questions.clear());
+    refused("another candidate", &|c| c.candidate = c.candidate.replace("rcx + 1", "rcx + 2"));
+    refused("another original", &|c| c.original = c.original.replace("rcx + 1", "rcx + 2"));
+    refused("no function", &|c| c.original = "fn".into());
+    refused("a register that was not compared", &|c| c.also_same.push(Loc::Reg(9)));
+    refused("another version", &|c| c.version = 2);
+    refused("no covers", &|c| c.proof.covers[0].nodes.clear());
+    refused("no cuts", &|c| c.proof.cuts.clear());
+    refused("an edge into nothing", &|c| {
+        c.proof.covers[1].nodes[0].next[0] = firefly_prove::proof::Edge::To(usize::MAX);
+    });
+    refused("a call that is none", &|c| c.proof.calls.push(([usize::MAX, 0], None)));
+    refused("no room", &|c| c.max_terms = 3);
+}
+
+/// Two undefined values of one side must not be answered with one of the other.
+#[test]
+fn undefined_values_are_paired_once() {
+    let one = r("bb0:\n havoc rcx\n havoc rax\n rax = rax ^ rcx\n RET");
+    let report = proven(&one, &one);
+    let Verdict::Proven { certificate, .. } = report.verdict else { unreachable!() };
+    let mut p = certificate.proof.clone();
+    assert!(p.havoc.len() == 2, "{:?}", p.havoc);
+    let (a, b) = (f(&one), f(&r("bb0:\n havoc rcx\n rax = 0\n RET")));
+    for pairs in [vec![((0, 0), (0, 0)), ((0, 1), (0, 0))], vec![((0, 0), (0, 0)), ((0, 0), (0, 0))]] {
+        p.havoc = pairs;
+        assert!(make([&a, &b], &p, 100_000).is_err());
+    }
+}

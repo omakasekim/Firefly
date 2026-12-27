@@ -112,6 +112,17 @@ impl Solver {
         answer(&self.ask(text)?).map(|a| a.0)
     }
 
+    /// The answers to a text with more than one `(check-sat)`, as far as there are any. Good for guesses, not for proofs.
+    pub fn hints(&self, text: &str) -> Result<Vec<Sat>, Error> {
+        let word = |l: &str| match l.trim() {
+            "sat" => Some(Sat::Yes),
+            "unsat" => Some(Sat::No),
+            "unknown" => Some(Sat::Unknown),
+            _ => None,
+        };
+        Ok(self.ask(text)?.lines().map_while(word).collect())
+    }
+
     /// Like [`Solver::check`], and if the answer is yes, the values of these terms.
     pub fn model(&self, text: &str, terms: &[String]) -> Result<(Sat, HashMap<String, u128>), Error> {
         let mut text = text.to_owned();

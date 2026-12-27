@@ -195,6 +195,11 @@ impl Certificate {
         let parse = |t: &str| text::parse(t).map_err(|e| Error::Input(format!("in the certificate: {e}")));
         let (a, b) = (parse(&self.original)?, parse(&self.candidate)?);
         let made = make([&a, &b], &self.proof, self.max_terms).map_err(|e| Error::Input(e.to_string()))?;
+        // Where both sides have the same term, the kernel asks nothing. About a register that it does not look at, it
+        // would ask nothing either.
+        if let Some(l) = self.also_same.iter().find(|l| !crate::kernel::extras().contains(l)) {
+            return Err(Error::Input(format!("the certificate speaks of {l}, which is not compared")));
+        }
         let extras = made.extras.iter().filter(|(l, _)| self.also_same.contains(l)).map(|e| &e.1);
         if !made.questions.iter().chain(extras).eq(&self.questions) {
             return Err(Error::Input("the questions of the certificate are not those of the proof".into()));

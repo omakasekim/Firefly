@@ -17,9 +17,9 @@ pub struct Bound {
     pub bits: Option<u8>,
 }
 
-/// A trap that neither function has.
+/// A trap that neither function has, and not 255: that one marks a hole.
 pub fn unused_trap(f: [&Function; 2]) -> Option<u8> {
-    (0..=u8::MAX).rev().find(|n| f.iter().all(|f| f.blocks.iter().all(|b| b.term != Some(Term::Trap(*n)))))
+    (0..u8::MAX).rev().find(|n| f.iter().all(|f| f.blocks.iter().all(|b| b.term != Some(Term::Trap(*n)))))
 }
 
 /// The edges that go back: every cycle has at least one of them.
@@ -134,6 +134,6 @@ mod tests {
             assert_eq!(g.blocks.len(), 2 + 3 * (n as usize + 1));
         }
         assert!(unroll(&f, 1000, 254, 100).is_none());
-        assert_eq!(unused_trap([&f, &f]), Some(255));
+        assert_eq!(unused_trap([&f, &f]), Some(254));
     }
 }
