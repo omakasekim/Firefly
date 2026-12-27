@@ -172,6 +172,17 @@ impl Walk<'_> {
                 clobber(self.f.abi, |l| {
                     s.insert(l, Kind::Clean);
                 });
+                if let Kind::Frame(o) = sp(s)
+                    && let Some((from, to)) = home(self.f.abi, o)
+                {
+                    for ((o, n), k) in self.stored.range_mut((from.saturating_sub(16), 0)..(to, 0)) {
+                        let new = k.join(Kind::Clean);
+                        if o.saturating_add((*n).into()) > from && new != *k {
+                            *k = new;
+                            self.grown = true;
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -189,6 +200,11 @@ pub fn clobber(abi: Abi, mut f: impl FnMut(Loc)) {
     // Windows keeps the upper ten.
     let xmm = if abi == Abi::Windows { 6 } else { 16 };
     (0..xmm).for_each(|x| f(Loc::Xmm(x)));
+}
+
+/// The bytes above the return address that a callee may use as it likes, if `rsp` is `sp` where it is called.
+pub fn home(abi: Abi, sp: i64) -> Option<(i64, i64)> {
+    (abi == Abi::Windows).then(|| (sp, sp.saturating_add(32)))
 }
 
 pub fn study(f: &Function) -> Frame {

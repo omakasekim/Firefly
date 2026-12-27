@@ -9,6 +9,7 @@ mod emit;
 mod frame;
 mod graph;
 mod mba;
+mod narrow;
 mod ssa;
 #[cfg(test)]
 mod testing;
@@ -21,8 +22,9 @@ use std::time::{Duration, Instant};
 pub use emit::{common_dominator, dominators};
 use firefly_ir::{Expr, Flag, Function, Loc, Seg, Stmt, Term, UnOp};
 use graph::{Graph, V};
+pub use narrow::class;
 pub use ssa::order;
-pub use tidy::{live_temporaries, loops, put, reads, sweep};
+pub use tidy::{live_temporaries, loops, put, reads, sweep, sweep_for};
 
 /// Answers whether a condition is the same in every state. It may say that it does not know.
 pub trait Oracle {
@@ -178,13 +180,41 @@ fn noted((f, found): (Function, BTreeSet<Pattern>), patterns: &mut BTreeSet<Patt
     f
 }
 
+/// Which expressions are brought into a shorter form, counted in the order in which they are met.
+#[derive(Clone, Debug, Default)]
+pub struct Portion {
+    /// Only those before this one.
+    pub below: usize,
+    pub skip: BTreeSet<usize>,
+}
+
+/// The function with only some of its expressions in their shorter form, and how many there are in all. Between two
+/// functions that differ in few of them it is easier to prove that they are the same.
+pub fn shorten_some(f: &Function, options: &Options, some: &Portion) -> Option<(Function, usize)> {
+    if size(f).statements > STATEMENTS {
+        return None;
+    }
+    let mut g = Graph::default();
+    g.some = Some(some.clone());
+    let (f, _, met) = on_deep_stack(|| round_with(g, f, options))??;
+    Some((f, met))
+}
+
 /// Once to values and back.
 fn round(f: &Function, options: &Options) -> Option<(Function, BTreeSet<Pattern>)> {
+    round_with(Graph::default(), f, options).map(|(f, p, _)| (f, p))
+}
+
+fn round_with(mut g: Graph, f: &Function, options: &Options) -> Option<(Function, BTreeSet<Pattern>, usize)> {
     let mut f = f.clone();
     tidy::own_entry(&mut f);
-    let mut g = Graph::default();
     let frame = if options.promote_frame { frame::study(&f) } else { frame::Frame::default() };
-    let ssa = ssa::build(&f, &mut g, &frame, options.keep_stack_arguments)?;
+    let keep = options.keep_stack_arguments;
+    let mut ssa = ssa::build(&f, &mut g, &frame, keep, &Default::default())?;
+    let widths = narrow::widths(&g, &ssa, f.abi, options);
+    if !widths.is_empty() {
+        ssa = ssa::build(&f, &mut g, &frame, keep, &widths)?;
+    }
     let mut out = emit::emit(&f, &mut g, &ssa, &frame, options)?;
     tidy::tidy(&mut out);
     out.check().ok()?;
@@ -207,7 +237,7 @@ fn round(f: &Function, options: &Options) -> Option<(Function, BTreeSet<Pattern>
     if !frame.parts.is_empty() {
         found.insert(Pattern::StackSlots);
     }
-    Some((out, found))
+    Some((out, found, g.met))
 }
 
 /// Whether a block is nothing but an exception. The way to one that cannot happen, such as a division by a constant,
@@ -329,7 +359,14 @@ fn shorten_all(g: &mut Graph, v: V, memo: &mut HashMap<V, V>) -> V {
     let children: Vec<V> = g.children(v).collect();
     let new: Vec<V> = children.iter().map(|c| shorten_all(g, *c, memo)).collect();
     let mut s = if children == new { v } else { g.rebuild(v, &new) };
-    s = mba::shorten(g, s);
+    let short = mba::shorten(g, s);
+    if short != s {
+        let n = g.met;
+        g.met += 1;
+        if g.some.as_ref().is_none_or(|x| n < x.below && !x.skip.contains(&n)) {
+            s = short;
+        }
+    }
     memo.insert(v, s);
     memo.insert(s, s);
     s

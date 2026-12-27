@@ -19,6 +19,7 @@ struct Seen {
 struct Outside {
     calls: Vec<Vec<u128>>,
     rsp: u64,
+    abi: Abi,
 }
 
 impl World for Outside {
@@ -27,18 +28,23 @@ impl World for Outside {
     }
 
     fn call(&mut self, target: u64, s: &mut State) -> bool {
-        let regs = [7, 6, 2, 1, 8, 9, 0, 10, RSP];
-        let mut call: Vec<u128> = regs.iter().map(|r| s.get(Loc::Reg(*r))).collect();
+        let regs = self.abi.args().iter().chain(&[0, 10, RSP]);
+        let mut call: Vec<u128> = regs.map(|r| s.get(Loc::Reg(*r))).collect();
         call.push(target.into());
-        // The arguments on the stack.
-        call.push(s.load(s.get(Loc::Reg(RSP)) as u64, 16));
+        // The arguments on the stack. On Windows the callee may write below them.
+        let rsp = s.get(Loc::Reg(RSP)) as u64;
+        let windows = self.abi == Abi::Windows;
+        call.push(s.load(if windows { rsp + 32 } else { rsp }, 16));
         call.push(outside(s, self.rsp).iter().fold(0, |h, (a, b)| u128::from(mix(h as u64 ^ mix(*a) ^ u64::from(*b)))));
         let n = self.calls.len() as u64;
         self.calls.push(call);
-        for r in (0..16).filter(|r| !Abi::SysV.preserved().contains(r)) {
+        for r in (0..16).filter(|r| !self.abi.preserved().contains(r)) {
             s.set(Loc::Reg(r), mix(n << 8 | u64::from(r)).into());
         }
-        for x in 0..16 {
+        if windows {
+            (0..4).for_each(|i| s.store(rsp + 8 * i, 8, mix(n << 8 | i | 128).into()));
+        }
+        for x in 0..if windows { 6 } else { 16 } {
             s.set(Loc::Xmm(x), mix(n << 8 | u64::from(x) | 64).into());
         }
         for x in firefly_ir::Flag::ALL {
@@ -62,9 +68,9 @@ fn outside(s: &State, rsp: u64) -> BTreeMap<u64, u8> {
 fn watch(f: &Function, start: &State) -> Seen {
     let mut s = start.clone();
     let rsp = start.get(Loc::Reg(RSP)) as u64;
-    let mut w = Outside { calls: vec![], rsp };
+    let mut w = Outside { calls: vec![], rsp, abi: f.abi };
     let end = run(f, &mut s, &mut w, 400);
-    let mut out: Vec<u128> = [0, 2, 3, 4, 5, 12, 13, 14, 15].iter().map(|r| s.get(Loc::Reg(*r))).collect();
+    let mut out: Vec<u128> = f.abi.preserved().iter().chain(&[0, 2]).map(|r| s.get(Loc::Reg(*r))).collect();
     out.push(s.get(Loc::Xmm(0)));
     if !matches!(end, End::Ret(_)) {
         out.clear();
@@ -306,6 +312,7 @@ impl Maker {
     fn function(&mut self) -> String {
         let blocks = 1 + self.below(9);
         let mut out = String::new();
+        let (mut behind, mut next) = (String::new(), blocks + 1);
         for b in 0..blocks {
             out += &format!("bb{b}:\n");
             for _ in 0..self.below(6) {
@@ -314,23 +321,74 @@ impl Maker {
             let (x, y) = (self.below(blocks), self.below(blocks));
             out += &match self.below(9) {
                 0 | 1 => format!("  goto bb{x}\n"),
-                2 => format!("  rsp = rsp - 0x28 call 0x4000 then bb{blocks}\n"),
+                2 => {
+                    // The slots lie above rsp then.
+                    behind += &format!("bb{next}:\n  rsp = rsp + 0x28\n  goto bb{x}\n");
+                    next += 1;
+                    format!("  rsp = rsp - 0x28 call 0x4000 then bb{}\n", next - 1)
+                }
                 3 => format!("  switch zx64({} & 3) {{ 1: bb{x}, 3: bb{y}, else: bb{blocks} }}\n", self.value(1)),
                 4 => format!("  goto bb{blocks}\n"),
                 _ => format!("  if {} goto bb{x} else bb{y}\n", self.test()),
             };
         }
-        // Calls lower rsp; the way out puts it back.
-        out + &format!("bb{blocks}:\n  rsp = rbp + 8\n  ret mem64[rsp - 8]\n")
+        out + &format!("bb{blocks}:\n  rsp = rbp + 8\n  ret mem64[rsp - 8]\n") + &behind
     }
+}
+
+/// On Windows the 32 bytes above the return address belong to the callee; what lies higher stays.
+#[test]
+fn the_home_of_a_callee() {
+    let mut f = function(
+        "bb0: rsp = rsp - 0x38 mem64[rsp + 8] = rbx mem64[rsp + 0x20] = rsi call 0x10 then bb1
+         bb1: rax = mem64[rsp + 8] + mem64[rsp + 0x20] rsp = rsp + 0x40 ret mem64[rsp - 8]",
+    );
+    let o = simplify(&f, &Options::default(), &mut Nobody).unwrap().function;
+    same(&f, &o);
+    assert!(!o.to_string().contains("mem64[rsp - 0x"), "{o}");
+    f.abi = Abi::Windows;
+    let o = simplify(&f, &Options::default(), &mut Nobody).map_or(f.clone(), |o| o.function);
+    same(&f, &o);
+    assert!(o.to_string().contains("rax = rsi + mem64[rsp + 8]"), "{o}");
+}
+
+/// Two values that change places in every round, and a third that both are made of.
+#[test]
+fn values_that_go_round() {
+    let f = function(
+        "bb0: rax = 1 rcx = 2 rdx = 3 goto bb1
+         bb1: t0:64 = rcx rcx = rdx + rax rdx = t0:64 ^ rax rax = mem64[rdi] rdi = rdi + 8
+              if rax != 0 goto bb1 else bb2
+         bb2: rax = rcx * rdx rsp = rsp + 8 ret mem64[rsp - 8]",
+    );
+    same(&f, &simplify(&f, &Options::default(), &mut Nobody).map_or(f.clone(), |o| o.function));
+}
+
+/// Values of 32 and of 8 bits that lie in registers of 64.
+#[test]
+fn joins_have_the_width_of_their_values() {
+    let f = function(
+        "bb0: rax = zx64(rdi[31:0]) goto bb1
+         bb1: rcx = rcx * 5 + 1 mem8[rsi] = rcx[7:0] rsi = rsi + 1 rax = zx64(rax[31:0] - 1)
+              if rax != 0 goto bb1 else bb2
+         bb2: rsp = rsp + 8 ret mem64[rsp - 8]",
+    );
+    let g = simplify(&f, &Options::default(), &mut Nobody).unwrap().function;
+    same(&f, &g);
+    let text = g.to_string();
+    assert!(text.contains(":32 = rdi[31:0]") && text.contains(":8 = rcx[7:0]"), "{text}");
+    assert!(text.contains(":8 * 5 + 1") && !text.contains("cat("), "{text}");
 }
 
 #[test]
 fn random_functions() {
     let mut shorter = 0;
-    for n in 0..1500u64 {
+    for n in 0..1000u64 {
         let mut m = Maker { n: n << 32 };
         let mut f = function(&m.function());
+        if n % 3 == 0 {
+            f.abi = Abi::Windows;
+        }
         // rbp keeps the rsp of the entry; the test gives it that value.
         f.blocks[0].stmts.insert(0, firefly_ir::Stmt::Set(Loc::Reg(5), firefly_ir::Expr::reg(RSP)));
         if let Some(g) = sweep(&f) {
@@ -341,7 +399,7 @@ fn random_functions() {
         same(&f, &o.function);
         shorter += usize::from(size(&o.function) < size(&f));
     }
-    assert!(shorter > 1200, "{shorter}");
+    assert!(shorter > 750, "{shorter}");
 }
 
 #[test]

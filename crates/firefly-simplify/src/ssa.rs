@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use firefly_ir::{Expr, Function, Loc, RSP, Stmt, Term};
 
-use crate::frame::{Frame, clobber};
+use crate::frame::{Frame, clobber, home};
 use crate::graph::{Graph, Leaf, V};
+use crate::narrow::Widths;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Var {
@@ -80,13 +81,29 @@ struct Run<'a> {
     vars: Vec<Var>,
     index: HashMap<Var, usize>,
     parts: BTreeMap<i64, usize>,
+    widths: &'a Widths,
 }
 
 /// Facts: conditions whose value is known in a block.
 type Facts = BTreeMap<V, bool>;
 
-/// `f` must not go back to block 0. `None`: it did not settle.
-pub fn build(f: &Function, g: &mut Graph, frame: &Frame, keep_arguments: bool) -> Option<Ssa> {
+impl Ssa {
+    /// The blocks that lead to each block.
+    pub fn preds(&self) -> Vec<Vec<usize>> {
+        let mut out = vec![Vec::new(); self.blocks.len()];
+        for (n, b) in self.blocks.iter().enumerate() {
+            for t in b.iter().flat_map(|b| b.end.targets()) {
+                if !out[t].contains(&n) {
+                    out[t].push(n);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `f` must not go back to block 0. The joins in `widths` are cut to so many bits. `None`: it did not settle.
+pub fn build(f: &Function, g: &mut Graph, frame: &Frame, keep_arguments: bool, widths: &Widths) -> Option<Ssa> {
     let mut vars: Vec<Var> = (0..16).map(|r| Var::Loc(Loc::Reg(r))).collect();
     vars.extend(firefly_ir::Flag::ALL.map(|x| Var::Loc(Loc::Flag(x))));
     vars.extend((0..16).map(|x| Var::Loc(Loc::Xmm(x))));
@@ -131,8 +148,9 @@ pub fn build(f: &Function, g: &mut Graph, frame: &Frame, keep_arguments: bool) -
         vars.push(Var::Part(i));
     }
     g.private_frame = frame.private;
+    g.home = home(f.abi, 0).map_or(0, |h| h.1);
     let keep = if keep_arguments { frame.lowest_call } else { None };
-    let mut run = Run { f, g, frame, keep, vars, index, parts };
+    let mut run = Run { f, g, frame, keep, vars, index, parts, widths };
     let blocks = run.fixpoint()?;
     Some(Ssa { index: run.index, blocks })
 }
@@ -182,30 +200,31 @@ impl Run<'_> {
 
     fn entry_state(&mut self) -> Vec<V> {
         let memory = self.g.mem_entry();
-        let sp = self.g.leaf(Leaf::Entry(Loc::Reg(RSP)), 64);
         (0..self.vars.len())
             .map(|i| match self.vars[i] {
                 // The interpreter gives 0 for a temporary that was never set.
                 Var::Loc(Loc::Tmp(_, w)) => self.g.int(w, 0),
                 Var::Loc(l) => self.g.leaf(Leaf::Entry(l), l.width()),
                 Var::Memory => memory,
-                Var::Part(p) => {
-                    // What was in memory before; sizes that no load has are put together.
-                    let (mut o, len) = self.frame.parts[p];
-                    let mut left = len;
-                    let mut v: Option<V> = None;
-                    while left > 0 {
-                        let n = 1 << left.min(16).ilog2();
-                        let at = self.g.add_const(sp, o as u128);
-                        let part = self.g.load(n, at, memory);
-                        v = Some(v.map_or(part, |low| self.g.concat(part, low)));
-                        o += i64::from(n);
-                        left -= n;
-                    }
-                    v.unwrap_or(memory)
-                }
+                Var::Part(p) => self.in_memory(p, memory),
             })
             .collect()
+    }
+
+    /// What a state of the memory has in a part of the frame. Sizes that no load has are put together.
+    fn in_memory(&mut self, part: usize, memory: V) -> V {
+        let sp = self.g.leaf(Leaf::Entry(Loc::Reg(RSP)), 64);
+        let (mut o, mut left) = self.frame.parts[part];
+        let mut v: Option<V> = None;
+        while left > 0 {
+            let n = 1 << left.min(16).ilog2();
+            let at = self.g.add_const(sp, o as u128);
+            let piece = self.g.load(n, at, memory);
+            v = Some(v.map_or(piece, |low| self.g.concat(piece, low)));
+            o += i64::from(n);
+            left -= n;
+        }
+        v.unwrap_or(memory)
     }
 
     fn eval(&mut self, e: &Expr, s: &[V]) -> V {
@@ -288,6 +307,14 @@ impl Run<'_> {
                 clobber(f.abi, |l| next[self.index[&Var::Loc(l)]] = self.g.leaf(Leaf::After(i as u32, l), l.width()));
                 let rsp = s[self.index[&Var::Loc(Loc::Reg(RSP))]];
                 next[mem] = self.g.mem_call(i as u32, s[mem], rsp);
+                if let Some((from, to)) = home(f.abi, self.g.offset(rsp).1 as i64) {
+                    for p in 0..self.frame.parts.len() {
+                        let (o, n) = self.frame.parts[p];
+                        if o < to && o.saturating_add(n.into()) > from {
+                            next[self.index[&Var::Part(p)]] = self.in_memory(p, next[mem]);
+                        }
+                    }
+                }
                 after = Some(next);
                 End::Call(e, *t)
             }
@@ -387,7 +414,12 @@ impl Run<'_> {
     }
 
     fn join(&mut self, b: usize, var: usize, w: u8) -> V {
-        if w == 0 { self.g.mem_phi(b as u32) } else { self.g.leaf(Leaf::Phi(b as u32, var as u32), w) }
+        if w == 0 {
+            return self.g.mem_phi(b as u32);
+        }
+        let n = self.widths.get(&(b, var)).copied().unwrap_or(w);
+        let v = self.g.leaf(Leaf::Phi(b as u32, var as u32), n);
+        if n < w { self.g.zext(w, v) } else { v }
     }
 
     /// What is known on every way into a block.

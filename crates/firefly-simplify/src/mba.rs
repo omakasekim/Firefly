@@ -8,7 +8,7 @@
 //! What comes out is compared with what went in on many values before it is used. That is a net under
 //! mistakes in this file, not a proof: the prover judges the whole function in the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use firefly_ir::interp::mix;
@@ -57,6 +57,8 @@ struct Reader<'a> {
     /// An atom or a constant was met a second time, so there may be something to gather.
     again: bool,
     constants: usize,
+    /// Values that are not taken apart.
+    whole: HashSet<V>,
 }
 
 impl Sum {
@@ -268,7 +270,7 @@ fn both(a: &Bits, b: &Bits, f: impl Fn(u64, u64) -> u64) -> Option<Bits> {
 impl<'a> Reader<'a> {
     fn new(g: &'a Graph, w: Width) -> Reader<'a> {
         let (atoms, sums, memo) = (Vec::new(), Vec::new(), HashMap::new());
-        Reader { g, w, atoms, sums, memo, visits: 0, again: false, constants: 0 }
+        Reader { g, w, atoms, sums, memo, visits: 0, again: false, constants: 0, whole: HashSet::new() }
     }
 
     fn constant(&mut self, c: u128) -> Bits {
@@ -293,6 +295,9 @@ impl<'a> Reader<'a> {
     }
 
     fn bits(&mut self, v: V) -> Option<Bits> {
+        if self.whole.contains(&v) {
+            return self.atom(v);
+        }
         self.visits += 1;
         if self.visits > VISITS {
             return None;
@@ -363,6 +368,9 @@ impl<'a> Reader<'a> {
     }
 
     fn new_sum(&mut self, v: V) -> Option<Sum> {
+        if self.whole.contains(&v) {
+            return Some(Sum::from_bits(&self.atom(v)?, self.w));
+        }
         self.visits += 1;
         if self.visits > VISITS {
             return None;
@@ -889,19 +897,64 @@ pub fn shorten(g: &mut Graph, v: V) -> V {
             return if agree(g, v, c) { c } else { v };
         }
     }
-    let mut r = Reader::new(g, w);
-    let Some(s) = r.sum(v) else { return v };
-    if !r.again && r.constants < 2 {
-        return v;
+    // Taken apart to the leaves, and with the parts that occur more than once left whole: layers of mixed expressions
+    // come off one by one only in the second way, and in the first more may cancel.
+    let whole = repeated(g, v);
+    let mut best = None;
+    for whole in [Some(whole).filter(|x| !x.is_empty()), Some(HashSet::new())].into_iter().flatten() {
+        let mut r = Reader::new(g, w);
+        r.whole = whole;
+        let Some(s) = r.sum(v) else { continue };
+        if !r.again && r.constants < 2 {
+            continue;
+        }
+        let atoms = r.atoms;
+        let mut out = Writer { g, w, atoms };
+        let Some(new) = out.write(&s) else { continue };
+        if g.cost(new) >= g.cost(v) || !agree(g, v, new) {
+            continue;
+        }
+        let long = (distinct(g, new), g.cost(new));
+        if best.is_none_or(|(_, l)| long < l) {
+            best = Some((new, long));
+        }
     }
-    let atoms = r.atoms;
-    let mut out = Writer { g, w, atoms };
-    let Some(new) = out.write(&s) else { return v };
-    if g.cost(new) >= g.cost(v) || !agree(g, v, new) {
-        return v;
-    }
+    let Some((new, _)) = best else { return v };
     g.mixed += usize::from(is_mixed(g, v));
     new
+}
+
+/// The parts of a sum or a bitwise function that are operations themselves and occur more than once in it.
+fn repeated(g: &Graph, v: V) -> HashSet<V> {
+    let mut seen = HashSet::new();
+    let mut out = HashSet::new();
+    let mut work: Vec<V> = g.children(v).collect();
+    while let Some(x) = work.pop() {
+        if !matches!(g.node(x), Node::Un(..) | Node::Bin(..)) {
+            continue;
+        }
+        if seen.insert(x) {
+            work.extend(g.children(x));
+        } else {
+            out.insert(x);
+        }
+        if seen.len() > VISITS {
+            return HashSet::new();
+        }
+    }
+    out
+}
+
+/// How many different nodes a value has, up to a limit.
+fn distinct(g: &Graph, v: V) -> usize {
+    let mut seen = HashSet::from([v]);
+    let mut work = vec![v];
+    while let Some(x) = work.pop()
+        && seen.len() < 5000
+    {
+        work.extend(g.children(x).filter(|c| seen.insert(*c)));
+    }
+    seen.len()
 }
 
 /// Whether arithmetic and bitwise operations are nested in each other near the top.

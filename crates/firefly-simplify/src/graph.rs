@@ -60,10 +60,17 @@ pub struct Graph {
     /// The frame of the function is reached only through constant offsets from the `rsp` of the entry, so no
     /// other address points into it.
     pub private_frame: bool,
+    /// How many bytes from `rsp` up belong to a callee.
+    pub home: i64,
+    /// Expressions for which a shorter form was found, and which of them are to get it. None: all.
+    pub met: usize,
+    pub some: Option<crate::Portion>,
     /// How many mixed boolean and arithmetic expressions were made shorter.
     pub mixed: usize,
 }
 
+/// More values than this are not worked with: they would need more than half a gigabyte.
+const NODES: usize = 2_000_000;
 /// How far a load looks back through stores.
 const LOOK_BACK: usize = 2000;
 
@@ -97,6 +104,11 @@ impl Graph {
         self.known[v.0 as usize].0
     }
 
+    /// The bits that are not known to be 0.
+    pub fn can_be(&self, v: V) -> u128 {
+        mask(self.width(v)) & !self.zeros(v)
+    }
+
     pub fn children(&self, v: V) -> impl Iterator<Item = V> + use<> {
         let c = match self.node(v) {
             Node::Const(_) | Node::Leaf(_) | Node::MemEntry | Node::MemPhi(_) => [None; 3],
@@ -114,6 +126,10 @@ impl Graph {
     fn intern(&mut self, n: Node, w: Width) -> V {
         if let Some(v) = self.ids.get(&(n, w)) {
             return *v;
+        }
+        // Nothing is printed: whoever started the work gets no result, as for a function that is too large.
+        if self.nodes.len() >= NODES {
+            std::panic::resume_unwind(Box::new("too many values"));
         }
         let v = V(self.nodes.len() as u32);
         let known = self.find_known(n, w);
@@ -443,7 +459,19 @@ impl Graph {
             Xor => self.xor(a, b, cb, w),
             Shl | LShr | AShr => self.shift(op, a, cb, w),
         };
-        new.unwrap_or_else(|| self.intern(Node::Bin(op, a, b), w))
+        if let Some(v) = new {
+            return v;
+        }
+        if let (And | Or | Xor, Node::Extract(h, l, x), Node::Extract(i, m, y)) = (op, self.node(a), self.node(b))
+            && l > 0
+            && w > 1
+            && (h, l) == (i, m)
+        {
+            let (x, y) = (self.extract(h, 0, x), self.extract(h, 0, y));
+            let whole = self.bin(op, x, y);
+            return self.extract(h, l, whole);
+        }
+        self.intern(Node::Bin(op, a, b), w)
     }
 
     fn add(&mut self, a: V, b: V, cb: Option<u128>, w: Width) -> Option<V> {
@@ -1194,8 +1222,20 @@ impl Graph {
                 return self.un(UnOp::Neg, y);
             }
             Node::Bin(op @ (And | Or | Xor), x, y) => {
-                let (x, y) = (self.extract(hi, lo, x), self.extract(hi, lo, y));
-                return self.bin(op, x, y);
+                let (p, q) = (self.extract(hi, lo, x), self.extract(hi, lo, y));
+                // One shift is shorter than two, and the unshifted value is often there already.
+                let plain = |p: V, x: V| match (self.node(p), self.node(x)) {
+                    (Node::Extract(_, _, from), Node::Extract(_, _, x)) => from == x,
+                    (Node::Extract(_, _, from), _) => from == x,
+                    _ => false,
+                };
+                if lo == 0 || w == 1 || !plain(p, x) || !plain(q, y) {
+                    return self.bin(op, p, q);
+                }
+                if hi + 1 < self.width(a) {
+                    let a = self.extract(hi, 0, a);
+                    return self.extract(hi, lo, a);
+                }
             }
             Node::Bin(op @ (Add | Sub | Mul), x, y) if lo == 0 => {
                 let (x, y) = (self.extract(hi, lo, x), self.extract(hi, lo, y));
@@ -1405,10 +1445,13 @@ impl Graph {
                     Lie::Inside(d) => return Err((d * 8, value)),
                     Lie::Unknown => break,
                 },
-                // A callee leaves the frame alone, but what lies below rsp is its own.
+                // A callee leaves the frame alone, but what lies below its arguments is its own.
                 Node::MemCall(_, before, rsp) if self.private_frame => {
                     let ((base, at), (floor, low)) = (self.offset(addr), self.offset(rsp));
-                    if !(self.is_frame(base) && self.is_frame(floor) && at as i64 >= low as i64) {
+                    if !(self.is_frame(base)
+                        && self.is_frame(floor)
+                        && at as i64 >= (low as i64).saturating_add(self.home))
+                    {
                         break;
                     }
                     m = before;

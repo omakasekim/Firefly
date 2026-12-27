@@ -12,10 +12,11 @@ use firefly_ir::{Abi, BinOp, Block as IrBlock, CmpOp, Expr, Function, Loc, RSP, 
 use crate::Options;
 use crate::frame::{Frame, clobber};
 use crate::graph::{Graph, Leaf, Node, V};
+use crate::narrow::{class, demand};
 use crate::ssa::{Effect, End, Ssa, Var, order};
 use crate::tidy::reads;
 
-/// A value used more than once gets a name from this size on.
+/// A value that is larger gets a name if it is used twice, and one of this size if it is used three times.
 const SHORT: u32 = 5;
 
 /// A point in a block: before the effect with this number, or before the end, or after the call that ends it.
@@ -48,20 +49,22 @@ struct Emit<'a> {
     /// `rsp` is set once at the start, to this value.
     rsp_at_start: Option<V>,
     names: HashMap<V, Loc>,
+    /// Values whose temporary holds only so many of the lower bits, because nobody asks for the others.
+    thin: HashMap<V, Width>,
     /// The values that get their name at a place, in order.
     at: BTreeMap<Place, Vec<V>>,
     next: u32,
 }
 
 /// Locations that a call reads: arguments, the number of vector arguments in al, the static chain in r10.
-fn call_reads(abi: Abi) -> Vec<Loc> {
+pub fn call_reads(abi: Abi) -> Vec<Loc> {
     let xmm = if abi == Abi::SysV { 8 } else { 4 };
     let regs = abi.args().iter().copied().chain([0, 10, RSP]);
     regs.map(Loc::Reg).chain((0..xmm).map(Loc::Xmm)).collect()
 }
 
 /// Locations that a caller reads.
-fn return_reads(abi: Abi, options: &Options) -> Vec<Loc> {
+pub fn return_reads(abi: Abi, options: &Options) -> Vec<Loc> {
     let mut out = vec![Loc::Reg(0)];
     if options.returns_rdx {
         out.push(Loc::Reg(2));
@@ -81,14 +84,7 @@ pub fn emit(f: &Function, g: &mut Graph, ssa: &Ssa, frame: &Frame, options: &Opt
     let order = order(n, |b| ssa.blocks[b].as_ref().map_or(vec![], |b| b.end.targets()));
     let mut rank = vec![usize::MAX; n];
     order.iter().enumerate().for_each(|(i, b)| rank[*b] = i);
-    let mut preds = vec![Vec::new(); n];
-    for b in &order {
-        for t in ssa.blocks[*b].as_ref()?.end.targets() {
-            if !preds[t].contains(b) {
-                preds[t].push(*b);
-            }
-        }
-    }
+    let preds = ssa.preds();
     let dominator = dominators(&order, &rank, &preds);
     let mut e = Emit {
         f,
@@ -109,6 +105,7 @@ pub fn emit(f: &Function, g: &mut Graph, ssa: &Ssa, frame: &Frame, options: &Opt
         hold_after: vec![Hold::new(); n],
         rsp_at_start: None,
         names: HashMap::new(),
+        thin: HashMap::new(),
         at: BTreeMap::new(),
         next: 0,
     };
@@ -294,27 +291,27 @@ impl Emit<'_> {
         }
     }
 
-    /// The values that something visible needs, with the place where.
-    fn roots(&mut self) -> Vec<(V, Place)> {
+    /// The values that something visible needs, with the place where, and the register in which it has to be.
+    fn roots(&mut self) -> Vec<(V, Place, Option<Loc>)> {
         let mut out = Vec::new();
         for b in self.order.clone() {
             for (i, e) in self.effects[b].iter().enumerate() {
                 if let Effect::Store { addr, value, .. } = e
                     && !self.dead.contains(&(b, i))
                 {
-                    out.extend([(*addr, (b, i)), (*value, (b, i))]);
+                    out.extend([(*addr, (b, i), None), (*value, (b, i), None)]);
                 }
             }
             let at = (b, self.end_of(b));
             match self.block(b).end.clone() {
-                End::If(c, ..) | End::Switch(c, ..) => out.push((self.shorten(c), at)),
+                End::If(c, ..) | End::Switch(c, ..) => out.push((self.shorten(c), at, None)),
                 End::Call(t, _) => {
-                    out.push((self.shorten(t), at));
-                    out.extend(self.call_values(b).into_iter().map(|(_, v)| (v, at)));
+                    out.push((self.shorten(t), at, None));
+                    out.extend(self.call_values(b).into_iter().map(|(l, v)| (v, at, Some(l))));
                 }
                 End::Ret(t) => {
-                    out.push((self.shorten(t), at));
-                    out.extend(self.return_values(b).into_iter().map(|(_, v)| (v, at)));
+                    out.push((self.shorten(t), at, None));
+                    out.extend(self.return_values(b).into_iter().map(|(l, v)| (v, at, Some(l))));
                 }
                 End::Goto(_) | End::Trap(_) => {}
             }
@@ -336,8 +333,12 @@ impl Emit<'_> {
     }
 
     /// The value a join takes on the way from `p`.
-    fn argument(&mut self, var: usize, p: usize) -> V {
-        let v = self.block(p).after[var];
+    fn argument(&mut self, join: V, p: usize) -> V {
+        let mut v = self.block(p).after[self.joins[&join].1];
+        let n = self.g.width(join);
+        if n < self.g.width(v) {
+            v = self.g.extract(n - 1, 0, v);
+        }
         self.shorten(v)
     }
 
@@ -352,7 +353,7 @@ impl Emit<'_> {
                 let (b, var) = (b as usize, var as usize);
                 self.joins.insert(v, (b, var));
                 for p in self.preds[b].clone() {
-                    work.push(self.argument(var, p));
+                    work.push(self.argument(v, p));
                 }
             }
             work.extend(self.g.children(v));
@@ -478,7 +479,7 @@ impl Emit<'_> {
     // ----- names -----
 
     fn new_name(&mut self, v: V) -> Loc {
-        let l = Loc::Tmp(self.next, self.g.width(v));
+        let l = Loc::Tmp(self.next, self.thin.get(&v).copied().unwrap_or(self.g.width(v)));
         self.next += 1;
         self.names.insert(v, l);
         l
@@ -517,20 +518,34 @@ impl Emit<'_> {
         }
     }
 
+    /// Whether a value that is written so many times is easier to read as a temporary.
+    fn worth_a_name(&self, v: V, times: u32) -> bool {
+        let cost = self.g.cost(v);
+        times > 1 && cost > SHORT || times > 2 && cost == SHORT
+    }
+
     /// Decides which values get a temporary, and where. Children have lower numbers than what is made of them,
     /// so going down the numbers meets every use of a value before the value.
     fn name_values(&mut self) -> Option<()> {
         let mut uses: BTreeMap<V, Vec<Place>> = BTreeMap::new();
         let mut count: HashMap<V, u32> = HashMap::new();
         let mut roots = self.roots();
-        for (v, (b, var)) in self.joins.clone() {
+        // What is in its register already is not written.
+        roots.retain(|(v, p, l)| l.is_none_or(|l| self.hold_at(*p).get(&l) != Some(v)));
+        let mut roots: Vec<(V, Place)> = roots.into_iter().map(|r| (r.0, r.1)).collect();
+        let whole: Vec<(V, Width)> = roots.iter().map(|r| (r.0, self.g.width(r.0))).collect();
+        let mut args: HashMap<V, Vec<V>> = HashMap::new();
+        for (v, (b, _)) in self.joins.clone() {
             self.new_name(v);
             for p in self.preds[b].clone() {
                 // After a call, and otherwise at the end of the block.
                 let i = self.end_of(p) + usize::from(matches!(self.block(p).end, End::Call(..)));
-                roots.push((self.argument(var, p), (p, i)));
+                let arg = self.argument(v, p);
+                args.entry(v).or_default().push(arg);
+                roots.push((arg, (p, i)));
             }
         }
+        let asked = demand(self.g, whole, &|v| args.get(&v).cloned().unwrap_or_default());
         for (v, p) in roots {
             uses.entry(v).or_default().push(p);
             *count.entry(v).or_default() += 1;
@@ -559,11 +574,15 @@ impl Emit<'_> {
                         }
                         _ => (0, 0),
                     });
+                    let n = asked.get(&v).map_or(128, |n| class((*n).max(8)));
+                    if n < self.g.width(v) {
+                        self.thin.insert(v, n);
+                    }
                 }
                 Node::Load(..) => {
                     let mut p = self.meet(&places);
-                    let shared = count[&v] > 1 && self.g.cost(v) > SHORT;
-                    if shared || !places.iter().all(|p| self.g.loads_same(v, self.memory(*p))) {
+                    if self.worth_a_name(v, count[&v]) || !places.iter().all(|p| self.g.loads_same(v, self.memory(*p)))
+                    {
                         p = self.climb(v, p)?;
                         place = Some(p);
                     }
@@ -574,7 +593,7 @@ impl Emit<'_> {
                     if frame && places.iter().all(|p| self.held(v, self.hold_at(*p)).is_some()) {
                         continue;
                     }
-                    if count[&v] > 1 && self.g.cost(v) > SHORT {
+                    if self.worth_a_name(v, count[&v]) {
                         place = Some(self.meet(&places));
                     }
                 }
@@ -603,7 +622,16 @@ impl Emit<'_> {
         if own != Some(v)
             && let Some(l) = self.names.get(&v)
         {
-            return Ok(Expr::Loc(*l));
+            let l = Expr::Loc(*l);
+            return Ok(if self.thin.contains_key(&v) { Expr::zext(self.g.width(v), l) } else { l });
+        }
+        if let Node::Extract(hi, lo, a) = self.g.node(v)
+            && own != Some(a)
+            && self.thin.contains_key(&a)
+            && let Some(l) = self.names.get(&a)
+        {
+            let whole = lo == 0 && hi + 1 == l.width();
+            return Ok(if whole { Expr::Loc(*l) } else { Expr::extract(hi, lo, Expr::Loc(*l)) });
         }
         if let Some(e) = self.held(v, self.hold_at(at)) {
             return Ok(e);
@@ -622,7 +650,9 @@ impl Emit<'_> {
 
     fn write_names(&self, at: Place, out: &mut Vec<Stmt>) -> Option<()> {
         for v in self.at.get(&at).into_iter().flatten() {
-            out.push(Stmt::Set(self.names[v], self.expr(*v, at, Some(*v)).ok()?));
+            let (l, e) = (self.names[v], self.expr(*v, at, Some(*v)).ok()?);
+            let e = if self.thin.contains_key(v) { Expr::extract(l.width() - 1, 0, e) } else { e };
+            out.push(Stmt::Set(l, e));
         }
         Some(())
     }
@@ -668,10 +698,12 @@ impl Emit<'_> {
                     out.push(Stmt::Set(l, e));
                 }
                 None => {
-                    // They go round in a circle: one is computed aside.
-                    let keep = Loc::Tmp(self.next, sets[0].0.width());
+                    // They go round in a circle: one that still reads another is computed aside.
+                    let reads = |i: &usize| (0..sets.len()).any(|j| j != *i && reads(&sets[*i].1, sets[j].0));
+                    let i = (0..sets.len()).find(reads).unwrap_or(0);
+                    let keep = Loc::Tmp(self.next, sets[i].0.width());
                     self.next += 1;
-                    out.push(Stmt::Set(keep, std::mem::replace(&mut sets[0].1, Expr::Loc(keep))));
+                    out.push(Stmt::Set(keep, std::mem::replace(&mut sets[i].1, Expr::Loc(keep))));
                 }
             }
         }
@@ -683,8 +715,8 @@ impl Emit<'_> {
         let call = matches!(self.block(from).end, End::Call(..));
         let at = (from, self.end_of(from) + usize::from(call));
         let mut sets = Vec::new();
-        for (v, (_, var)) in self.joins.clone().into_iter().filter(|j| j.1.0 == to) {
-            let arg = self.argument(var, from);
+        for (v, _) in self.joins.clone().into_iter().filter(|j| j.1.0 == to) {
+            let arg = self.argument(v, from);
             sets.push((self.names[&v], self.expr(arg, at, None).ok()?));
         }
         self.parallel(sets, None, out);

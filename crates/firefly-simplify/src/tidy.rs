@@ -101,18 +101,20 @@ fn join(f: &mut Function) {
     }
 }
 
-/// Puts the assignments on the way back of a loop before the test, if the test can be made on the new values
+/// Puts the assignments on the way back of a loop before its test, if the test can be made on the new values
 /// and the other way does not need the old ones: `t = t + 1; if t < n goto loop`. Nothing is read from memory
 /// earlier than the original does: the test may be there to keep it from an address that is not valid.
 fn loops_end(f: &mut Function) {
     let entries = entries(f);
     let live = live_temporaries(f);
+    let loops = loops(f);
     for b in 0..f.blocks.len() {
         let Some(Term::If(c, x, y)) = f.blocks[b].term.clone() else { continue };
         for (way, other) in [(x, y), (y, x)] {
             let block = &f.blocks[way];
-            let Some(Term::Goto(_)) = block.term else { continue };
-            if entries[way] != 1 || way == other || way == b || block.stmts.len() > 8 {
+            let Some(Term::Goto(head)) = block.term else { continue };
+            let back = loops.get(b).is_some_and(|l| l.contains(&head));
+            if !back || entries[way] != 1 || way == other || way == b || block.stmts.len() > 8 {
                 continue;
             }
             let mut sets: Vec<(Loc, Expr)> = Vec::new();
@@ -339,10 +341,16 @@ pub fn live_temporaries(f: &Function) -> Vec<HashSet<Loc>> {
 
 /// Leaves out what is set and never read, and nothing else. `None`: there is no such thing.
 pub fn sweep(f: &Function) -> Option<Function> {
+    sweep_for(f, &[Loc::Reg(0), Loc::Reg(2), Loc::Xmm(0)])
+}
+
+/// The same if a caller looks at these results, beside what the convention preserves.
+pub fn sweep_for(f: &Function, results: &[Loc]) -> Option<Function> {
     let mut g = f.clone();
     let volatile = |l: &Loc| match l {
-        Loc::Reg(r) => ![0, 2].contains(r) && !f.abi.preserved().contains(r) && *r != firefly_ir::RSP,
-        Loc::Xmm(n) => *n != 0 && (f.abi == firefly_ir::Abi::SysV || !(6..16).contains(n)),
+        _ if results.contains(l) => false,
+        Loc::Reg(r) => !f.abi.preserved().contains(r) && *r != firefly_ir::RSP,
+        Loc::Xmm(n) => f.abi == firefly_ir::Abi::SysV || !(6..16).contains(n),
         Loc::Flag(_) | Loc::Tmp(..) => true,
         Loc::Base(_) => false,
     };
@@ -414,7 +422,8 @@ pub fn sweep(f: &Function) -> Option<Function> {
     })
 }
 
-/// For each block the first blocks of the loops it lies in.
+/// For each block the first blocks of the loops it lies in. A graph with so many loops inside of loops that this would
+/// take gigabytes is no work of a compiler: there it says of none.
 pub fn loops(f: &Function) -> Vec<HashSet<usize>> {
     let n = f.blocks.len();
     let order = order(n, |b| next(f, b));
@@ -425,7 +434,11 @@ pub fn loops(f: &Function) -> Vec<HashSet<usize>> {
         next(f, *b).into_iter().for_each(|t| preds[t].push(*b));
     }
     let mut out = vec![HashSet::new(); n];
+    let mut count = 0;
     for head in &order {
+        if count > 2_000_000 {
+            return vec![HashSet::new(); n];
+        }
         let mut work: Vec<usize> = preds[*head].iter().copied().filter(|p| rank[*p] >= rank[*head]).collect();
         if !work.is_empty() {
             out[*head].insert(*head);
@@ -433,6 +446,7 @@ pub fn loops(f: &Function) -> Vec<HashSet<usize>> {
         while let Some(b) = work.pop() {
             // Blocks before the head are on another way into the loop.
             if rank[b] > rank[*head] && out[b].insert(*head) {
+                count += 1;
                 work.extend(&preds[b]);
             }
         }
