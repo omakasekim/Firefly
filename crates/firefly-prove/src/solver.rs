@@ -33,7 +33,7 @@ impl Default for Solver {
 impl Solver {
     pub fn z3(program: &str) -> Solver {
         let args = ["-in", "-smt2", "-t:{ms}", "-T:{s}", "-memory:{mb}"];
-        Solver { program: program.into(), args: args.map(Into::into).into(), timeout_ms: 5000, memory_mb: 2048 }
+        Solver { program: program.into(), args: args.map(Into::into).into(), timeout_ms: 5000, memory_mb: 2000 }
     }
 
     pub fn cvc5(program: &str) -> Solver {

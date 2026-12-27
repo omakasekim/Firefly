@@ -11,6 +11,8 @@ use std::fmt::Write;
 
 use firefly_ir::{BinOp, CmpOp, UnOp, Width, eval, mask};
 
+use crate::range::Set;
+
 pub type T = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +34,17 @@ pub enum Node {
     /// A memory, an address, a byte.
     Store(T, T, T),
 }
+
+fn joined(op: BinOp, a: &Set, b: &Set) -> Set {
+    match op {
+        BinOp::And => a.and(b),
+        BinOp::Or => a.or(b),
+        _ => a.xor(b),
+    }
+}
+
+/// So many variables are replaced in one question.
+const SOLVED: usize = 64;
 
 /// The width that stands for a memory.
 pub const MEM: Width = 0;
@@ -200,6 +213,175 @@ impl Terms {
         r
     }
 
+    /// `a < b`, of terms that are not both numbers. A number stands on the right, and what only depends on fewer bits
+    /// is a comparison of those.
+    fn less(&mut self, op: CmpOp, a: T, b: T) -> T {
+        let w = self.width(a);
+        let most = if op == CmpOp::Slt { mask(w) >> 1 } else { mask(w) };
+        if let Some(c) = self.as_int(a) {
+            // c < b is not b < c + 1.
+            if c == most {
+                return self.bool(false);
+            }
+            let next = self.int(w, c.wrapping_add(1));
+            let l = self.less(op, b, next);
+            return self.not(l);
+        }
+        if let Some(c) = self.as_int(b)
+            && let Some((x, s)) = self.compared(op, a, c)
+            && let Some(t) = self.within(x, &s)
+        {
+            return t;
+        }
+        match (self.node(a), self.node(b)) {
+            (Node::Zext(_, x), Node::Zext(_, y)) if self.width(x) == self.width(y) && self.width(x) < w => {
+                return self.cmp(CmpOp::Ult, x, y);
+            }
+            (Node::Sext(_, x), Node::Sext(_, y)) if self.width(x) == self.width(y) => return self.cmp(op, x, y),
+            _ => {}
+        }
+        self.push(Node::Cmp(op, a, b), 1, self.either(&[a, b]))
+    }
+
+    /// The values of a term for which the comparison `a op c` holds. The term is `a` without what is added to it and
+    /// without the zeros in front of it.
+    fn compared(&self, op: CmpOp, a: T, c: u128) -> Option<(T, Set)> {
+        let w = self.width(a);
+        let least = if op == CmpOp::Slt { 1 << (w - 1) } else { 0 };
+        let set = match op {
+            CmpOp::Eq => Set::between(w, c, c),
+            CmpOp::Ult | CmpOp::Slt if c == least => Set::none(w),
+            CmpOp::Ult | CmpOp::Slt => Set::between(w, least, c.wrapping_sub(1)),
+            _ => return None,
+        };
+        let (mut x, mut set) = (a, set);
+        loop {
+            let (y, added) = self.split(x);
+            (x, set) = (y?, set.minus(added));
+            match self.node(x) {
+                Node::Zext(_, y) => (x, set) = (y, set.narrow(self.width(y))),
+                _ => return Some((x, set)),
+            }
+        }
+    }
+
+    /// The same for a condition that is made of comparisons of one term with numbers.
+    fn range(&self, t: T, deep: u8) -> Option<(T, Set)> {
+        match self.node(t) {
+            Node::Un(UnOp::Not, p) => self.range(p, deep).map(|(x, s)| (x, s.not())),
+            Node::Cmp(op, a, b) if self.width(a) != MEM => self.compared(op, a, self.as_int(b)?),
+            Node::Extract(h, l, a) if h == l && h + 1 == self.width(a) => self.compared(CmpOp::Slt, a, 0),
+            Node::Bin(op @ (BinOp::And | BinOp::Or | BinOp::Xor), p, q) if deep > 0 && self.width(t) == 1 => {
+                let ((x, p), (y, q)) = (self.range(p, deep - 1)?, self.range(q, deep - 1)?);
+                (x == y).then(|| (x, joined(op, &p, &q)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the value of a term is in a set, if that is one range on the circle of all numbers. The same set gives
+    /// the same term: of all ways to write it, the one that adds least to `x`.
+    fn within(&mut self, x: T, set: &Set) -> Option<T> {
+        if set.is_empty() || set.is_all() {
+            return Some(self.bool(set.is_all()));
+        }
+        let w = self.width(x);
+        let (m, half) = (mask(w), 1u128 << (w - 1));
+        let (lo, hi) = set.arc()?;
+        let (after, before) = (hi.wrapping_add(1) & m, lo.wrapping_sub(1) & m);
+        if lo == hi || after == before {
+            let k = self.int(w, if lo == hi { lo } else { after });
+            let e = self.eq(x, k);
+            return Some(if lo == hi { e } else { self.not(e) });
+        }
+        if lo == half && after == 0 || lo == 0 && after == half {
+            let sign = self.extract(w - 1, w - 1, x);
+            return Some(if lo == half { sign } else { self.not(sign) });
+        }
+        let shapes = [(false, 0, lo, after), (true, 0, after, lo), (false, half, lo, after), (true, half, after, lo)];
+        // Between two that are equally far the number decides, so that a set and its complement agree.
+        let far = |s: &(bool, u128, u128, u128)| {
+            let o = s.2.wrapping_sub(s.1) & m;
+            (o.min(o.wrapping_neg() & m), o, s.1)
+        };
+        let (no, least, first, end) = shapes.into_iter().min_by_key(far)?;
+        let moved = first.wrapping_sub(least);
+        let y = self.add_int(x, moved.wrapping_neg());
+        let end = end.wrapping_sub(moved) & m;
+        // Half of all numbers are told apart by one bit.
+        let (no, node) = match least {
+            0 if end == half => (!no, Node::Extract(w - 1, w - 1, y)),
+            0 => (no, Node::Cmp(CmpOp::Ult, y, self.int(w, end))),
+            _ if end == 0 => (no, Node::Extract(w - 1, w - 1, y)),
+            _ => (no, Node::Cmp(CmpOp::Slt, y, self.int(w, end))),
+        };
+        let t = self.push(node, 1, self.tainted(y));
+        Some(if no { self.not(t) } else { t })
+    }
+
+    /// Whether two bits are the overflow and the sign of one subtraction `a - b`. They differ exactly if `a < b`, and
+    /// this is what is returned.
+    fn signs(&mut self, p: T, q: T) -> Option<T> {
+        for (o, s) in [(p, q), (q, p)] {
+            let (Node::Extract(h, l, both), Node::Extract(i, k, d)) = (self.node(o), self.node(s)) else { return None };
+            let w = self.width(d);
+            if (h, l, i, k) != (w - 1, w - 1, w - 1, w - 1) || self.width(both) != w {
+                continue;
+            }
+            // The operands have different signs, and the sign of the first is not that of the result.
+            let Node::Bin(BinOp::And, x, y) = self.node(both) else { continue };
+            for (x, y) in [(x, y), (y, x)] {
+                let (Node::Bin(BinOp::Xor, a, b), Node::Bin(BinOp::Xor, e, f)) = (self.node(x), self.node(y)) else {
+                    continue;
+                };
+                for (a, b) in [(a, b), (b, a)] {
+                    if ((e, f) == (a, d) || (e, f) == (d, a)) && self.bin(BinOp::Sub, a, b) == d {
+                        return Some(self.cmp(CmpOp::Slt, a, b));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Two conditions on the same terms as one comparison.
+    fn condition(&mut self, op: BinOp, p: T, q: T) -> Option<T> {
+        if let (Some((x, a)), Some((y, b))) = (self.range(p, 3), self.range(q, 3))
+            && x == y
+            && let Some(t) = self.within(x, &joined(op, &a, &b))
+        {
+            return Some(t);
+        }
+        if op == BinOp::Xor { self.signs(p, q) } else { self.joined(op, p, q) }
+    }
+
+    /// Joins an equation and an order of the same two terms: `a == b | a < b` is `a <= b`, and `a != b & a <= b` is
+    /// `a < b`.
+    fn joined(&mut self, op: BinOp, p: T, q: T) -> Option<T> {
+        for (e, o) in [(p, q), (q, p)] {
+            let e = match (op, self.node(e)) {
+                (BinOp::Or, _) => e,
+                (BinOp::And, Node::Un(UnOp::Not, e)) => e,
+                _ => continue,
+            };
+            let Node::Cmp(CmpOp::Eq, x, y) = self.node(e) else { continue };
+            for (a, b) in [(x, y), (y, x)] {
+                for less in [CmpOp::Slt, CmpOp::Ult] {
+                    let below = self.cmp(less, a, b);
+                    let above = self.cmp(less, b, a);
+                    let not_above = self.not(above);
+                    if op == BinOp::Or && o == below {
+                        return Some(not_above);
+                    }
+                    if op == BinOp::And && o == not_above {
+                        return Some(below);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn eq(&mut self, a: T, b: T) -> T {
         self.cmp(CmpOp::Eq, a, b)
     }
@@ -340,6 +522,11 @@ impl Terms {
                 }
             }
             And | Or | Xor => {
+                if w == 1
+                    && let Some(t) = self.condition(op, a, b)
+                {
+                    return t;
+                }
                 let (na, nb) = (self.node(a), self.node(b));
                 if na == Node::Un(UnOp::Not, b) || nb == Node::Un(UnOp::Not, a) {
                     return self.int(w, if op == And { 0 } else { ones });
@@ -492,7 +679,12 @@ impl Terms {
             return self.bool(op == Eq);
         }
         if op != Eq {
-            return self.push(Node::Cmp(op, a, b), 1, self.either(&[a, b]));
+            return self.less(op, a, b);
+        }
+        if w == 1
+            && let Some(t) = self.condition(BinOp::Xor, a, b)
+        {
+            return self.not(t);
         }
         let (a, b) = if self.as_int(a).is_some() || (self.as_int(b).is_none() && a > b) { (b, a) } else { (a, b) };
         if let Some(c) = self.as_int(b) {
@@ -535,6 +727,14 @@ impl Terms {
             {
                 let (x, y) = (self.eq(x, u), self.eq(y, v));
                 return self.ite(p, x, y);
+            }
+            match (self.node(a), self.node(b)) {
+                (Node::Zext(_, x), Node::Zext(_, y)) | (Node::Sext(_, x), Node::Sext(_, y))
+                    if self.width(x) == self.width(y) =>
+                {
+                    return self.eq(x, y);
+                }
+                _ => {}
             }
             let ((x, c), (y, d)) = (self.split(a), self.split(b));
             if x == y {
@@ -658,6 +858,14 @@ impl Terms {
             Node::Un(UnOp::Not, x) => {
                 let x = self.extract(hi, lo, x);
                 return self.not(x);
+            }
+            // The sign of a sum with a number says in which range the other part is.
+            Node::Bin(BinOp::Add, _, y) if lo == w - 1 && self.as_int(y).is_some() => {
+                if let Some((x, s)) = self.compared(CmpOp::Slt, a, 0)
+                    && let Some(t) = self.within(x, &s)
+                {
+                    return t;
+                }
             }
             _ => {}
         }
@@ -818,6 +1026,36 @@ impl Terms {
     pub fn children_of(&self, t: T) -> Vec<T> {
         let (c, n) = self.children(t);
         c[..n].to_vec()
+    }
+
+    /// Puts `t` in the place of a variable `x` wherever one of the first `given` roots, which are conditions, says that
+    /// `x` is `t`, and `x` is not a part of `t`. Such a condition only gives `x` its value, so the conditions and the
+    /// other roots can have the same values together as before. Returns whether there was one.
+    pub fn solve(&mut self, roots: &mut [T], given: usize) -> bool {
+        let mut any = false;
+        for _ in 0..SOLVED {
+            let found = roots[..given].iter().find_map(|g| {
+                let ways = match self.node(*g) {
+                    Node::Cmp(CmpOp::Eq, a, b) => [(a, b), (b, a)],
+                    _ => return None,
+                };
+                let var = |(x, t): &(T, T)| {
+                    matches!(self.node(*x), Node::Var(..)) && *x != self.sp && !self.reachable(&[*t]).contains(x)
+                };
+                ways.into_iter().find(var)
+            });
+            let Some((x, by)) = found else { return any };
+            any = true;
+            let mut new: HashMap<T, T> = HashMap::new();
+            for t in self.reachable(roots) {
+                let r = if t == x { by } else { self.replace_children(t, &new) };
+                new.insert(t, r);
+            }
+            for r in roots.iter_mut() {
+                *r = new[r];
+            }
+        }
+        any
     }
 
     /// The same operator on other operands.

@@ -17,6 +17,7 @@ pub mod guess;
 pub mod kernel;
 pub mod mba;
 pub mod proof;
+pub mod range;
 pub mod search;
 pub mod solver;
 pub mod term;

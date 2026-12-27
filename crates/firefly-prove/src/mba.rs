@@ -23,6 +23,8 @@ const MONOMIALS: usize = 256;
 const DEGREE: usize = 8;
 /// So many nodes are brought into normal form for one question.
 const STEPS: usize = 60_000;
+/// So many layers of sums inside of bitwise operations are cut or extended at once.
+const NESTED: usize = 150;
 
 /// A conjunction of atoms (sorted, none twice) and a mask.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -89,6 +91,8 @@ pub struct Normal {
     steps: usize,
     /// Questions inside of questions.
     depth: u8,
+    /// How deep small terms are unfolded just now.
+    nested: usize,
 }
 
 /// Two terms that the normal form found to be equal: what was there, and what took its place.
@@ -259,8 +263,18 @@ impl Normal {
                 if let Some(q) = self.quotient(t, x, lo, w) {
                     return Some(q);
                 }
-                let a = self.bits(t, kids[&a])?;
-                self.moved(t, &a, w, &|t, a| t.extract(hi, lo, a), &|m| m >> lo & mask(w))?
+                let whole = kids[&a];
+                match self.bits(t, whole) {
+                    Some(a) => self.moved(t, &a, w, &|t, a| t.extract(hi, lo, a), &|m| m >> lo & mask(w))?,
+                    // Of a sum the bits above the slice do not matter, so they are cut off first.
+                    None if hi + 1 < t.width(whole) => {
+                        let low = self.cut(t, whole, hi)?;
+                        let y = t.extract(hi, lo, low);
+                        let y = self.known(t, y)?;
+                        self.poly(t, y)
+                    }
+                    None => return None,
+                }
             }
             Node::Zext(_, a) => {
                 if let Some(p) = self.remainder(t, kids[&a], w) {
@@ -285,7 +299,6 @@ impl Normal {
         (p.terms.len() <= MONOMIALS).then(|| self.tidy(t, p))
     }
 
-    /// The normal form of a small term that was just made from terms in normal form.
     /// The quotient of a term and a constant, in `w` bits.
     fn divided(&mut self, t: &mut Terms, x: T, d: u128, w: Width) -> Option<Poly> {
         if d < 2 || d.is_power_of_two() {
@@ -432,16 +445,27 @@ impl Normal {
         None
     }
 
+    /// The normal form of a small term that was just made from terms in normal form.
     fn known(&mut self, t: &mut Terms, x: T) -> Option<T> {
         if let Some(c) = self.canon.get(&x) {
             return Some(*c);
         }
+        if self.nested >= NESTED {
+            return None;
+        }
+        self.nested += 1;
+        let r = self.unfold(t, x);
+        self.nested -= 1;
+        r
+    }
+
+    fn unfold(&mut self, t: &mut Terms, x: T) -> Option<T> {
         let kids = t.children_of(x);
         if kids.iter().any(|k| self.canon.get(k) != Some(k)) {
             return None;
         }
         let same: HashMap<T, T> = kids.iter().map(|k| (*k, *k)).collect();
-        // One level only: the operator is an extension, a slice or a shift, so this ends.
+        // The operator is an extension, a slice or a shift, and below it there is one level less each time.
         let r = match t.node(x) {
             Node::Zext(..) | Node::Sext(..) | Node::Extract(..) => match self.arithmetic(t, x, &same) {
                 Some(p) => self.build(t, p),
@@ -944,6 +968,11 @@ mod tests {
             ("zx64((rax * (rax + 1))[0:0])", "0"),
             ("zx64((rax ^ rcx)[31:0])", "(rax & 0xffffffff) ^ zx64(rcx[31:0])"),
             ("cat(rax[63:32], rax[31:0])", "rax"),
+            ("zx64((rax + rcx)[15:8])", "zx64((rax[31:0] + rcx[31:0])[15:8])"),
+            (
+                "zx64((((rax & rcx) + rdx) ^ rcx)[23:16])",
+                "zx64((((rax[31:0] & rcx[31:0]) + rdx[31:0]) ^ rcx[31:0])[23:16])",
+            ),
         ] {
             assert!(fixture(64).same(a, b, 64), "{a} = {b}");
         }
@@ -953,6 +982,7 @@ mod tests {
             ("rax", "rax & 0x7fffffffffffffff"),
             ("zx64(rax[31:0] + rcx[31:0])", "rax + rcx"),
             ("rax * 0x8000000000000000", "rax * 0x4000000000000000"),
+            ("zx64((rax + rcx)[15:8])", "zx64(rax[15:8] + rcx[15:8])"),
         ] {
             assert!(!fixture(64).same(a, b, 64), "{a} is not {b}");
         }
@@ -988,6 +1018,34 @@ mod tests {
             ),
         ] {
             assert!(!fixture(64).same(a, b, 64), "{a} is not {b}");
+        }
+    }
+
+    /// Sums inside of bitwise operations, one in the other. No depth of them may exhaust the stack.
+    #[test]
+    fn deep_layers() {
+        for layers in [10, 100, 3000] {
+            let mut f = fixture(64);
+            let (y, z) = (f.v[1], f.v[2]);
+            let make = |t: &mut Terms, x: T, swap: bool| {
+                (0..layers).fold(x, |x, k| {
+                    let (a, b) = if swap { (y, x) } else { (x, y) };
+                    let sum = t.bin(BinOp::Add, a, b);
+                    let k = t.int(64, k * 2 + 1);
+                    let both = t.bin(BinOp::And, sum, z);
+                    let one = t.bin(BinOp::Or, sum, z);
+                    let x = t.bin(BinOp::Add, both, one);
+                    t.bin(BinOp::Xor, x, k)
+                })
+            };
+            let x = f.v[0];
+            let (a, b) = (make(&mut f.t, x, false), make(&mut f.t, x, true));
+            let (a, b) = (f.t.extract(31, 0, a), f.t.extract(31, 0, b));
+            let (c, d) = (f.t.extract(15, 8, a), f.t.extract(15, 8, b));
+            assert!(f.n.equal(&mut f.t, a, b) && f.n.equal(&mut f.t, c, d));
+            let form = f.n.form(&mut f.t, c);
+            let got = f.t.eval(&[c, form], &|v| u128::from(v) * 0x1234_5678_9abc_def1, &|_, _| 0);
+            assert_eq!(got[0], got[1]);
         }
     }
 

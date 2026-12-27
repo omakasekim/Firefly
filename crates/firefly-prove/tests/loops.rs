@@ -50,6 +50,52 @@ fn a_pointer_instead_of_an_index() {
     refused(&a, &b.replace("r8 + 4", "r8 + 8"));
 }
 
+/// The original reads a key once, the other side in every round. That this address is not in the frame is known only from
+/// what the original did before the loop.
+#[test]
+fn a_load_that_moved_into_the_loop() {
+    let a = r(
+        "bb0:\n mem64[rsp - 16] = rdx\n t0:64 = mem64[rsi + 8]\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[7:0]) goto bb2 else bb3\nbb2:\n rax = rax * 3 + t0:64\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = rax ^ mem64[rsp - 16]\n RET",
+    );
+    let moved = |s: &str| s.replace(" t0:64 = mem64[rsi + 8]\n", "").replace("+ t0:64", "+ mem64[rsi + 8]");
+    let b = moved(&a);
+    let far = |a: &str, b: &str| {
+        let Verdict::Proven { certificate, .. } = proven(a, b).verdict else { unreachable!() };
+        assert!(certificate.proof.cuts.iter().any(|c| !c.relation.far.is_empty()));
+    };
+    far(&a, &b);
+    refuted(&a, &b.replace("rsi + 8", "rsi + 9"));
+    // The same from an inner loop, through the relation of the outer one.
+    let a = r(
+        "bb0:\n mem64[rsp - 16] = rdx\n t0:64 = mem64[rsi + 8]\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[3:0]) goto bb2 else bb6\nbb2:\n r8 = 0\n goto bb3\nbb3:\n if r8 <u rcx goto bb4 else bb5\nbb4:\n rax = rax * 3 + t0:64\n r8 = r8 + 1\n goto bb3\nbb5:\n rcx = rcx + 1\n goto bb1\nbb6:\n rax = rax ^ mem64[rsp - 16]\n RET",
+    );
+    far(&a, &moved(&a));
+}
+
+/// The candidate reads through a pointer that the original never uses. It may point into the frame, where the candidate
+/// itself has changed what stands there.
+#[test]
+fn a_pointer_that_the_original_does_not_use() {
+    let a = r(
+        "bb0:\n mem64[rsp - 16] = rdx\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[7:0]) goto bb2 else bb3\nbb2:\n rax = rax * 3 + rcx\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = rax ^ mem64[rsp - 16]\n RET",
+    );
+    let b = a
+        .replace(" mem64[rsp - 16] = rdx\n", " t0:64 = mem64[r8]\n mem64[rsp - 16] = rdx\n")
+        .replace("* 3 + rcx", "* 3 + rcx + mem64[r8] - t0:64");
+    refused(&a, &b);
+    refused_with(&a, &b, &Options { runs: 0, ..options() });
+    // The original reads there too, but only after the loop and not on every way: when the candidate needs it, nothing is
+    // known yet.
+    let late = |s: &str| {
+        s.replace(
+            "rax = rax ^ mem64[rsp - 16]",
+            "rax = rax ^ mem64[rsp - 16]\n if rdi[7:0] == 9 goto bb4 else bb5\nbb4:\n trap 3\nbb5:\n t1:64 = mem64[r8]",
+        )
+    };
+    proven(&late(&a), &late(&a));
+    refused(&late(&a), &late(&b));
+}
+
 const FLAT: &str = "bb0:\n t0:32 = 7\n goto bb1\nbb1:\n switch zx64(t0:32) { 7: bb2, 13: bb3, 21: bb4, 99: bb5, else: bb6 }\nbb2:\n rax = 0\n rcx = 0\n t0:32 = 13\n goto bb1\nbb3:\n t0:32 = ite(rcx <u rdi, 21:32, 99:32)\n goto bb1\nbb4:\n rax = rax + mem64[rsi + rcx * 8]\n rcx = rcx + 1\n t0:32 = t0:32 ^ 24\n goto bb1\nbb5:\n RET\nbb6:\n trap 3";
 const PLAIN: &str = "bb0:\n rax = 0\n rcx = 0\n goto bb1\nbb1:\n if rcx <u rdi goto bb2 else bb3\nbb2:\n rax = rax + mem64[rsi + rcx * 8]\n rcx = rcx + 1\n goto bb1\nbb3:\n RET";
 

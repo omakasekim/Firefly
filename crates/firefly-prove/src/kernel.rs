@@ -6,11 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, Width};
+use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, UnOp, Width};
 
 use crate::bounded::Bound;
 use crate::mba::{Merge, Normal};
-use crate::proof::{Def, Edge, How, Item, Memory, Proof, Relation, STACK, Side, Site, Value};
+use crate::proof::{Def, Edge, How, Item, Memory, Op, Proof, Relation, STACK, Side, Site, Value};
 use crate::term::{MEM, Node, T, Terms};
 
 /// Why there are no questions.
@@ -53,6 +53,8 @@ pub enum Tag {
     /// Definition number so of the relation at the target.
     Def(usize),
     Fact(usize),
+    /// Entry number so of [`Relation::far`] at the target.
+    Far(usize),
     /// Bytes on the stack that a callee could take as arguments; the number of the call in [`Proof::calls`].
     StackArg(usize),
 }
@@ -62,7 +64,7 @@ pub struct Goal {
     pub tag: Tag,
     pub what: String,
     pub term: T,
-    /// For memory: the address that the goal is about.
+    /// The address that the goal is about, if it is about one.
     pub at: Option<T>,
 }
 
@@ -78,6 +80,8 @@ pub enum Meet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum To {
     Cut(usize),
+    /// The addresses that are not in the frame, at this cut.
+    Far(usize),
     Call(usize),
     Ret,
     Trap(u8),
@@ -156,13 +160,16 @@ pub struct Kernel<'a> {
     /// stack pointer.
     pub assumed: Vec<T>,
     /// The same for the candidate. It is not assumed: a candidate could make its own access impossible, and with
-    /// it the whole path. It has to follow from what is assumed of the original.
-    pub owed: Vec<T>,
+    /// it the whole path. It has to follow from what is assumed of the original. With the address, if it is about the
+    /// frame.
+    pub owed: Vec<(T, Option<T>)>,
     /// The memory at the entry, if this is the segment from the entry.
     pub entry_mem: Option<T>,
     /// The registers at the entry.
     pub inputs: Vec<(Loc, T)>,
     unknown_slots: HashMap<(Side, i64), T>,
+    /// How terms are called at the cut where the segment begins, see [`Kernel::value_of`].
+    names: HashMap<T, Value>,
     havoc: HashMap<(Side, Site), T>,
     bases: [T; 2],
     written: [BTreeSet<i64>; 2],
@@ -177,6 +184,8 @@ pub struct Kernel<'a> {
 }
 
 const WINDOW: i64 = STACK as i64;
+/// So many parts has a term at most that [`Kernel::value_of`] tells.
+const LONGEST: usize = 40;
 
 fn in_frame(off: i64) -> bool {
     (-WINDOW..0).contains(&off)
@@ -385,6 +394,9 @@ fn check_relation(r: &Relation) -> Result<(), Refusal> {
             return bad(format!("{} is defined twice", d.item));
         }
     }
+    if !r.far.iter().all(|v| v.width() == Some(64) && known(v, &seen)) {
+        return bad("an address is not well formed".into());
+    }
     for f in &r.facts {
         if f.1.width().is_none() || f.1.width() != f.2.width() || !known(&f.1, &seen) || !known(&f.2, &seen) {
             return bad("a fact is not well formed".into());
@@ -412,6 +424,7 @@ impl<'a> Kernel<'a> {
             entry_mem: None,
             inputs: vec![],
             unknown_slots: HashMap::new(),
+            names: HashMap::new(),
             havoc: HashMap::new(),
             bases,
             written,
@@ -492,6 +505,7 @@ impl<'a> Kernel<'a> {
                 None => self.unknown(d, r, &known),
             };
             known.insert((d.side, d.item), v);
+            self.learn(v, Value::Item(d.side, d.item));
             let st = &mut states[i(d.side)];
             match d.item {
                 Item::Loc(l) => {
@@ -520,7 +534,62 @@ impl<'a> Kernel<'a> {
             })
             .collect::<Vec<T>>();
         given.extend(facts);
+        for v in &r.far {
+            let a = self.value(v, &known);
+            given.push(self.not_in_frame(a));
+        }
         (states, given)
+    }
+
+    /// Remembers what a term is called, and with it the unknowns that it was made of.
+    fn learn(&mut self, t: T, v: Value) {
+        let part = |h: u8, l: u8| Value::Extract(h, l, Box::new(v.clone()));
+        let w = self.t.width(t);
+        let (a, b) = match self.t.node(t) {
+            Node::Zext(_, x) | Node::Sext(_, x) => (Some((x, part(self.t.width(x) - 1, 0))), None),
+            Node::Concat(x, y) => {
+                let low = self.t.width(y);
+                (Some((x, part(w - 1, low))), Some((y, part(low - 1, 0))))
+            }
+            _ => (None, None),
+        };
+        for (x, v) in a.into_iter().chain(b) {
+            self.learn(x, v);
+        }
+        self.names.entry(t).or_insert(v);
+    }
+
+    /// A term over the items of the cut where the segment begins. This is only a hint for the search.
+    pub fn value_of(&self, t: T) -> Option<Value> {
+        self.named(t, &mut 0)
+    }
+
+    fn named(&self, t: T, size: &mut usize) -> Option<Value> {
+        *size += 1;
+        if *size > LONGEST {
+            return None;
+        }
+        if let Some(v) = self.names.get(&t) {
+            return Some(v.clone());
+        }
+        if t == self.t.sp() {
+            return Some(Value::Sp(0));
+        }
+        let w = self.t.width(t);
+        let mut of = |x: T| Some(Box::new(self.named(x, size)?));
+        Some(match self.t.node(t) {
+            Node::Const(w, c) => Value::Const(w, c),
+            Node::Un(op, a) => {
+                let ones = Box::new(Value::Const(w, firefly_ir::mask(w)));
+                Value::Bin(if op == UnOp::Not { Op::Xor } else { Op::Mul }, of(a)?, ones)
+            }
+            Node::Bin(op, a, b) => Value::Bin(Op::of(op)?, of(a)?, of(b)?),
+            Node::Zext(w, a) => Value::Zext(w, of(a)?),
+            Node::Sext(w, a) => Value::Sext(w, of(a)?),
+            Node::Extract(h, l, a) => Value::Extract(h, l, of(a)?),
+            Node::Concat(a, b) => Value::Concat(of(a)?, of(b)?),
+            _ => return None,
+        })
     }
 
     /// Writes bytes of the frame, whatever the memory model.
@@ -623,6 +692,10 @@ impl<'a> Kernel<'a> {
                 let a = self.value(a, known);
                 self.t.extract(*h, *l, a)
             }
+            Value::Concat(a, b) => {
+                let (a, b) = (self.value(a, known), self.value(b, known));
+                self.t.concat(a, b)
+            }
         }
     }
 
@@ -676,23 +749,28 @@ impl<'a> Kernel<'a> {
         }
     }
 
+    /// The byte at an address is not one of the frame.
+    fn not_in_frame(&mut self, a: T) -> T {
+        let sp = self.t.sp();
+        let d = self.t.bin(BinOp::Sub, a, sp);
+        let d = self.t.add_int(d, STACK.into());
+        let size = self.t.int(64, STACK.into());
+        self.t.cmp(CmpOp::Ule, size, d)
+    }
+
     /// The assumption about the frame, for an access of `n` bytes at an address that was not computed from the
     /// stack pointer.
     fn outside(&mut self, side: Side, a: T, n: u8, guard: T) {
         self.private |= side == Side::Original;
-        let sp = self.t.sp();
-        let size = self.t.int(64, STACK.into());
         for k in [0, n - 1] {
             let a = self.t.add_int(a, k.into());
-            let d = self.t.bin(BinOp::Sub, a, sp);
-            let d = self.t.add_int(d, STACK.into());
-            let out = self.t.cmp(CmpOp::Ule, size, d);
+            let out = self.not_in_frame(a);
             let not = self.t.not(guard);
             let fact = self.t.or(not, out);
             if !self.t.is_true(fact) {
                 match side {
                     Side::Original => self.assumed.push(fact),
-                    Side::Candidate => self.owed.push(fact),
+                    Side::Candidate => self.owed.push((fact, Some(a))),
                 }
             }
         }
@@ -761,11 +839,7 @@ impl<'a> Kernel<'a> {
             let ends = [c.addr, c.addr.wrapping_add(c.bytes.len() as u64 - 1)];
             for e in ends {
                 let e = self.t.int(64, e.into());
-                let sp = self.t.sp();
-                let d = self.t.bin(BinOp::Sub, e, sp);
-                let d = self.t.add_int(d, STACK.into());
-                let size = self.t.int(64, STACK.into());
-                let out = self.t.cmp(CmpOp::Ule, size, d);
+                let out = self.not_in_frame(e);
                 self.assumed.push(out);
             }
         }
@@ -851,7 +925,7 @@ impl<'a> Kernel<'a> {
             if !self.t.is_true(fact) {
                 match side {
                     Side::Original => self.assumed.push(fact),
-                    Side::Candidate => self.owed.push(fact),
+                    Side::Candidate => self.owed.push((fact, None)),
                 }
             }
         }
@@ -907,7 +981,18 @@ impl<'a> Kernel<'a> {
         Ok(())
     }
 
+    /// The order in which ways are joined. A run comes on one of them, so every order means the same. Terms are
+    /// shared by both sides, so if the sides have the same guards, they get the same joined state, whatever the order
+    /// of their blocks.
+    fn first(&self, guard: T) -> (T, bool) {
+        match self.t.node(guard) {
+            Node::Un(UnOp::Not, g) => (g, true),
+            _ => (guard, false),
+        }
+    }
+
     fn merge(&mut self, side: Side, mut ways: Vec<(T, State)>) -> Option<(T, State)> {
+        ways.sort_by_key(|(g, _)| self.first(*g));
         let (mut guard, mut st) = ways.pop()?;
         while let Some((g, s)) = ways.pop() {
             for (l, v) in &s.locs {
@@ -1111,6 +1196,7 @@ impl<'a> Kernel<'a> {
             }
         }
         let mut target = None;
+        rets.sort_by_key(|(g, ..)| self.first(*g));
         for (g, v, _) in rets.iter().rev() {
             target = Some(match target {
                 None => *v,
@@ -1407,6 +1493,14 @@ impl<'a> Kernel<'a> {
             }
         }
         self.same_memory(&mut goals, "memory at a cut", st.map(|s| s.mem), |t, at| Self::one_of(t, at, &open));
+        // These come last, because they are a question of their own.
+        for (n, v) in r.far.iter().enumerate() {
+            let a = self.value(v, &known);
+            let term = self.not_in_frame(a);
+            if !self.t.is_true(term) {
+                goals.push(Goal { tag: Tag::Far(n), what: format!("{v} is not in the frame"), term, at: Some(a) });
+            }
+        }
         Ok((goals, values))
     }
 
@@ -1427,7 +1521,7 @@ impl<'a> Kernel<'a> {
                         Some(v) => todo.push(v),
                     }
                 }
-                Value::Bin(_, a, b) => todo.extend([a.as_ref(), b.as_ref()]),
+                Value::Bin(_, a, b) | Value::Concat(a, b) => todo.extend([a.as_ref(), b.as_ref()]),
                 Value::Zext(_, a) | Value::Sext(_, a) | Value::Extract(_, _, a) => todo.push(a),
             }
         }
@@ -1472,7 +1566,7 @@ impl<'a> Kernel<'a> {
                 match (&x.stop, &y.stop) {
                     (Stop::Cut(n), Stop::Cut(m)) if self.cut_at([*n, *m]).is_some() => {
                         let to = self.cut_at([*n, *m]).unwrap_or(0);
-                        out.push(self.cut_obligation(to, given, st)?);
+                        self.cut_obligations(to, given, st, &mut out)?;
                     }
                     (Stop::Call(n, a), Stop::Call(m, b))
                         if let Some(c) = proof.calls.iter().position(|c| c.0 == [*n, *m]) =>
@@ -1545,13 +1639,13 @@ impl<'a> Kernel<'a> {
             out.push(self.nowhere(what, vec![x.guard, others], ways));
         }
         let mut goals: Vec<Goal> = vec![];
-        for term in std::mem::take(&mut self.owed) {
-            if !self.assumed.contains(&term) && !goals.iter().any(|g| g.term == term) {
+        for (term, at) in std::mem::take(&mut self.owed) {
+            if !self.assumed.contains(&term) && !facts.contains(&term) && !goals.iter().any(|g| g.term == term) {
                 goals.push(Goal {
                     tag: Tag::Must,
                     what: "that the candidate reads and writes outside of its frame and of constant memory".into(),
                     term,
-                    at: None,
+                    at,
                 });
             }
         }
@@ -1575,11 +1669,25 @@ impl<'a> Kernel<'a> {
         Obligation { to: To::Nowhere, what, given, assume: false, goals, values: vec![], ways }
     }
 
-    fn cut_obligation(&mut self, to: usize, given: Vec<T>, st: [&State; 2]) -> Result<Obligation, Refusal> {
-        let (goals, values) = self.cut_goals(to, st)?;
+    fn cut_obligations(
+        &mut self,
+        to: usize,
+        given: Vec<T>,
+        st: [&State; 2],
+        out: &mut Vec<Obligation>,
+    ) -> Result<(), Refusal> {
+        let (mut goals, values) = self.cut_goals(to, st)?;
         let at = self.proof.cuts[to].at;
-        let what = format!("the relation at nodes {} and {}", at[0], at[1]);
-        Ok(Obligation { to: To::Cut(to), what, given, assume: false, goals, values, ways: vec![] })
+        let of = |what: &str| format!("{what} at nodes {} and {}", at[0], at[1]);
+        let far = goals.iter().position(|g| matches!(g.tag, Tag::Far(_))).map(|n| goals.split_off(n));
+        let (what, given_too) = (of("the relation"), given.clone());
+        out.push(Obligation { to: To::Cut(to), what, given, assume: false, goals, values, ways: vec![] });
+        // What the original has used on the way is not in the frame.
+        if let Some(goals) = far {
+            let (to, what, given) = (To::Far(to), of("the addresses outside of the frame"), given_too);
+            out.push(Obligation { to, what, given, assume: true, goals, values: vec![], ways: vec![] });
+        }
+        Ok(())
     }
 
     fn after_call(
@@ -1603,7 +1711,7 @@ impl<'a> Kernel<'a> {
                 match (n, m) {
                     (Some(n), Some(m)) if self.cut_at([*n, *m]).is_some() => {
                         let to = self.cut_at([*n, *m]).unwrap_or(0);
-                        out.push(self.cut_obligation(to, given, [st, su])?);
+                        self.cut_obligations(to, given, [st, su], out)?;
                     }
                     _ => {
                         let meet = match (n, m) {
@@ -1639,7 +1747,9 @@ impl<'a> Kernel<'a> {
         let all = roots.len();
         roots.extend(extra.also);
         let mut merges = vec![];
+        let mut solved = false;
         if how.normal {
+            solved = self.t.solve(&mut roots, given);
             let mut form = std::mem::take(&mut self.normal);
             (roots, merges) = form.shrink(&mut self.t, &roots);
             self.normal = form;
@@ -1654,11 +1764,24 @@ impl<'a> Kernel<'a> {
             let _ = write!(s, " (= {} #b0)", self.t.smt_ref(*g));
         }
         s.push_str("))\n(check-sat)\n");
-        Asked { text: s, also: roots.split_off(all), merges }
+        Asked { text: s, also: roots.split_off(all), solved, merges }
     }
 
     pub fn relation(&self, cut: usize) -> &Relation {
         &self.proof.cuts[cut].relation
+    }
+
+    /// Whether a value is no address in the frame or near it. Nothing if it is the stack pointer.
+    pub fn far(&mut self, x: T) -> Option<T> {
+        if x == self.t.sp() {
+            return None;
+        }
+        let sp = self.t.sp();
+        let end = self.t.add_int(sp, u128::from(STACK));
+        let from = self.t.bin(BinOp::Sub, end, x);
+        let size = self.t.int(64, u128::from(2 * STACK));
+        let near = self.t.cmp(CmpOp::Ult, from, size);
+        Some(self.t.not(near))
     }
 
     /// One text that asks for each goal alone whether it can fail. The answers are only good for taking guesses away.
@@ -1733,6 +1856,8 @@ pub struct Asked {
     pub text: String,
     /// The terms of [`Extra::also`] as they are named in the text.
     pub also: Vec<T>,
+    /// Whether a variable was replaced by what a condition says that it is.
+    pub solved: bool,
     pub merges: Vec<Merge>,
 }
 

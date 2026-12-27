@@ -56,7 +56,7 @@ pub struct Search<'a> {
     /// Questions that were answered with "impossible".
     settled: HashSet<String>,
     /// Questions that got no answer.
-    hopeless: HashSet<String>,
+    hopeless: HashMap<String, u64>,
     /// Whether constant memory is used in the next attempts.
     tables: bool,
     /// Inputs whose runs take different ways.
@@ -101,7 +101,7 @@ impl<'a> Search<'a> {
             tested: Tested::default(),
             questions: 0,
             settled: HashSet::new(),
-            hopeless: HashSet::new(),
+            hopeless: HashMap::new(),
             tables: true,
             inputs: vec![],
             witness: None,
@@ -122,26 +122,28 @@ impl<'a> Search<'a> {
         if self.settled.contains(text) {
             return Ok(Sat::No);
         }
-        if self.hopeless.contains(text) {
-            return Ok(Sat::Unknown);
-        }
-        if !self.alive()? {
+        let mut solver = self.solver();
+        solver.timeout_ms = solver.timeout_ms.min(ms);
+        if self.hopeless.get(text).is_some_and(|t| *t >= solver.timeout_ms) || !self.alive()? {
             return Ok(Sat::Unknown);
         }
         self.questions += 1;
-        let mut solver = self.solver();
-        solver.timeout_ms = solver.timeout_ms.min(ms);
         let a = solver.check(text)?;
         match a {
-            Sat::No => self.settled.insert(text.into()),
-            Sat::Unknown => self.hopeless.insert(text.into()),
-            Sat::Yes => false,
-        };
+            Sat::No => {
+                self.settled.insert(text.into());
+            }
+            Sat::Unknown => {
+                self.hopeless.insert(text.into(), solver.timeout_ms);
+            }
+            Sat::Yes => {}
+        }
         Ok(a)
     }
 
-    /// Asks whether goals can fail, in one way after the other. The answer comes with the way that gave it.
-    fn ask_goals(&mut self, k: &mut Kernel, o: &Obligation, goals: &[&Goal]) -> Result<(Sat, How), Error> {
+    /// Asks whether goals can fail, in one way after the other. The answer comes with the way that gave it. Where only
+    /// the easy questions are wanted, no answer within a short time is no answer.
+    fn ask_goals(&mut self, k: &mut Kernel, o: &Obligation, goals: &[&Goal], easy: bool) -> Result<(Sat, How), Error> {
         let plain = How::default();
         let near = How { slice: true, ..plain };
         let whole = k.question(o, goals, plain, Extra::default());
@@ -155,10 +157,11 @@ impl<'a> Search<'a> {
                 _ => {}
             }
         }
+        let long = if easy { FIRST_MS } else { u64::MAX };
         let how = How { normal: true, slice: false };
         let form = k.question(o, goals, how, Extra::default());
-        if !form.merges.is_empty() {
-            let a = self.ask(&form.text, u64::MAX)?;
+        if form.solved || !form.merges.is_empty() {
+            let a = self.ask(&form.text, long)?;
             if a != Sat::Unknown {
                 return Ok((a, how));
             }
@@ -167,8 +170,7 @@ impl<'a> Search<'a> {
             // One by one they may be easier.
             return Ok((Sat::Unknown, plain));
         }
-        self.hopeless.remove(&whole.text);
-        Ok((self.ask(&whole.text, u64::MAX)?, plain))
+        Ok((self.ask(&whole.text, long)?, plain))
     }
 
     fn model(&mut self, text: &str, terms: &[String]) -> Result<Option<HashMap<String, u128>>, Error> {
@@ -750,8 +752,11 @@ impl<'a> Search<'a> {
     fn weaken(&mut self, mut w: Work) -> Result<Attempt, Error> {
         // For each cut that was shown: what it rests on. These are its own relation and those of the cuts that it leads
         // to. New cuts and cuts with nothing to ask are not looked for, so the last round goes through all of them again.
-        let mut done: HashMap<usize, Vec<(usize, Relation)>> = HashMap::new();
+        let mut done: [HashMap<usize, Vec<(usize, Relation)>>; 2] = Default::default();
         let mut frame = None;
+        // While the relations still say what is not so, a hard question is a waste of time: first come the easy ones
+        // about the relations, and once these are quiet, all of them.
+        let mut easy = true;
         for _ in 0..ROUNDS {
             if !self.alive()? {
                 return Ok(Attempt::Stuck("out of time".into()));
@@ -760,15 +765,19 @@ impl<'a> Search<'a> {
             if let Err(e) = crate::kernel::check_shape(self.f, &proof) {
                 return Ok(Attempt::Stuck(e.to_string()));
             }
-            // What is known of the frame is the same for all.
-            if frame.as_ref() != Some(&proof.written) {
-                done.clear();
-                frame = Some(proof.written.clone());
+            // What is known of the frame is the same for all, and where more is claimed than before, all that leads there
+            // has to be looked at again.
+            let claims = (proof.written.clone(), proof.cuts.iter().map(|c| c.relation.far.len()).collect::<Vec<_>>());
+            if frame.as_ref() != Some(&claims) {
+                done = Default::default();
+                frame = Some(claims);
             }
             let (mut changed, mut skipped) = (false, false);
             for cut in 0..proof.cuts.len() {
                 let same = |(c, r): &(usize, Relation)| proof.cuts[*c].relation == *r;
-                if done.get(&cut).is_some_and(|d| d.iter().all(same)) {
+                let shown =
+                    |d: &HashMap<usize, Vec<(usize, Relation)>>| d.get(&cut).is_some_and(|d| d.iter().all(same));
+                if shown(&done[1]) || easy && shown(&done[0]) {
                     skipped = true;
                     continue;
                 }
@@ -791,10 +800,20 @@ impl<'a> Search<'a> {
                     }
                     Err(e) => return Ok(Attempt::Stuck(e.to_string())),
                 };
-                for (n, o) in obligations.iter().enumerate().filter(|(_, o)| !matches!(o.to, To::Extra(_))) {
-                    match self.settle(&mut k, [cut, n], o, &mut w)? {
+                let about = |o: &Obligation| matches!(o.to, To::Cut(_) | To::Far(_) | To::Nowhere);
+                let mut order: Vec<(usize, &Obligation)> =
+                    obligations.iter().enumerate().filter(|(_, o)| !matches!(o.to, To::Extra(_))).collect();
+                order.retain(|(_, o)| !easy || about(o));
+                order.sort_by_key(|(_, o)| !about(o));
+                for (n, o) in order {
+                    match self.settle(&mut k, [cut, n], o, &mut w, easy)? {
                         Step::Holds => {}
-                        Step::Weaker => changed = true,
+                        Step::Weaker => {
+                            changed = true;
+                            if !easy {
+                                break;
+                            }
+                        }
                         Step::Refuted(c) => return Ok(Attempt::Refuted(c)),
                         Step::Stuck(s) => {
                             return Ok(Attempt::Stuck(s));
@@ -806,30 +825,43 @@ impl<'a> Search<'a> {
                     break;
                 }
                 let mut rests = BTreeSet::from([cut]);
-                rests.extend(obligations.iter().filter_map(|o| if let To::Cut(c) = o.to { Some(c) } else { None }));
-                done.insert(cut, rests.into_iter().map(|c| (c, proof.cuts[c].relation.clone())).collect());
+                rests.extend(obligations.iter().filter_map(|o| match o.to {
+                    To::Cut(c) | To::Far(c) => Some(c),
+                    _ => None,
+                }));
+                done[usize::from(!easy)]
+                    .insert(cut, rests.into_iter().map(|c| (c, proof.cuts[c].relation.clone())).collect());
             }
-            if !changed && skipped {
-                done.clear();
+            if changed || easy {
+                easy = changed;
                 continue;
             }
-            if !changed {
-                let way = |((cut, question, goal), how): (&(usize, usize, Option<usize>), &How)| Way {
-                    cut: *cut,
-                    question: *question,
-                    goal: *goal,
-                    how: *how,
-                };
-                let ways = w.ways.iter().map(way).collect();
-                return self.finish(Proof { ways, ..proof });
+            if skipped {
+                done = Default::default();
+                continue;
             }
+            let way = |((cut, question, goal), how): (&(usize, usize, Option<usize>), &How)| Way {
+                cut: *cut,
+                question: *question,
+                goal: *goal,
+                how: *how,
+            };
+            let ways = w.ways.iter().map(way).collect();
+            return self.finish(Proof { ways, ..proof });
         }
         Ok(Attempt::Stuck("no invariant was found".into()))
     }
 
-    fn settle(&mut self, k: &mut Kernel, [cut, n]: [usize; 2], o: &Obligation, w: &mut Work) -> Result<Step, Error> {
+    fn settle(
+        &mut self,
+        k: &mut Kernel,
+        [cut, n]: [usize; 2],
+        o: &Obligation,
+        w: &mut Work,
+        easy: bool,
+    ) -> Result<Step, Error> {
         let all: Vec<&Goal> = o.goals.iter().collect();
-        let (answer, how) = self.ask_goals(k, o, &all)?;
+        let (answer, how) = self.ask_goals(k, o, &all, easy)?;
         match answer {
             Sat::No => {
                 if how != How::default() {
@@ -843,7 +875,7 @@ impl<'a> Search<'a> {
                 let mut weaker = false;
                 for (number, g) in all.iter().enumerate() {
                     let one = [*g];
-                    let (answer, how) = self.ask_goals(k, o, &one)?;
+                    let (answer, how) = self.ask_goals(k, o, &one, easy)?;
                     match answer {
                         Sat::No => {
                             w.ways.insert((cut, n, Some(number)), how);
@@ -853,11 +885,14 @@ impl<'a> Search<'a> {
                             Step::Weaker => weaker = true,
                             s => return Ok(s),
                         },
+                        // It comes again when the relations are quiet.
+                        Sat::Unknown if easy => {}
                         Sat::Unknown => match (o.to, g.tag) {
                             (To::Cut(c), Tag::Def(_) | Tag::Fact(_)) => {
                                 w.ban(c, g.tag, self.o);
                                 weaker = true;
                             }
+                            _ if w.outside(k, cut, o, &one) => weaker = true,
                             _ => {
                                 return Ok(Step::Stuck(format!("the solver finds no answer in time for {}", g.what)));
                             }
@@ -975,7 +1010,13 @@ impl<'a> Search<'a> {
                 }
                 Ok(Step::Stuck(format!("{first} is not shown to be the same")))
             }
-            To::Frame => Ok(Step::Stuck(format!("it is not shown {first}"))),
+            To::Frame | To::Far(_) => {
+                let failed: Vec<&Goal> = failed.into_iter().copied().collect();
+                if w.outside(k, cut, o, if failed.is_empty() { goals } else { &failed }) {
+                    return Ok(Step::Weaker);
+                }
+                Ok(Step::Stuck(format!("it is not shown {first}")))
+            }
             _ => Ok(Step::Stuck(format!("{first} is not shown to be the same"))),
         }
     }
@@ -1027,10 +1068,29 @@ impl<'a> Search<'a> {
         let inputs = k.inputs.clone();
         let mut want: Vec<T> = inputs.iter().map(|x| x.1).collect();
         want.extend(bytes.iter().flat_map(|(a, b)| [*a, *b]));
-        let Some(value) = self.values(k, o, goals, Extra { assume: true, also: &want })? else { return Ok(None) };
+        // An input with a pointer into the frame may not count, so the first one is asked to have none.
+        let mut far = o.clone();
+        far.given.extend(inputs.iter().filter(|(l, _)| l.width() == 64).filter_map(|(_, t)| k.far(*t)));
+        for o in [&far, o] {
+            if let Some(value) = self.values(k, o, goals, Extra { assume: true, also: &want })?
+                && let Some(c) = self.try_values(&inputs, &bytes, &value)
+            {
+                return Ok(Some(c));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs both sides on the input of a model.
+    fn try_values(
+        &mut self,
+        inputs: &[(Loc, T)],
+        bytes: &[(T, T)],
+        value: &HashMap<T, u128>,
+    ) -> Option<Box<Counterexample>> {
         let value = |t: T| value.get(&t).copied().unwrap_or(0);
         let mut memory: BTreeMap<u64, u8> = BTreeMap::new();
-        for (a, b) in &bytes {
+        for (a, b) in bytes {
             memory.insert(value(*a) as u64, value(*b) as u8);
         }
         for seed in 1..4 {
@@ -1043,10 +1103,10 @@ impl<'a> Search<'a> {
                 ..Input::default()
             };
             if let Some(c) = self.try_input(&input) {
-                return Ok(Some(c));
+                return Some(c);
             }
         }
-        Ok(None)
+        None
     }
 
     /// Everything was shown. Now the kernel makes the questions again, and only what it asks counts.
@@ -1452,6 +1512,30 @@ impl Work<'_> {
         }
     }
 
+    /// These addresses have to be outside of the frame, and that was not shown. If it can be said in terms of the cut
+    /// where the segment begins, it becomes a part of what is known there, and those before have to show it. Returns
+    /// whether anything has changed.
+    fn outside(&mut self, k: &Kernel, cut: usize, o: &Obligation, goals: &[&Goal]) -> bool {
+        let mut changed = false;
+        for g in goals {
+            let mut new = false;
+            if let (Some(at), true) = (g.at, cut > 0)
+                && let Some(v) = k.value_of(at)
+            {
+                new = self.places[cut].need_far(v);
+            }
+            if let (To::Far(to), Tag::Far(n), false) = (o.to, g.tag, new)
+                && let Some(v) = k.relation(to).far.get(n)
+            {
+                let place = &mut self.places[to];
+                place.far.retain(|x| x != v);
+                new = place.banned_far.insert(v.clone());
+            }
+            changed |= new;
+        }
+        changed
+    }
+
     fn proof(&self, o: &Options) -> Proof {
         let mut outputs = o.outputs.clone();
         outputs.sort_unstable();
@@ -1511,7 +1595,7 @@ impl Work<'_> {
                     self.places[cut].banned_facts.insert(f.to_string());
                 }
             }
-            Tag::Must | Tag::StackArg(_) => {}
+            Tag::Must | Tag::StackArg(_) | Tag::Far(_) => {}
         }
     }
 }

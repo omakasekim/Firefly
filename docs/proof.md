@@ -30,8 +30,9 @@ is not compared.
 1. **Two covers.** The nodes of a cover are copies of the blocks of a function; node 0 is the entry. For every way out of
    a block, an edge says which copy comes next: always the same one, or one that depends on the value of a register or
    of a place in the frame, or "never". Copies are how a flattened dispatcher becomes a loop again.
-2. **Cuts**: pairs of nodes, one of each side, each with a relation between the two states. The first cut is the entry,
-   whose relation says that both states are equal.
+2. **Cuts**: pairs of nodes, one of each side, each with a relation between the two states: definitions of places by
+   others, comparisons, and addresses that are not in the frame. The first cut is the entry, whose relation says that
+   both states are equal.
 3. **Pairs of calls** and **pairs of `Havoc` statements** that belong together.
 4. **The memory model** (below), and which questions are asked in normal form.
 
@@ -46,10 +47,12 @@ is a question of its own: it must be impossible from every cut.
 
 **Segments.** From each cut both sides are executed symbolically up to the next cut, call, return or trap. There is no
 cycle without a cut, so a segment is a finite graph without cycles; where ways join, the states are merged with
-if-then-else. This gives for each side a list of ends, each with a condition (the guard) and a state. The kernel then
-asks, for every pair of ends that fit together (two nodes that are a cut, two calls that are a pair, two returns, two
-equal traps), whether both guards can hold while what has to be the same differs; and for every end of the original
-whether any end of the candidate that does not fit can happen with it. The answer to all has to be `unsat`.
+if-then-else. A run comes on exactly one of the ways, so they may be merged in any order; the order depends on the
+conditions alone, so that two sides with the same conditions get the same term. This gives for each side a list of ends,
+each with a condition (the guard) and a state. The kernel then asks, for every pair of ends that fit together (two nodes
+that are a cut, two calls that are a pair, two returns, two equal traps), whether both guards can hold while what has to
+be the same differs; and for every end of the original whether any end of the candidate that does not fit can happen with
+it. The answer to all has to be `unsat`.
 
 **Induction.** Let the relation of a cut hold. The guards of the ends of one side cover all cases, so exactly one end of
 each side happens. The questions show that they fit, that everything observable there is equal, and that the relation of
@@ -91,6 +94,13 @@ The assumption is made for the accesses of the *original* only. That those of th
 it, as a question of its own. If it were assumed of both, a candidate with one more access through an odd pointer could
 make inputs disappear on which it is wrong.
 
+An original may use an address once before a loop where the candidate uses it in every round. The access that says that
+the address lies outside is then in another segment. For this a relation can list addresses that are not in the frame
+(`Relation::far`). The assumption is about a whole run of the original, so in a segment it may be given for each access
+that the original makes there, and each listed address has to follow, on every way to the cut, from these accesses or from
+what is listed at the cut where the way begins. At the entry nothing is listed. So every such claim goes back to an access
+of the original, and an address that only the candidate uses gets none.
+
 A number that a register was compared with is not marked, even if it was computed from `sp`: the relation then says that it
 is this number for every `sp`.
 
@@ -116,6 +126,8 @@ as a polynomial modulo 2^w whose variables are conjunctions of bits:
   `x * m / 2^s = x / d + x * (m * d - 2^s) / (d * 2^s)`, and the second part is below `1 / d`. So the whole parts are the
   same, and both are written as one division of `n` bits. The condition is checked with exact numbers; the product must
   fit its width. The tests try every factor up to 256 and every shift for all numbers of 6 bits.
+- The bits of a sum up to bit `h` depend only on the bits up to `h` of what is added, so a slice of a sum is first cut off
+  above.
 
 Two terms with the same polynomial are equal. In a question that is asked in this form, equal terms are replaced by one.
 This is a step that no solver has confirmed, so the certificate lists every equation used (`merges`), and
@@ -127,6 +139,10 @@ The terms are simplified while they are built. A wrong rule would be a wrong pro
 the code: 60,000 random expressions are compared with and without the rules on random values, random functions are run by
 the interpreter of `firefly-ir` and evaluated as terms, and the SMT-LIB text is compared with the terms by a solver.
 
+Comparisons of one term with numbers, and what `and`, `or`, exclusive or and `not` make of them, are sets of numbers. Each
+set is written in one way only, so that two sides that ask the same in other words have the same condition. The sets are
+tried for all numbers of 3 bits.
+
 A division of extended operands is done in the narrower width. The cases in which that is not the same (by zero, and the
 smallest number by -1) are kept apart.
 
@@ -137,8 +153,10 @@ A question counts as answered only if the first line of the output is exactly `u
 the relations. At the end the kernel makes all questions from the finished proof again, and each has to be answered.
 
 A hard question may be put in another way: each goal alone, in normal form, or without some of the conditions. To leave a
-condition out is always allowed, as what follows from less follows from more. The proof says how each question is put, so
-the certificate has the questions that were really answered.
+condition out is always allowed, as what follows from less follows from more. Before the normal form is made, a condition
+`x = t` with an unknown `x` that does not occur in `t` is used up: `t` takes the place of `x` everywhere. Values that
+violate a goal before do so afterwards, and values that do so afterwards do so before if `x` gets the value of `t`. The
+proof says how each question is put, so the certificate has the questions that were really answered.
 
 ## The certificate
 
@@ -148,6 +166,21 @@ A certificate has both functions as text, the proof, and all questions as SMT-LI
   hand, and it does not have to be the one that found the proof.
 - `verify` also makes the questions anew from the functions and the proof, and compares them with the stored ones.
   Without this, one has to believe that the questions belong to the functions.
+
+## How it is attacked
+
+All of this runs with the tests. Where a variable is named, a larger number in it makes the run longer.
+
+- **Mutants** (`tests/mutants.rs`, `FIREFLY_MUTANTS`). Random functions get right candidates, and these are changed in one
+  place. What the gate calls proven is run against the original by an interpreter that shares no code with the gate.
+- **Forged proofs** (`tests/tampered.rs`, `FIREFLY_FORGERIES`). Proofs of right candidates are changed at random and
+  presented for wrong ones. The kernel must neither accept one nor fail with a panic.
+- **Altered certificates.** A question that is missing, added or replaced, another function, a claim about a register that
+  was not compared: `verify` refuses each.
+- **Hard cases by hand** (`tests/straight.rs`, `tests/loops.rs`, `tests/bounded.rs`): functions that differ for one input
+  only, only in memory, only in whether they end, only in a flag, through two pointers to one place, through a frame whose
+  address escapes, in the return address, or in undefined values.
+- **The encoding** (`tests/encoding.rs`) is compared with the interpreter, and the text for the solver with the terms.
 
 ## What is taken for granted
 

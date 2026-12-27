@@ -79,6 +79,8 @@ pub enum Value {
     Zext(Width, Box<Value>),
     Sext(Width, Box<Value>),
     Extract(u8, u8, Box<Value>),
+    /// The first above the second.
+    Concat(Box<Value>, Box<Value>),
 }
 
 /// [`BinOp`] with an order, so that values can be sorted.
@@ -110,7 +112,7 @@ impl Op {
         }
     }
 
-    fn of(op: BinOp) -> Option<Op> {
+    pub fn of(op: BinOp) -> Option<Op> {
         use Op::*;
         [Add, Mul, Xor, Sub, And, Or, Shl, LShr, AShr].into_iter().find(|o| o.bin() == op)
     }
@@ -138,7 +140,8 @@ impl Value {
             Expr::Zext(w, a) => Value::Zext(*w, of(a)?),
             Expr::Sext(w, a) => Value::Sext(*w, of(a)?),
             Expr::Extract(h, l, a) => Value::Extract(*h, *l, of(a)?),
-            Expr::Load(..) | Expr::Cmp(..) | Expr::Ite(..) | Expr::Concat(..) => return None,
+            Expr::Concat(a, b) => Value::Concat(of(a)?, of(b)?),
+            Expr::Load(..) | Expr::Cmp(..) | Expr::Ite(..) => return None,
         })
     }
 
@@ -154,6 +157,7 @@ impl Value {
             Value::Zext(_, a) => a.eval(sp, item)?,
             Value::Sext(_, a) => eval::signed(a.width()?, a.eval(sp, item)?) as u128 & m,
             Value::Extract(_, l, a) => a.eval(sp, item)? >> l & m,
+            Value::Concat(a, b) => a.eval(sp, item)? << b.width()? | b.eval(sp, item)?,
         })
     }
 
@@ -166,6 +170,7 @@ impl Value {
             Value::Bin(_, a, b) => a.width().filter(|w| b.width() == Some(*w)),
             Value::Zext(w, a) | Value::Sext(w, a) => a.width().filter(|x| x <= w && *w <= 128).map(|_| *w),
             Value::Extract(h, l, a) => a.width().filter(|w| l <= h && h < w).map(|_| h - l + 1),
+            Value::Concat(a, b) => a.width()?.checked_add(b.width()?).filter(|w| *w <= 128),
         }
     }
 
@@ -173,7 +178,7 @@ impl Value {
         match self {
             Value::Const(..) | Value::Sp(_) => {}
             Value::Item(s, i) => f(*s, *i),
-            Value::Bin(_, a, b) => {
+            Value::Bin(_, a, b) | Value::Concat(a, b) => {
                 a.items(f);
                 b.items(f);
             }
@@ -207,6 +212,7 @@ impl fmt::Display for Value {
             Value::Zext(w, a) => write!(f, "zx{w}({a})"),
             Value::Sext(w, a) => write!(f, "sx{w}({a})"),
             Value::Extract(h, l, a) => write!(f, "{a}[{h}:{l}]"),
+            Value::Concat(a, b) => write!(f, "cat({a}, {b})"),
         }
     }
 }
@@ -246,6 +252,9 @@ impl fmt::Display for Fact {
 pub struct Relation {
     pub defs: Vec<Def>,
     pub facts: Vec<Fact>,
+    /// Addresses of bytes that are not in the frame. The original has used them before, or others that say the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub far: Vec<Value>,
     /// Whether the frame of a side may hold a value that was computed from the stack pointer.
     pub frame_tainted: [bool; 2],
 }

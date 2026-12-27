@@ -26,10 +26,16 @@ pub struct Place {
     /// What the solver could not decide in time.
     pub banned: BTreeSet<(Side, Item, Value)>,
     pub banned_facts: BTreeSet<String>,
+    /// Addresses that a proof of one of the next segments needs to be outside of the frame.
+    pub far: Vec<Value>,
+    /// Those of which it is not so.
+    pub banned_far: BTreeSet<Value>,
 }
 
 /// So many facts are tried at one cut.
 const FACTS: usize = 48;
+/// So many addresses are told to be outside of the frame at one cut. In a loop each may lead to a next one.
+const FAR: usize = 32;
 /// So many samples are looked at. Later ones come from the solver and tell more than the first.
 const SAMPLES: usize = 400;
 
@@ -55,9 +61,19 @@ impl Place {
         true
     }
 
+    /// Adds an address that should not be in the frame. Returns whether it is a new one.
+    pub fn need_far(&mut self, v: Value) -> bool {
+        let new = self.far.len() < FAR && !self.far.contains(&v) && !self.banned_far.contains(&v);
+        if new {
+            self.far.push(v);
+        }
+        new
+    }
+
     /// The strongest relation of the known kind that all samples have.
     pub fn relation(&self, compared: &BTreeSet<(Side, Item)>, numbers: &BTreeSet<u128>, exprs: &[Value]) -> Relation {
-        let mut r = Relation { frame_tainted: self.frame_tainted, ..Relation::default() };
+        let far = self.far.clone();
+        let mut r = Relation { frame_tainted: self.frame_tainted, far, ..Relation::default() };
         let column = |n: usize| self.samples.iter().map(move |s| s.values[n]);
         // The items without a definition: the others are defined by them.
         let mut free: Vec<usize> = vec![];

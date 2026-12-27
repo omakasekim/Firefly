@@ -234,6 +234,167 @@ fn term(t: &mut Terms, r: &mut Rng, vars: &mut BTreeMap<Loc, (T, u128)>, e: &fir
     }
 }
 
+/// A condition `x = t` gives `x` its value. The other terms without `x` have the values that they had with it.
+#[test]
+fn solved_variables() {
+    let mut r = Rng(17);
+    let mut solved = 0;
+    for _ in 0..4000 {
+        let mut t = Terms::new(false);
+        let mut vars = BTreeMap::new();
+        let w = r.one(&[8, 32, 64]);
+        let by = r.expr(w, 2, false);
+        let by = term(&mut t, &mut r, &mut vars, &by);
+        let x = t.var(w, "x", false);
+        let equation = t.eq(x, by);
+        let mut roots = vec![equation];
+        for _ in 0..3 {
+            // Some other register stands for the new variable here.
+            let e = r.expr(w, 3, false);
+            let y = term(&mut t, &mut r, &mut vars, &e);
+            let sum = t.bin(firefly_ir::BinOp::Mul, y, x);
+            roots.push(t.bin(firefly_ir::BinOp::Xor, sum, y));
+        }
+        // Before the conditions end, a second one that cannot be solved.
+        let circular = t.bin(firefly_ir::BinOp::Mul, x, x);
+        let circular = t.eq(x, circular);
+        roots.insert(1, circular);
+        let old = roots.clone();
+        solved += u32::from(t.solve(&mut roots, 2));
+        // One of two variables that are equal may be the other's value, so it need not be `x` that is gone.
+        assert!(t.vars(&roots).len() < t.vars(&old).len());
+        for _ in 0..3 {
+            let mut by_var: BTreeMap<T, u128> = vars.values().map(|v| (v.0, r.number(t.width(v.0)))).collect();
+            let value = t.eval(&[by], &|v| by_var[&v], &|_, _| 0)[0];
+            by_var.insert(x, value);
+            let before = t.eval(&old, &|v| by_var[&v], &|_, _| 0);
+            assert_eq!(before, t.eval(&roots, &|v| by_var[&v], &|_, _| 0));
+        }
+    }
+    assert_eq!(solved, 4000);
+}
+
+/// The flags of a subtraction as an order, for all numbers of 4 bits, and the orders themselves.
+#[test]
+fn orders_have_one_shape() {
+    use firefly_ir::{BinOp::*, CmpOp};
+    let w = 4;
+    // Two variables, or a variable and each number.
+    for number in (0..16u128).map(Some).chain([None]) {
+        let mut t = Terms::new(false);
+        let a = t.var(w, "a", false);
+        let b = match number {
+            Some(n) => t.int(w, n),
+            None => t.var(w, "b", false),
+        };
+        for (a, b) in [(a, b), (b, a)] {
+            let d = t.bin(Sub, a, b);
+            let zf = t.eq(a, b);
+            let sf = t.extract(3, 3, d);
+            let (x, y) = (t.bin(Xor, a, b), t.bin(Xor, a, d));
+            let both = t.bin(And, x, y);
+            let of = t.extract(3, 3, both);
+            let same = t.eq(sf, of);
+            let differ = t.bin(Xor, sf, of);
+            let jle = t.bin(Or, zf, differ);
+            let jg = t.not(jle);
+            let not_zf = t.not(zf);
+            let jg_too = t.bin(And, not_zf, same);
+            let cf = t.cmp(CmpOp::Ult, a, b);
+            let jbe = t.bin(Or, zf, cf);
+            let not_cf = t.not(cf);
+            let ja = t.bin(And, not_zf, not_cf);
+            let orders = [CmpOp::Eq, CmpOp::Slt, CmpOp::Sle, CmpOp::Ult, CmpOp::Ule].map(|o| t.cmp(o, a, b));
+            let wide = [CmpOp::Slt, CmpOp::Sle, CmpOp::Ult, CmpOp::Ule].map(|o| {
+                let (x, y) = (t.zext(6, a), t.zext(6, b));
+                let (u, v) = (t.sext(6, a), t.sext(6, b));
+                [t.cmp(o, x, y), t.cmp(o, u, v), t.cmp(o, x, v)]
+            });
+            if number.is_none() {
+                assert_eq!([differ, jle, cf, jbe], [orders[1], orders[2], orders[3], orders[4]]);
+                assert_eq!((jg, ja), (jg_too, t.not(jbe)));
+            }
+            let mut roots = vec![same, differ, jle, jg, jg_too, jbe, ja];
+            roots.extend(orders);
+            roots.extend(wide.as_flattened());
+            for (x, y) in (0..16u128).flat_map(|x| (0..16u128).map(move |y| (x, y))) {
+                let of = |s: T| t.eval(&[s], &|v| if t.smt_ref(v).starts_with("|a") { x } else { y }, &|_, _| 0)[0];
+                let (p, q) = (of(a), of(b));
+                let signed = |v: u128| (v as i32) << 28 >> 28;
+                let (sp, sq) = (signed(p), signed(q));
+                let mut want = vec![sp >= sq, sp < sq, sp <= sq, sp > sq, sp > sq, p <= q, p > q];
+                want.extend([p == q, sp < sq, sp <= sq, p < q, p <= q]);
+                let six = |v: i32| (v & 63) as u128;
+                want.extend([p < q, sp < sq, (p as i32) < sq, p <= q, sp <= sq, p as i32 <= sq]);
+                want.extend([p < q, six(sp) < six(sq), p < six(sq), p <= q, six(sp) <= six(sq), p <= six(sq)]);
+                let got = t.eval(&roots, &|v| if t.smt_ref(v).starts_with("|a") { x } else { y }, &|_, _| 0);
+                assert_eq!(got.iter().map(|g| *g == 1).collect::<Vec<_>>(), want, "{p} and {q}");
+            }
+        }
+    }
+}
+
+/// Conditions that compare `x + c` with a number, joined in pairs: the term has the right value for each `x`, and it is
+/// the same term whenever the same numbers fulfil it and they are one range.
+#[test]
+fn conditions_on_one_term_have_one_shape() {
+    use firefly_ir::{BinOp::*, CmpOp};
+    let w = 3u8;
+    for extended in [false, true] {
+        let mut t = Terms::new(false);
+        let x = t.var(w, "x", false);
+        let wide = if extended { t.zext(5, x) } else { x };
+        let n = 1u128 << t.width(wide);
+        let mut tables: BTreeMap<T, u32> = BTreeMap::new();
+        let mut table = |t: &Terms, c: T| {
+            *tables.entry(c).or_insert_with(|| {
+                (0..8).filter(|v| t.eval(&[c], &|_| *v, &|_, _| 0) == [1]).fold(0, |b, v| b | 1u32 << v)
+            })
+        };
+        let signed = |v: u128| if v >= n / 2 { v as i64 - n as i64 } else { v as i64 };
+        let all = |f: &dyn Fn(u128) -> bool| (0..8).filter(|v| f(*v)).fold(0u32, |b, v| b | 1 << v);
+        let mut atoms: BTreeMap<T, u32> = BTreeMap::new();
+        for c in 0..n {
+            let sum = t.add_int(wide, c);
+            let of = |v: u128| (v + c) % n;
+            let sign = t.extract(t.width(wide) - 1, t.width(wide) - 1, sum);
+            let mut made = vec![(sign, all(&|v| of(v) >= n / 2))];
+            for k in 0..n {
+                let number = t.int(t.width(wide), k);
+                made.push((t.eq(sum, number), all(&|v| of(v) == k)));
+                made.push((t.cmp(CmpOp::Ult, sum, number), all(&|v| of(v) < k)));
+                made.push((t.cmp(CmpOp::Ult, number, sum), all(&|v| k < of(v))));
+                made.push((t.cmp(CmpOp::Slt, sum, number), all(&|v| signed(of(v)) < signed(k))));
+                made.push((t.cmp(CmpOp::Sle, number, sum), all(&|v| signed(k) <= signed(of(v)))));
+            }
+            for (c, want) in made {
+                assert_eq!(table(&t, c), want);
+                atoms.insert(c, want);
+            }
+        }
+        // One term for each range on the circle, for nothing and for everything.
+        assert_eq!(atoms.values().collect::<std::collections::BTreeSet<_>>().len(), atoms.len());
+        let shape: BTreeMap<u32, T> = atoms.iter().map(|(c, v)| (*v, *c)).collect();
+        assert_eq!(shape.len(), 8 * 7 + 2);
+        let mut single = 0;
+        for (p, a) in &atoms {
+            for (q, b) in &atoms {
+                for (op, want) in [(And, a & b), (Or, a | b), (Xor, a ^ b)] {
+                    let c = t.bin(op, *p, *q);
+                    assert_eq!(table(&t, c), want);
+                    if let Some(s) = shape.get(&want) {
+                        assert_eq!(c, *s);
+                        single += 1;
+                    }
+                }
+                let e = t.eq(*p, *q);
+                assert_eq!(table(&t, e), !(a ^ b) & 255);
+            }
+        }
+        assert!(single > 3000, "{single}");
+    }
+}
+
 #[test]
 fn simplifications_keep_the_value() {
     let mut r = Rng(99);

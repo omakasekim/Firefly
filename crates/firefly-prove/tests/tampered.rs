@@ -11,7 +11,7 @@ use common::random::Rng;
 use common::{f, options, proven};
 use firefly_ir::{Function, Loc};
 use firefly_prove::certificate::make;
-use firefly_prove::proof::Proof;
+use firefly_prove::proof::{Def, Item, Op, Proof, Side, Value};
 use firefly_prove::solver::Sat;
 use firefly_prove::{Assumption, Certificate, Options, Solver, Verdict, check};
 use serde_json::Value as Json;
@@ -26,15 +26,19 @@ fn r(s: &str) -> String {
 
 const SUM: &str = "bb0:\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[3:0]) goto bb2 else bb3\nbb2:\n rax = rax + mem64[rsi + rcx * 8]\n mem64[rsi + rcx * 8] = rax\n rcx = rcx + 1\n goto bb1\nbb3:\n RET";
 const CALLS: &str = "bb0:\n mem64[rsp - 8] = rbx\n rsp = rsp - 0x28\n rbx = rsi\n rdi = rdi + 5\n call 0x4000 then bb1\nbb1:\n rdi = rbx\n call 0x5000 then bb2\nbb2:\n rax = rax ^ rbx\n rsp = rsp + 0x28\n rbx = mem64[rsp - 8]\n RET";
+/// What the original reads once is read by the other side each time.
+const ONCE: &str = "bb0:\n mem64[rsp - 16] = rdx\n t0:64 = mem64[rsi + 8]\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[3:0]) goto bb2 else bb3\nbb2:\n rax = rax * 3 + t0:64\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = rax ^ mem64[rsp - 16]\n RET";
+const EACH: &str = "bb0:\n mem64[rsp - 16] = rdx\n rcx = 0\n rax = 0\n goto bb1\nbb1:\n if rcx <u zx64(rdi[3:0]) goto bb2 else bb3\nbb2:\n rax = rax * 3 + mem64[rsi + 8]\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = rax ^ mem64[rsp - 16]\n RET";
 const BRANCHES: &str = "bb0:\n t0:64 = rdi & 7\n mem64[rsp - 16] = t0:64\n if t0:64 == 5 goto bb1 else bb2\nbb1:\n rax = mem64[rsp - 16] + 3\n goto bb3\nbb2:\n rax = rdi * 3\n goto bb3\nbb3:\n mem32[rsi] = rax[31:0]\n RET";
 
 /// Words of a function, and what takes their place.
 type Change = (&'static str, &'static str);
 
-/// A function that is a right candidate for itself, and what is written differently in the wrong candidates.
-fn cases() -> Vec<(&'static str, Vec<Change>)> {
+/// A function, a right candidate for it, and what is written differently in the wrong candidates.
+fn cases() -> Vec<(&'static str, &'static str, Vec<Change>)> {
     vec![
         (
+            SUM,
             SUM,
             vec![
                 ("rcx = rcx + 1", "rcx = rcx + 2"),
@@ -47,6 +51,7 @@ fn cases() -> Vec<(&'static str, Vec<Change>)> {
         ),
         (
             CALLS,
+            CALLS,
             vec![
                 ("rdi = rdi + 5", "rdi = rdi + 4"),
                 ("call 0x5000", "call 0x4000"),
@@ -56,6 +61,17 @@ fn cases() -> Vec<(&'static str, Vec<Change>)> {
             ],
         ),
         (
+            ONCE,
+            EACH,
+            vec![
+                ("mem64[rsi + 8]", "mem64[rsi + 9]"),
+                ("mem64[rsi + 8]", "mem64[rsi + rcx]"),
+                ("mem64[rsp - 16] = rdx", "mem64[rsp - 24] = rdx"),
+                ("rax * 3", "rax * 3 + 1"),
+            ],
+        ),
+        (
+            BRANCHES,
             BRANCHES,
             vec![
                 ("== 5", "== 4"),
@@ -145,10 +161,10 @@ fn no_proof_of_a_wrong_candidate_is_accepted() {
     let mut r1 = Rng(number("FIREFLY_SEED", 1));
     let solver = Solver { timeout_ms: 1000, ..Solver::default() };
     let mut wrong = vec![];
-    for (right, changes) in cases() {
-        let right = r(right);
-        let a = f(&right);
-        let proof = serde_json::to_value(&certificate(&a, &a).proof).unwrap();
+    for (original, right, changes) in cases() {
+        let (original, right) = (r(original), r(right));
+        let a = f(&original);
+        let proof = serde_json::to_value(&certificate(&a, &f(&right)).proof).unwrap();
         for (from, to) in changes {
             assert!(right.contains(from), "{from}");
             let b = f(&right.replacen(from, to, 1));
@@ -182,6 +198,34 @@ fn no_proof_of_a_wrong_candidate_is_accepted() {
     println!("{refused} refused at once, {near} failed at a single question");
     // Forgeries that never come close would test nothing.
     assert!(near > 20, "{near}");
+}
+
+/// The candidate reads through a pointer that the original never uses, before it writes to its frame and after. A proof
+/// that says that the pointer does not lead into the frame has to show it.
+#[test]
+fn a_pointer_that_nobody_used() {
+    let a = f(&r(ONCE));
+    let Verdict::Proven { certificate, .. } = proven(&r(ONCE), &r(EACH)).verdict else { unreachable!() };
+    let solver = Solver::default();
+    assert_eq!(open(&a, &f(&r(EACH)), &certificate.proof, &solver), Some(0));
+    let same = r(EACH).replace("rsi + 8]", "rsi + 8] + mem64[r8] - mem64[r8]");
+    let wrong = f(&same);
+    let mut p = certificate.proof.clone();
+    // Nothing is said of the pointer, or something that is not so.
+    assert!(open(&a, &wrong, &p, &solver).is_none_or(|n| n > 0));
+    let cut = p.cuts.iter().position(|c| !c.relation.far.is_empty()).unwrap();
+    let r8 = Value::Item(Side::Candidate, Item::Loc(Loc::Reg(8)));
+    let relation = &mut p.cuts[cut].relation;
+    if !relation.defs.iter().any(|d| (d.side, d.item) == (Side::Candidate, Item::Loc(Loc::Reg(8)))) {
+        relation.defs.push(Def { side: Side::Candidate, item: Item::Loc(Loc::Reg(8)), is: None, tainted: false });
+    }
+    relation.far.extend([r8.clone(), Value::bin(Op::Add, r8, Value::Const(64, 7))]);
+    assert!(open(&a, &wrong, &p, &solver).is_some_and(|n| n > 0));
+    // An address of half the width, and one of an item that is not there.
+    for v in [Value::Const(32, 5), Value::Item(Side::Original, Item::Slot(-4096, 8))] {
+        p.cuts[cut].relation.far = vec![v];
+        assert!(make([&a, &wrong], &p, 100_000).is_err());
+    }
 }
 
 /// A changed certificate is refused, even if each question that it holds is answered as it should be.
