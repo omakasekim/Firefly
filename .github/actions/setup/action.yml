@@ -1,0 +1,66 @@
+name: Set up
+description: The compiler that releases are built with, the crates of Cargo.lock, and the solver
+
+inputs:
+  rust:
+    description: Version of Rust. This is the only place that names it.
+    default: "1.100.1"
+  crates:
+    description: '"true" downloads every crate of Cargo.lock first, also those of other systems: scripts/gate.sh works offline'
+    default: "true"
+  z3:
+    description: '"true" installs Z3'
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # rustup is on every computer of GitHub.
+    - name: Rust
+      shell: bash
+      env:
+        RUST: ${{ inputs.rust }}
+      run: |
+        rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt --no-self-update
+        rustup default "$RUST"
+        rustc -vV
+
+    # Only what was downloaded. Everything is compiled anew.
+    - name: Downloaded crates
+      if: inputs.crates == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: crates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: crates-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Crates
+      if: inputs.crates == 'true'
+      shell: bash
+      run: cargo fetch --locked --quiet
+
+    # The packages for Python hold the program too, and run with an older glibc than the archives of the release.
+    - name: Z3
+      if: inputs.z3 == 'true'
+      shell: bash
+      env:
+        FROM: https://github.com/Z3Prover/z3/releases/download/z3-5.5.0
+      run: |
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) f=manylinux_2_27_x86_64 sum=fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060 ;;
+          Linux-ARM64) f=manylinux_2_38_aarch64 sum=c5b8e9128dc835a341ab603541e8439af2c8643ee90900f77dc37e8edd6442f4 ;;
+          macOS-ARM64) f=macosx_13_0_arm64 sum=e891d3a0e31f5899d3beed8345b4565787cb59d9e2bb205ec86a776674096e89 ;;
+          macOS-X64) f=macosx_13_0_x86_64 sum=a48f023c77cbd15a9b1a91289e72a4cf186670478a06434e1bc77c98c76b2374 ;;
+          *) echo "no Z3 for $RUNNER_OS $RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        to=$RUNNER_TEMP/z3
+        mkdir -p "$to"
+        curl -fsSL --retry 3 -o "$to/z3.whl" "$FROM/z3_solver-5.5.0.0-py3-none-$f.whl"
+        echo "$sum  $to/z3.whl" | shasum -a 256 -c -
+        unzip -qo "$to/z3.whl" -d "$to"
+        program=$(find "$to" -type f -name z3 -path '*bin*' | head -1)
+        chmod +x "$program"
+        dirname "$program" >>"$GITHUB_PATH"
+        "$program" --version

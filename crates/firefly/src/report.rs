@@ -427,6 +427,8 @@ pub fn dot(r: &Report) -> String {
 
 /// More functions than this make a picture that nobody can read.
 const DRAWN: usize = 80;
+/// Functions beside each other in it: the width of the page.
+const ACROSS: usize = 6;
 
 /// The call graph as a picture: callers above those that they call.
 fn picture(r: &Report) -> String {
@@ -454,13 +456,15 @@ fn picture(r: &Report) -> String {
             break;
         }
     }
-    let mut rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    (0..keys.len()).for_each(|n| rows.entry(row[n]).or_default().push(n));
+    let mut levels: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    (0..keys.len()).for_each(|n| levels.entry(row[n]).or_default().push(n));
+    // What does not fit beside each other goes into the next line.
+    let rows: Vec<&[usize]> = levels.values().flat_map(|l| l.chunks(ACROSS)).collect();
     let (w, h, gap, down) = (150, 34, 18, 74);
     let mut place = vec![(0i64, 0i64); keys.len()];
-    let widest = rows.values().map(Vec::len).max().unwrap_or(1) as i64;
+    let widest = rows.iter().map(|r| r.len()).max().unwrap_or(1) as i64;
     let width = widest * (w + gap) + gap;
-    for (line, (_, r)) in rows.iter().enumerate() {
+    for (line, r) in rows.iter().enumerate() {
         let left = (width - r.len() as i64 * (w + gap) + gap) / 2;
         for (k, n) in r.iter().enumerate() {
             place[*n] = (left + k as i64 * (w + gap), gap + line as i64 * down);
@@ -468,7 +472,7 @@ fn picture(r: &Report) -> String {
     }
     let height = rows.len() as i64 * down + gap;
     let mut o = format!(
-        "<div class=\"graph\"><svg viewBox=\"0 0 {width} {height}\" width=\"{width}\" role=\"img\" \
+        "<div class=\"graph\"><svg viewBox=\"0 0 {width} {height}\" width=\"{width}\" height=\"{height}\" role=\"img\" \
          aria-label=\"call graph\"><defs><marker id=\"tip\" viewBox=\"0 0 8 8\" refX=\"7\" refY=\"4\" \
          markerWidth=\"7\" markerHeight=\"7\" orient=\"auto\"><path d=\"M0 0L8 4L0 8z\"/></marker></defs>\n"
     );

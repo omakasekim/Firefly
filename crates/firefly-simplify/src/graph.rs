@@ -880,6 +880,11 @@ impl Graph {
             return if ne { v } else { self.not(v) };
         }
         if let Some(c) = self.as_const(b) {
+            // Only the lowest bit can be set.
+            if za | 1 == all && c <= 1 {
+                let v = self.extract(0, 0, a);
+                return if ne == (c == 0) { v } else { self.not(v) };
+            }
             let to = |g: &mut Graph, x: V, c: u128| {
                 let k = g.int(g.width(x), c);
                 g.cmp(op, x, k)

@@ -189,14 +189,16 @@ fn round(f: &Function, options: &Options) -> Option<(Function, BTreeSet<Pattern>
     tidy::tidy(&mut out);
     out.check().ok()?;
     let mut found = BTreeSet::new();
-    let decided = ssa.blocks.iter().zip(&f.blocks).any(|(new, old)| {
-        let two = matches!(old.term, Some(Term::If(_, a, b)) if a != b);
-        two && matches!(new, Some(ssa::Block { end: ssa::End::Goto(_), .. }))
+    let decided = ssa.blocks.iter().zip(&f.blocks).any(|(new, old)| match (&old.term, new) {
+        (Some(Term::If(_, a, b)), Some(ssa::Block { end: ssa::End::Goto(t), .. })) if a != b => {
+            !only_stops(&f, if t == a { *b } else { *a })
+        }
+        _ => false,
     });
     if decided {
         found.insert(Pattern::OpaquePredicate);
     }
-    if ssa.blocks.iter().any(Option::is_none) {
+    if ssa.blocks.iter().enumerate().any(|(i, b)| b.is_none() && !only_stops(&f, i)) {
         found.insert(Pattern::DeadCode);
     }
     if g.mixed > 0 {
@@ -208,7 +210,13 @@ fn round(f: &Function, options: &Options) -> Option<(Function, BTreeSet<Pattern>
     Some((out, found))
 }
 
-/// Asks the oracle about the branches. Whether one was decided.
+/// Whether a block is nothing but an exception. The way to one that cannot happen, such as a division by a constant,
+/// is in every compiled program and is no sign of obfuscation.
+fn only_stops(f: &Function, block: usize) -> bool {
+    f.blocks[block].stmts.is_empty() && matches!(f.blocks[block].term, Some(Term::Trap(_)))
+}
+
+/// Asks the oracle about the branches. Whether one was decided that looked like a real one.
 fn decide(f: &mut Function, oracle: &mut dyn Oracle, asked: &mut HashMap<String, Option<bool>>) -> bool {
     let mut any = false;
     let entries = tidy::entries(f);
@@ -228,8 +236,9 @@ fn decide(f: &mut Function, oracle: &mut dyn Oracle, asked: &mut HashMap<String,
             if alone.is_none() && !given.is_empty() { oracle.always(&given, &condition) } else { alone }
         });
         if let Some(a) = answer {
-            f.blocks[b].term = Some(Term::Goto(if a { *x } else { *y }));
-            any = true;
+            let (taken, never) = if a { (*x, *y) } else { (*y, *x) };
+            any |= !only_stops(f, never);
+            f.blocks[b].term = Some(Term::Goto(taken));
         }
     }
     any

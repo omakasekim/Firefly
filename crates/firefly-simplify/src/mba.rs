@@ -811,6 +811,9 @@ fn compare_signs(g: &mut Graph, v: V) -> V {
             Side::Value(b) => b,
             Side::Minus(c) => g.int(w, c.wrapping_neg()),
         };
+        // What `a - 1` can overflow at is known as a value and not by signs.
+        let least = (g.as_const(b) == Some(1)).then(|| g.int(w, 1 << top));
+        let least = least.map(|k| g.cmp(CmpOp::Eq, a, k)).and_then(|e| atoms.iter().position(|v| *v == e));
         let (x, y) = (g.extract(top, top, a), g.extract(top, top, b));
         // The signs as functions of the atoms there are; new atoms may come behind.
         let mut r = Reader::new(g, 1);
@@ -820,6 +823,11 @@ fn compare_signs(g: &mut Graph, v: V) -> V {
         let (x, y) = (*x, *y);
         let mut atoms = r.atoms;
         let d = TABLE[i];
+        let f = least.map_or(f, |e| {
+            let (yes, no) = (f & TABLE[e], f & !TABLE[e]);
+            let is = x & !d;
+            ((yes | yes >> (1 << e)) & is) | ((no | no << (1 << e)) & !is)
+        });
         let less = d ^ ((x ^ y) & (x ^ d));
         // Rows in which d is 0 and 1, side by side in the rows where it is 0.
         let step = 1 << i;
@@ -980,6 +988,8 @@ mod tests {
             ("(rdi | rsi) + (rdi & rsi) == rdi + rsi", 1, "1:1"),
             ("((rdi - rsi)[63:63] ^ ((rdi ^ rsi) & (rdi ^ (rdi - rsi)))[63:63])", 1, "rdi <s rsi"),
             ("~((t0:32 - 5)[31:31] ^ ((t0:32 ^ 5) & (t0:32 ^ (t0:32 - 5)))[31:31]) & (t0:32 != 5)", 1, "5 <s t0:32"),
+            ("(rdi != 1) & ~((rdi == 0x8000000000000000) ^ (rdi - 1)[63:63])", 1, "1 <s rdi"),
+            ("zx8(rdi <u 4) | zx8(rsi <u rdx) == 0", 1, "(3 <u rdi) & (rdx <=u rsi)"),
             ("(rdi - 1 <u 3) | (rdi == 4)", 1, "rdi - 1 <u 4"),
             ("(2 <u rdi - 1) & (rdi != 4)", 1, "3 <u rdi - 1"),
             ("cat(0:32, t0:32) /u zx64(t1:32) == zx64((cat(0:32, t0:32) /u zx64(t1:32))[31:0])", 1, "t1:32 != 0"),
