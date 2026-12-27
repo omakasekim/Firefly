@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use firefly_ir::{BinOp, Expr, Flag, Function, Loc, RSP, Stmt, Term, eval, mask};
 
-use crate::kernel::{locs, targets, vector_args};
+use crate::kernel::{arguments, locs, targets};
 use crate::proof::{Case, Cover, Edge, Item, Node, STACK};
 
 /// A value may be one of so many numbers.
@@ -507,6 +507,8 @@ pub struct Facts {
 }
 
 const NODES: usize = 3000;
+/// So many nodes for a cover that tells more apart. A counter without a small bound soon needs more.
+const COPIES: usize = 1000;
 
 pub fn facts(f: &Function) -> Option<Facts> {
     let (plain, envs) = explore(f, &[], NODES.max(f.blocks.len() * 2 + 2))?;
@@ -559,7 +561,7 @@ pub fn facts(f: &Function) -> Option<Facts> {
         if keys.is_empty() || keys.len() > 24 {
             continue;
         }
-        if let Some((c, _)) = explore(f, &keys, NODES)
+        if let Some((c, _)) = explore(f, &keys, COPIES)
             && c != plain
             && !finer.contains(&c)
         {
@@ -675,9 +677,7 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env]) -> Frame {
                     for r in crate::kernel::results() {
                         out.remove(&Item::Loc(r));
                     }
-                    out.extend(regs(f.abi.args()));
-                    out.extend(regs(&[0, RSP]));
-                    out.extend((0..vector_args(f.abi)).map(|x| Item::Loc(Loc::Xmm(x))));
+                    out.extend(arguments(f.abi).into_iter().map(Item::Loc));
                     if let Known::Sp(rsp) = env.item(Item::Loc(Loc::Reg(RSP))) {
                         for (off, n) in &written {
                             if *off >= rsp {

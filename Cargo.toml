@@ -17,6 +17,13 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# The gate runs both functions thousands of times.
+[profile.dev.package.firefly-prove]
+opt-level = 2
+
+[profile.dev.package.firefly-ir]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 strip = true

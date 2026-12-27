@@ -190,11 +190,18 @@ pub fn home(abi: Abi) -> i64 {
 }
 
 /// The vector registers that may carry arguments.
-pub fn vector_args(abi: Abi) -> u8 {
+fn vector_args(abi: Abi) -> u8 {
     match abi {
         Abi::SysV => 8,
         Abi::Windows => 4,
     }
+}
+
+/// Every register in which a callee may be given something: the arguments of the calling convention, r10 for the
+/// static chain, and rax, which holds the number of vector registers or the target of a guarded call.
+pub fn arguments(abi: Abi) -> Vec<Loc> {
+    let regs = abi.args().iter().copied().chain([0, 10]).map(Loc::Reg);
+    regs.chain((0..vector_args(abi)).map(Loc::Xmm)).collect()
 }
 
 /// Registers that nobody promises at a return, but that a caller might look at.
@@ -1033,9 +1040,7 @@ impl<'a> Kernel<'a> {
         let limit = self.proof.calls.get(number).and_then(|c| c.1);
         let memory = self.proof.memory;
         self.goal(&mut goals, Tag::Must, "the address that is called", target[0], target[1]);
-        let mut args: Vec<Loc> = abi.args().iter().map(|r| Loc::Reg(*r)).collect();
-        args.extend((0..vector_args(abi)).map(Loc::Xmm));
-        for l in args {
+        for l in arguments(abi) {
             let v = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
             for s in Side::BOTH {
                 if memory != Memory::Flat && self.t.tainted(v[i(s)]) {
@@ -1043,14 +1048,6 @@ impl<'a> Kernel<'a> {
                 }
             }
             self.goal(&mut goals, Tag::Must, format!("{l} at a call"), v[0], v[1]);
-        }
-        if abi == Abi::SysV {
-            // The number of vector registers, for a callee with a variable number of arguments.
-            let [a, b] = Side::BOTH.map(|s| {
-                let v = self.item(s, st[i(s)], Item::Loc(Loc::Reg(0)));
-                self.t.extract(7, 0, v)
-            });
-            self.goal(&mut goals, Tag::Must, "al at a call", a, b);
         }
         let rsp = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(Loc::Reg(RSP))));
         let off = rsp.map(|r| self.t.sp_offset(r));

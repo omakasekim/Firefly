@@ -9,7 +9,7 @@ use firefly_ir::interp::{self, State, World, mix};
 use firefly_ir::{Abi, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, eval, mask};
 use serde::{Deserialize, Serialize};
 
-use crate::kernel::{dead_above, home, results, vector_args};
+use crate::kernel::{arguments, dead_above, home, results};
 use crate::proof::{STACK, hex};
 
 /// The value of a register, a flag or an undefined value.
@@ -84,6 +84,9 @@ pub struct Run {
     pub state: State,
     pub undefined: Vec<Val>,
 }
+
+/// A run that calls more often is cut off.
+const CALLS: usize = 200;
 
 struct Outside<'a, W> {
     side: usize,
@@ -171,6 +174,9 @@ impl<W: FnMut(usize, &State) -> bool> World for Outside<'_, W> {
     fn call(&mut self, target: u64, s: &mut State) -> bool {
         self.open = true;
         let n = self.calls.len();
+        if n >= CALLS {
+            return false;
+        }
         self.calls.push(Event { target, state: s.clone() });
         while self.input.calls.len() <= n {
             let e = effect(self.input.seed, self.input.calls.len(), self.abi);
@@ -178,9 +184,11 @@ impl<W: FnMut(usize, &State) -> bool> World for Outside<'_, W> {
         }
         let e = &self.input.calls[n];
         let before = self.others.and_then(|o| o.get(n)).map(|o| &o.state);
-        for v in &e.after {
+        for (k, v) in e.after.iter().enumerate() {
             let same = results().contains(&v.loc) || before.is_none_or(|b| b.get(v.loc) == s.get(v.loc));
-            let v = if same { Some(v) } else { e.other.iter().find(|o| o.loc == v.loc) };
+            // Both lists have the same order when they were made here, but not when they came from a file.
+            let other = || e.other.get(k).filter(|o| o.loc == v.loc).or(e.other.iter().find(|o| o.loc == v.loc));
+            let v = if same { Some(v) } else { other() };
             if let Some(v) = v {
                 s.set(v.loc, v.value);
             }
@@ -267,13 +275,8 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
         if x.target != y.target {
             return Some(format!("call {n} goes to {:#x} and {:#x}", x.target, y.target));
         }
-        let regs = eyes.abi.args().iter().map(|r| Loc::Reg(*r)).chain((0..vector_args(eyes.abi)).map(Loc::Xmm));
         let (s, t) = (&x.state, &y.state);
-        let al = |s: &State| s.get(Loc::Reg(0)) & 0xff;
-        let mut d = regs.into_iter().find_map(|l| loc(l, s, t));
-        if eyes.abi == Abi::SysV && al(s) != al(t) {
-            d = d.or(Some(format!("al is {:#x} and {:#x}", al(s), al(t))));
-        }
+        let d = arguments(eyes.abi).into_iter().find_map(|l| loc(l, s, t));
         let d = d.or_else(|| memory(s, t, |a| a.wrapping_sub(low) < STACK)).or_else(|| {
             let bytes = *eyes.callee_args.get(&x.target)?;
             let at = |s: &State, k: u32| {
@@ -367,8 +370,7 @@ pub fn meets_frame(f: &Function, input: &mut Input, steps: usize) -> bool {
             }
             Some(Term::Call(e, _)) => {
                 t.eval(&s, e);
-                let args = f.abi.args().iter().map(|r| Loc::Reg(*r));
-                escaped |= args.chain((0..vector_args(f.abi)).map(Loc::Xmm)).any(|l| t.locs.contains(&l));
+                escaped |= arguments(f.abi).iter().any(|l| t.locs.contains(l));
                 for l in volatile(f.abi) {
                     t.mark(l, false);
                 }

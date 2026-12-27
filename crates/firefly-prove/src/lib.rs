@@ -131,6 +131,9 @@ pub enum Assumption {
     NoStackArgs(Vec<String>),
     /// The caller does not look at these registers after the return. The functions may differ in them.
     NotCompared(Vec<Loc>),
+    /// Both functions have places that the lifter could not model (trap 255). Nothing is said of a run that reaches
+    /// one.
+    NoHoles,
     /// No access to memory faults, and nothing else changes memory meanwhile.
     Memory,
 }
@@ -153,6 +156,7 @@ impl fmt::Display for Assumption {
                 write!(f, "no arguments on the stack are taken by {}, although they differ there", c.join(", "))
             }
             Assumption::NotCompared(l) => write!(f, "the caller does not use {} after the return", list(l)),
+            Assumption::NoHoles => f.write_str("no run reaches a place that the lifter could not model (trap 255)"),
             Assumption::Memory => f.write_str("no access to memory faults, and nothing else writes to it meanwhile"),
         }
     }

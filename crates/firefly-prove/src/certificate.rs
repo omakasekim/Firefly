@@ -97,6 +97,10 @@ pub fn make(f: [&Function; 2], proof: &Proof, max_terms: usize) -> Result<Made, 
     if !named.is_empty() {
         made.assumptions.push(Assumption::NoStackArgs(named));
     }
+    // Without a hole in the candidate, the proof has shown that the original reaches none.
+    if f[1].blocks.iter().any(|b| b.term == Some(firefly_ir::Term::Trap(255))) {
+        made.assumptions.push(Assumption::NoHoles);
+    }
     if f.iter().any(|f| touches_memory(f)) {
         made.assumptions.push(Assumption::Memory);
     }
