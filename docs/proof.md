@@ -350,7 +350,9 @@ Always taken for granted, whatever the result says:
 - At most 1 MiB of stack is used by one frame.
 - Time, and everything a processor does that is not in the state (caches, flags of the floating-point unit), do not
   count.
-- The solver is right when it says `unsat`. A second one can be asked with `recheck`.
+- The solver is right when it says `unsat`. A second one can be asked with `recheck`. A solver that is given by its name
+  alone is looked for in the absolute folders of `PATH` and nowhere else: in the current folder may be a sample that is
+  called `z3`.
 
 ## Refuted and bounded
 

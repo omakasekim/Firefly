@@ -1,7 +1,8 @@
 //! Asks an SMT solver, one process for one question. The solver reads SMT-LIB 2 from its standard input.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf, is_separator};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ const OUTPUT: u64 = 32 << 20;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Solver {
+    /// See [`which`].
     pub program: String,
     pub args: Vec<String>,
     /// For one question.
@@ -68,19 +70,19 @@ impl Solver {
     }
 
     fn run(&self, args: &[String], input: &str, limit: Duration) -> Result<String, Error> {
-        let mut child = Command::new(&self.program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                Error::Solver(format!(
-                    "{} cannot be started: {e}. Firefly needs z3 (brew install z3, apt install z3, or \
-                     https://github.com/Z3Prover/z3/releases)",
-                    self.program
-                ))
-            })?;
+        let start = |program: PathBuf| {
+            let mut c = Command::new(program);
+            c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        };
+        // 2 is the number for a file that is not there, on Unix as on Windows.
+        let missing = || io::Error::from_raw_os_error(2);
+        let mut child = which(&self.program).ok_or_else(missing).and_then(start).map_err(|e| {
+            Error::Solver(format!(
+                "{} cannot be started: {e}. Firefly needs z3 (brew install z3, apt install z3, or \
+                 https://github.com/Z3Prover/z3/releases)",
+                self.program
+            ))
+        })?;
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
         let text = input.to_owned();
         // A solver that stops reading must not block us, so it is fed from a thread of its own. The thread ends
@@ -152,6 +154,31 @@ impl Solver {
         let values = if sat == Sat::Yes { values(rest, terms) } else { HashMap::new() };
         Ok((sat, values))
     }
+}
+
+/// Finds a program in the folders of `PATH`, but only in absolute ones. An empty or a relative entry, which a colon too many is
+/// enough for, leads to the current folder. The samples are there, and one of them may be called `z3`. A name with a folder
+/// in it is what the user said, and stays as it is.
+pub fn which(program: &str) -> Option<PathBuf> {
+    if program.contains(is_separator) {
+        return Some(program.into());
+    }
+    let mut name = PathBuf::from(program);
+    if name.extension().is_none() {
+        name.set_extension(std::env::consts::EXE_EXTENSION);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|folder| folder.join(&name)).find(|p| p.is_absolute() && can_start(p))
+}
+
+fn can_start(p: &Path) -> bool {
+    p.metadata().is_ok_and(|m| {
+        #[cfg(unix)]
+        let marked = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+        #[cfg(not(unix))]
+        let marked = true;
+        m.is_file() && marked
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
