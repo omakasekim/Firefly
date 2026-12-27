@@ -173,8 +173,10 @@ fn stem(name: &str) -> &str {
     }
 }
 
+/// The first six, and how many others there are. What was found in several places is named and counted once.
 fn list<T: ToString>(items: impl Iterator<Item = T>) -> String {
-    let all: Vec<String> = items.map(|i| i.to_string()).collect();
+    let mut seen = BTreeSet::new();
+    let all: Vec<String> = items.map(|i| i.to_string()).filter(|i| seen.insert(i.clone())).collect();
     let more = all.len().saturating_sub(6);
     let text = all[..all.len() - more].join(", ");
     if more == 0 { text } else { format!("{text} and {more} more") }
@@ -358,5 +360,13 @@ mod tests {
         ] {
             assert_eq!(stem(name), want);
         }
+    }
+
+    #[test]
+    fn each_is_named_once() {
+        assert_eq!(list(["b", "a", "b", "a"].iter()), "b, a");
+        assert_eq!(list([1, 2, 3, 4, 5, 6, 6, 1].iter()), "1, 2, 3, 4, 5, 6");
+        assert_eq!(list([1, 1, 2, 3, 4, 5, 6, 7, 8, 8].iter()), "1, 2, 3, 4, 5, 6 and 2 more");
+        assert_eq!(list(std::iter::empty::<u8>()), "");
     }
 }

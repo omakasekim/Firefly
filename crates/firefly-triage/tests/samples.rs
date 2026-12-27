@@ -76,7 +76,14 @@ fn everything_hidden_is_found() {
         } else {
             assert_eq!(names, ["GetProcAddress", "LoadLibraryA", "VirtualAlloc"], "{name}");
         }
-        assert!(t.findings.iter().any(|f| f.title == "Functions looked up by hash" && f.addr.is_some()), "{name}");
+        let f =
+            t.findings.iter().find(|f| f.title == "Functions looked up by hash").unwrap_or_else(|| panic!("{name}"));
+        assert!(f.addr.is_some() && f.detail.contains("GetProcAddress"), "{name}: {}", f.detail);
+        // Also where a hash is in the file twice.
+        for h in t.api_hashes.iter().filter(|h| h.sure) {
+            let text = format!("{} ({}, {:#010x})", h.name, h.algorithm, h.hash);
+            assert!(f.detail.matches(&text).count() < 2, "{name}: {}", f.detail);
+        }
     }
     assert_eq!(seen, 9);
 }
