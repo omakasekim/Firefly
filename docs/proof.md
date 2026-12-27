@@ -71,8 +71,9 @@ computes, and no question does.
 **Calls.** The target, the possible arguments and the memory outside of the frame are shown to be equal. The callee may then
 do whatever it wants with them, but it does the same on both sides. So afterwards `rax`, `rdx`, `xmm0`, `xmm1` and memory are
 new unknowns common to both. Any other register that a callee may change is common only if it was equal before: a callee
-could have left it as it was. What lies below the stack pointer is an unknown of each side of its own. The registers that
-the convention preserves, and `rsp`, keep their values.
+could have left it as it was. What lies below the stack pointer, and on Windows in the 32 bytes from it on, which the
+caller leaves to the callee, is an unknown of each side of its own. The registers that the convention preserves (on Windows
+`xmm6` to `xmm15` are among them), and `rsp`, keep their values.
 
 **Arguments on the stack.** Everything at or above `rsp` that one of the sides has written could be an argument, and is
 compared at the call. Only if the caller of the gate says how many bytes a callee takes, or allows the assumption with
@@ -155,8 +156,8 @@ the relations. At the end the kernel makes all questions from the finished proof
 A hard question may be put in another way: each goal alone, in normal form, or without some of the conditions. To leave a
 condition out is always allowed, as what follows from less follows from more. Before the normal form is made, a condition
 `x = t` with an unknown `x` that does not occur in `t` is used up: `t` takes the place of `x` everywhere. Values that
-violate a goal before do so afterwards, and values that do so afterwards do so before if `x` gets the value of `t`. The
-proof says how each question is put, so the certificate has the questions that were really answered.
+violate a goal before do so afterwards, and values that do so afterwards do so before if `x` gets the value of `t`. If
+the condition speaks of some bits of `x` only, the others become new unknowns. The proof says how each question is put, so the certificate has the questions that were really answered.
 
 ## The certificate
 

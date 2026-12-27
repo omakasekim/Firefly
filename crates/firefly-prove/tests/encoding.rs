@@ -234,44 +234,110 @@ fn term(t: &mut Terms, r: &mut Rng, vars: &mut BTreeMap<Loc, (T, u128)>, e: &fir
     }
 }
 
-/// A condition `x = t` gives `x` its value. The other terms without `x` have the values that they had with it.
+/// A condition `x = t`, or one about some bits of `x`, gives `x` its value. The other terms without `x` have the values
+/// that they had with it.
 #[test]
 fn solved_variables() {
+    use firefly_ir::BinOp::{Mul, Xor};
     let mut r = Rng(17);
-    let mut solved = 0;
-    for _ in 0..4000 {
+    for round in 0..6000 {
         let mut t = Terms::new(false);
         let mut vars = BTreeMap::new();
         let w = r.one(&[8, 32, 64]);
         let by = r.expr(w, 2, false);
         let by = term(&mut t, &mut r, &mut vars, &by);
-        let x = t.var(w, "x", false);
-        let equation = t.eq(x, by);
-        let mut roots = vec![equation];
+        // The whole of `x`, its lower or its upper bits, or some in between.
+        let wide = if w == 64 { 128 } else { 64 };
+        let (width, lo) = [(w, 0), (wide, 0), (wide, wide - w), (wide, (wide - w) / 2)][round % 4];
+        let x = t.var(width, "x", false);
+        let part = t.extract(lo + w - 1, lo, x);
+        let equation = t.eq(part, by);
+        let mut rest = vec![];
         for _ in 0..3 {
-            // Some other register stands for the new variable here.
             let e = r.expr(w, 3, false);
             let y = term(&mut t, &mut r, &mut vars, &e);
-            let sum = t.bin(firefly_ir::BinOp::Mul, y, x);
-            roots.push(t.bin(firefly_ir::BinOp::Xor, sum, y));
+            let y = t.zext(width, y);
+            let product = t.bin(Mul, y, x);
+            rest.push(t.bin(Xor, product, y));
         }
-        // Before the conditions end, a second one that cannot be solved.
-        let circular = t.bin(firefly_ir::BinOp::Mul, x, x);
-        let circular = t.eq(x, circular);
-        roots.insert(1, circular);
-        let old = roots.clone();
-        solved += u32::from(t.solve(&mut roots, 2));
-        // One of two variables that are equal may be the other's value, so it need not be `x` that is gone.
-        assert!(t.vars(&roots).len() < t.vars(&old).len());
+        // One that cannot be used up, and a second name for `x`, both in one condition with a flag.
+        let (z, flag) = (t.var(width, "z", false), t.var(1, "flag", false));
+        let square = t.bin(Mul, z, z);
+        let circular = t.eq(z, square);
+        let again = t.var(width, "again", false);
+        let same = t.eq(again, x);
+        let both = t.and(circular, same);
+        let both = t.and(both, flag);
+        rest.push(t.bin(Mul, again, z));
+        let old: Vec<T> = [equation, both].into_iter().chain(rest.iter().copied()).collect();
+        let mut given = vec![equation, both];
+        assert!(t.solve(&mut given, &mut rest));
+        let new: Vec<T> = given.iter().chain(&rest).copied().collect();
+        // The flag and two unknowns of the same width are gone; bits that nothing was said of have new names.
+        let left = t.vars(&new);
+        assert!(!left.contains(&flag) && [x, again].iter().filter(|v| left.contains(v)).count() <= 1);
+        assert_eq!(given.len(), 1, "only the one that cannot be used up is left");
         for _ in 0..3 {
-            let mut by_var: BTreeMap<T, u128> = vars.values().map(|v| (v.0, r.number(t.width(v.0)))).collect();
-            let value = t.eval(&[by], &|v| by_var[&v], &|_, _| 0)[0];
-            by_var.insert(x, value);
-            let before = t.eval(&old, &|v| by_var[&v], &|_, _| 0);
-            assert_eq!(before, t.eval(&roots, &|v| by_var[&v], &|_, _| 0));
+            let mut value: BTreeMap<T, u128> = vars.values().map(|v| (v.0, r.number(t.width(v.0)))).collect();
+            let bits = t.eval(&[by], &|v| value[&v], &|_, _| 0)[0];
+            let keep = !(firefly_ir::mask(w) << lo);
+            let of_x = r.number(width) & keep & firefly_ir::mask(width) | bits << lo;
+            value.extend([(x, of_x), (again, of_x), (z, r.number(width)), (flag, 1)]);
+            // A new unknown is called after the bits that it stands for, as in `x[63:32]`.
+            for v in &left {
+                if !value.contains_key(v) {
+                    let name = t.smt_ref(*v);
+                    let (_, range) = name.split_once('[').unwrap();
+                    let (h, l) = range.split_once(']').unwrap().0.split_once(':').unwrap();
+                    let (h, l): (u8, u8) = (h.parse().unwrap(), l.parse().unwrap());
+                    value.insert(*v, of_x >> l & firefly_ir::mask(h - l + 1));
+                }
+            }
+            let of = |roots: &[T]| t.eval(roots, &|v| value[&v], &|_, _| 0);
+            let (before, after) = (of(&old), of(&new));
+            assert_eq!(before[0], 1);
+            assert_eq!(before[1], after[0]);
+            assert_eq!(before[2..], after[1..]);
         }
     }
-    assert_eq!(solved, 4000);
+}
+
+/// An equation with a concatenation says the same after common pieces are left out.
+#[test]
+fn equations_of_concatenations() {
+    let mut r = Rng(23);
+    let mut shorter = 0;
+    for _ in 0..20_000 {
+        let mut t = Terms::new(false);
+        let vars: Vec<T> = (0..3).map(|k| t.var(32, &format!("v{k}"), false)).collect();
+        let side = |t: &mut Terms, r: &mut Rng| {
+            let mut whole: Option<T> = None;
+            let mut left = 32u8;
+            while left > 0 {
+                let w = (1 + r.below(4) as u8 * 4).min(left);
+                let p = match r.below(4) {
+                    0 => t.int(w, r.number(w)),
+                    // The bits from the same place are what makes pieces common.
+                    1 | 2 => t.extract(left - 1, left - w, vars[r.below(2)]),
+                    _ => t.extract(w - 1, 0, vars[2]),
+                };
+                whole = Some(whole.map_or(p, |x| t.concat(x, p)));
+                left -= w;
+            }
+            whole.unwrap()
+        };
+        let (a, b) = (side(&mut t, &mut r), if r.below(3) == 0 { vars[0] } else { side(&mut t, &mut r) });
+        let same = t.eq(a, b);
+        shorter += u32::from(!matches!(t.children_of(same)[..], [p, q] if [p, q] == [a, b] || [q, p] == [a, b]));
+        for _ in 0..8 {
+            // Few bits that are set, so that the sides are equal now and then.
+            let values: Vec<u128> = (0..3).map(|_| r.number(32) & r.number(32) & 0x1111_1111).collect();
+            let of = |v: T| values[vars.iter().position(|x| *x == v).unwrap()];
+            let got = t.eval(&[a, b, same], &of, &|_, _| 0);
+            assert_eq!(got[2] == 1, got[0] == got[1]);
+        }
+    }
+    assert!(shorter > 5000, "{shorter}");
 }
 
 /// The flags of a subtraction as an order, for all numbers of 4 bits, and the orders themselves.

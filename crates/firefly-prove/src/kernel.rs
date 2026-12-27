@@ -199,12 +199,26 @@ pub fn dead_above(abi: Abi) -> u64 {
     }
 }
 
-/// Bytes at the stack pointer of a call that belong to the callee and hold no argument.
+/// Bytes at the stack pointer of a call that belong to the callee: it may write there, and they hold no argument.
 pub fn home(abi: Abi) -> i64 {
     match abi {
         Abi::SysV => 0,
         Abi::Windows => 32,
     }
+}
+
+/// Whether a callee gives this location back as it was.
+pub fn kept(abi: Abi, l: Loc) -> bool {
+    match l {
+        Loc::Reg(r) => abi.preserved().contains(&r),
+        Loc::Xmm(x) => abi == Abi::Windows && x >= 6,
+        Loc::Flag(_) | Loc::Base(_) | Loc::Tmp(..) => false,
+    }
+}
+
+/// The registers and vector registers that a function has to give back as they were.
+pub fn preserved(abi: Abi) -> impl Iterator<Item = Loc> {
+    (0..16).map(Loc::Reg).chain((0..16).map(Loc::Xmm)).filter(move |l| kept(abi, *l))
 }
 
 /// The vector registers that may carry arguments.
@@ -1270,10 +1284,7 @@ impl<'a> Kernel<'a> {
         self.goal(&mut goals, Tag::Must, "the return address", target[0], target[1]);
         let mut locs: BTreeSet<Loc> = self.proof.outputs.iter().copied().collect();
         locs.insert(Loc::Reg(0));
-        locs.extend(abi.preserved().iter().map(|r| Loc::Reg(*r)));
-        if abi == Abi::Windows {
-            locs.extend((6..16).map(Loc::Xmm));
-        }
+        locs.extend(preserved(abi));
         for l in locs {
             let [a, b] = Side::BOTH.map(|s| self.item(s, st[i(s)], Item::Loc(l)));
             self.goal(&mut goals, Tag::Must, format!("{l} at the return"), a, b);
@@ -1329,11 +1340,14 @@ impl<'a> Kernel<'a> {
         let both: BTreeSet<i64> = self.written[0].union(&self.written[1]).copied().filter(|o| in_frame(*o)).collect();
         let mut after = st.map(Clone::clone);
         let mem = self.t.mem("memory_after");
+        let home = home(abi);
         match (memory, off) {
             (Memory::Flat, off) => {
-                // The callee may have the address of the frame: all of it above the stack pointer counts.
+                // The callee may have the address of the frame: all of it counts, but for what is the callee's own.
                 let gone: BTreeSet<i64> = match off {
-                    [Some(a), Some(b)] if a == b => both.iter().copied().filter(|o| *o < a).collect(),
+                    [Some(a), Some(b)] if a == b => {
+                        both.iter().copied().filter(|o| *o < a.saturating_add(home)).collect()
+                    }
                     _ => BTreeSet::new(),
                 };
                 self.same_memory(&mut goals, "memory at a call", st.map(|s| s.mem), |t, at| Self::one_of(t, at, &gone));
@@ -1358,15 +1372,17 @@ impl<'a> Kernel<'a> {
                 for s in Side::BOTH {
                     let old = st[i(s)];
                     let new = &mut after[i(s)];
+                    // The first byte that is still the caller's.
+                    let own = off[i(s)].saturating_add(home);
                     new.mem = mem;
-                    new.lost = Some(off[i(s)].max(old.lost.unwrap_or(i64::MIN)));
+                    new.lost = Some(own.max(old.lost.unwrap_or(i64::MIN)));
                     let bytes: BTreeSet<i64> = match memory {
                         Memory::Split => old.slots.keys().copied().chain(self.written[i(s)].iter().copied()).collect(),
                         _ => both.clone(),
                     };
                     for o in bytes {
-                        // Below the stack pointer the callee has left something, and nobody knows what.
-                        let v = if o < off[i(s)] {
+                        // Below it the callee has left something, and nobody knows what.
+                        let v = if o < own {
                             self.t.var(8, "left_by_callee", true)
                         } else {
                             self.item(s, old, Item::Slot(o, 1))
@@ -1379,7 +1395,7 @@ impl<'a> Kernel<'a> {
         }
         let (mut locs, mut others) = (BTreeMap::new(), BTreeMap::new());
         for l in (0..16).flat_map(|r| [Loc::Reg(r), Loc::Xmm(r)]).chain(Flag::ALL.map(Loc::Flag)) {
-            if matches!(l, Loc::Reg(r) if abi.preserved().contains(&r)) {
+            if kept(abi, l) {
                 continue;
             }
             let v = self.t.var(l.width(), &format!("{l}_after"), false);
@@ -1742,14 +1758,13 @@ impl<'a> Kernel<'a> {
         if how.slice {
             roots = self.near(&roots, goals);
         }
+        let mut rest: Vec<T> = goals.iter().map(|g| g.term).chain(extra.also.iter().copied()).collect();
+        let solved = how.normal && self.t.solve(&mut roots, &mut rest);
         let given = roots.len();
-        roots.extend(goals.iter().map(|g| g.term));
-        let all = roots.len();
-        roots.extend(extra.also);
+        let all = given + goals.len();
+        roots.extend(rest);
         let mut merges = vec![];
-        let mut solved = false;
         if how.normal {
-            solved = self.t.solve(&mut roots, given);
             let mut form = std::mem::take(&mut self.normal);
             (roots, merges) = form.shrink(&mut self.t, &roots);
             self.normal = form;

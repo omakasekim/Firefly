@@ -81,7 +81,8 @@ const ROUNDS: usize = 600;
 const VARIED: u32 = 24;
 const TRIES: usize = 60;
 const TRACES: usize = 48;
-/// So long a question may take before its terms are brought into normal form.
+/// So long a question may take in each way before the next one is tried: at first, and in the second round.
+const QUICK_MS: u64 = 300;
 const FIRST_MS: u64 = 1000;
 /// So many visits to cuts are looked at in one run.
 const VISITS: usize = 64;
@@ -146,31 +147,40 @@ impl<'a> Search<'a> {
     fn ask_goals(&mut self, k: &mut Kernel, o: &Obligation, goals: &[&Goal], easy: bool) -> Result<(Sat, How), Error> {
         let plain = How::default();
         let near = How { slice: true, ..plain };
-        let whole = k.question(o, goals, plain, Extra::default());
+        let normal = How { normal: true, ..plain };
         // The first round has asked for all goals in the plain way, so for one alone the short question comes first.
-        for how in if goals.len() == 1 { [near, plain] } else { [plain, near] } {
-            let text = if how.slice { k.question(o, goals, near, Extra::default()).text } else { whole.text.clone() };
-            match self.ask(&text, FIRST_MS)? {
+        let mut ways = if goals.len() == 1 {
+            vec![(near, QUICK_MS), (plain, QUICK_MS), (normal, FIRST_MS), (near, FIRST_MS), (plain, FIRST_MS)]
+        } else {
+            vec![(plain, QUICK_MS), (normal, FIRST_MS), (plain, FIRST_MS), (near, FIRST_MS)]
+        };
+        if !easy {
+            ways.push((normal, u64::MAX));
+            // One by one they may be easier.
+            if goals.len() == 1 {
+                ways.push((plain, u64::MAX));
+            }
+        }
+        let mut texts: Vec<(How, Option<String>)> = vec![];
+        for (how, ms) in ways {
+            let n = match texts.iter().position(|t| t.0 == how) {
+                Some(n) => n,
+                None => {
+                    let q = k.question(o, goals, how, Extra::default());
+                    // If nothing has become simpler, it is the plain question.
+                    texts.push((how, (!how.normal || q.solved || !q.merges.is_empty()).then_some(q.text)));
+                    texts.len() - 1
+                }
+            };
+            let Some(text) = &texts[n].1 else { continue };
+            match self.ask(text, ms)? {
                 Sat::No => return Ok((Sat::No, how)),
                 // Without all conditions it means nothing.
                 Sat::Yes if !how.slice => return Ok((Sat::Yes, how)),
                 _ => {}
             }
         }
-        let long = if easy { FIRST_MS } else { u64::MAX };
-        let how = How { normal: true, slice: false };
-        let form = k.question(o, goals, how, Extra::default());
-        if form.solved || !form.merges.is_empty() {
-            let a = self.ask(&form.text, long)?;
-            if a != Sat::Unknown {
-                return Ok((a, how));
-            }
-        }
-        if goals.len() > 1 {
-            // One by one they may be easier.
-            return Ok((Sat::Unknown, plain));
-        }
-        Ok((self.ask(&whole.text, long)?, plain))
+        Ok((Sat::Unknown, plain))
     }
 
     fn model(&mut self, text: &str, terms: &[String]) -> Result<Option<HashMap<String, u128>>, Error> {
@@ -706,6 +716,7 @@ impl<'a> Search<'a> {
             ways: BTreeMap::new(),
             constants: if self.tables { self.constants() } else { vec![] },
             states: vec![vec![]],
+            hard: BTreeSet::new(),
         };
         for at in &meeting.cuts {
             w.add_place(*at);
@@ -860,7 +871,13 @@ impl<'a> Search<'a> {
         w: &mut Work,
         easy: bool,
     ) -> Result<Step, Error> {
-        let all: Vec<&Goal> = o.goals.iter().collect();
+        // What was hard once is hard the next time. It is asked again when the relations are quiet.
+        let open: Vec<(usize, &Goal)> =
+            o.goals.iter().enumerate().filter(|(_, g)| !easy || !w.is_hard(cut, o, g)).collect();
+        if open.is_empty() {
+            return Ok(Step::Holds);
+        }
+        let all: Vec<&Goal> = open.iter().map(|g| g.1).collect();
         let (answer, how) = self.ask_goals(k, o, &all, easy)?;
         match answer {
             Sat::No => {
@@ -873,8 +890,8 @@ impl<'a> Search<'a> {
             Sat::Unknown => {
                 // One hard goal hides the others.
                 let mut weaker = false;
-                for (number, g) in all.iter().enumerate() {
-                    let one = [*g];
+                for (number, g) in open {
+                    let one = [g];
                     let (answer, how) = self.ask_goals(k, o, &one, easy)?;
                     match answer {
                         Sat::No => {
@@ -885,8 +902,7 @@ impl<'a> Search<'a> {
                             Step::Weaker => weaker = true,
                             s => return Ok(s),
                         },
-                        // It comes again when the relations are quiet.
-                        Sat::Unknown if easy => {}
+                        Sat::Unknown if easy => w.set_hard(cut, o, g),
                         Sat::Unknown => match (o.to, g.tag) {
                             (To::Cut(c), Tag::Def(_) | Tag::Fact(_)) => {
                                 w.ban(c, g.tag, self.o);
@@ -1377,9 +1393,19 @@ struct Work<'a> {
     constants: Vec<Constant>,
     /// The states that the runs had at each place: the entry stack pointer and both sides.
     states: Vec<Vec<(u64, State, State)>>,
+    /// Goals that got no answer in a short time: the cut, and what they are about.
+    hard: BTreeSet<(usize, String, String)>,
 }
 
 impl Work<'_> {
+    fn is_hard(&self, cut: usize, o: &Obligation, g: &Goal) -> bool {
+        self.hard.contains(&(cut, o.what.clone(), g.what.clone()))
+    }
+
+    fn set_hard(&mut self, cut: usize, o: &Obligation, g: &Goal) {
+        self.hard.insert((cut, o.what.clone(), g.what.clone()));
+    }
+
     fn add_place(&mut self, at: [usize; 2]) {
         let mut items = vec![];
         for s in Side::BOTH {

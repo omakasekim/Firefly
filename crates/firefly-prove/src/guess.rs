@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use firefly_ir::interp::mix;
 use firefly_ir::{CmpOp, eval, mask};
 
 use crate::proof::{Def, Fact, Item, Op, Relation, STACK, Side, Value};
@@ -211,6 +212,20 @@ impl Place {
         out
     }
 
+    /// Values that fit the definitions and have nothing else in common. What holds for these as well is no news.
+    fn any(&self, defs: &[Def], seed: u64) -> Sample {
+        let sp = mix(seed) & !15;
+        let mut values: Vec<u128> = vec![];
+        let mut at: BTreeMap<(Side, Item), usize> = BTreeMap::new();
+        for (n, d) in defs.iter().enumerate() {
+            let known = d.is.as_ref().and_then(|v| v.eval(sp, &|s, i| at.get(&(s, i)).map(|n| values[*n])));
+            let r = mix(seed << 32 | n as u64);
+            values.push(known.unwrap_or(u128::from(r) << 64 | u128::from(mix(r))) & mask(d.item.width()));
+            at.insert((d.side, d.item), n);
+        }
+        Sample { sp, values }
+    }
+
     fn facts(
         &self,
         free: &[usize],
@@ -258,19 +273,38 @@ impl Place {
         // What one side keeps, the other may compute anew each time.
         let index: BTreeMap<(Side, Item), usize> = self.items.iter().enumerate().map(|(n, i)| (*i, n)).collect();
         let value = |v: &Value, s: &Sample| v.eval(s.sp, &|side, i| index.get(&(side, i)).map(|n| s.values[*n]));
-        for n in &live {
-            let w = self.items[*n].1.width();
-            let first = self.samples.first().map(|s| s.values[*n]);
-            if w < 8 || self.samples.iter().all(|s| Some(s.values[*n]) == first) {
+        let any: Vec<Sample> = (1..4).map(|k| self.any(&r.defs, k)).collect();
+        let sides: Vec<Option<Side>> = exprs
+            .iter()
+            .map(|v| {
+                let mut of = None;
+                v.items(&mut |s, _| of = Some(s));
+                of
+            })
+            .collect();
+        for (n, d) in r.defs.iter().enumerate() {
+            let w = d.item.width();
+            let first = self.samples.first().map(|s| s.values[n]);
+            // Of a copy there is nothing to say that is not said of what it is a copy of.
+            let copy = matches!(d.is, Some(Value::Item(..) | Value::Const(..) | Value::Sp(_)));
+            if w < 8
+                || copy
+                || self.idle.contains(&self.items[n])
+                || self.samples.iter().all(|s| Some(s.values[n]) == first)
+            {
                 continue;
             }
-            let fits = |v: &&Value| {
+            let holds = |v: &Value, all: &[Sample]| all.iter().all(|s| value(v, s) == Some(s.values[n]));
+            let fits = |v: &Value| {
                 let mut own = false;
-                v.items(&mut |s, i| own |= (s, i) == self.items[*n]);
-                !own && v.width() == Some(w) && self.samples.iter().all(|s| value(v, s) == Some(s.values[*n]))
+                v.items(&mut |s, i| own |= (s, i) == self.items[n]);
+                !own && v.width() == Some(w) && holds(v, &self.samples) && !holds(v, &any)
             };
-            if let Some(v) = exprs.iter().find(fits) {
-                push(Fact(CmpOp::Eq, item(*n), v.clone()));
+            for side in Side::BOTH {
+                let found = exprs.iter().zip(&sides).find(|(v, s)| **s == Some(side) && fits(v));
+                if let Some((v, _)) = found {
+                    push(Fact(CmpOp::Eq, item(n), v.clone()));
+                }
             }
         }
         // Values that differ, but not in their low bits: one side has cut off what the other still carries.

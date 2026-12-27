@@ -9,7 +9,7 @@ use firefly_ir::interp::{self, State, World, mix};
 use firefly_ir::{Abi, Expr, Flag, Function, Loc, RSP, Seg, Stmt, Term, eval, mask};
 use serde::{Deserialize, Serialize};
 
-use crate::kernel::{arguments, dead_above, home, results};
+use crate::kernel::{arguments, dead_above, home, kept, preserved, results};
 use crate::proof::{Constant, STACK, hex};
 
 /// The value of a register, a flag or an undefined value.
@@ -118,10 +118,7 @@ struct Outside<'a, W> {
 
 /// The volatile registers and flags.
 fn volatile(abi: Abi) -> impl Iterator<Item = Loc> {
-    (0..16)
-        .flat_map(|r| [Loc::Reg(r), Loc::Xmm(r)])
-        .chain(Flag::ALL.map(Loc::Flag))
-        .filter(move |l| !matches!(l, Loc::Reg(r) if abi.preserved().contains(r)))
+    (0..16).flat_map(|r| [Loc::Reg(r), Loc::Xmm(r)]).chain(Flag::ALL.map(Loc::Flag)).filter(move |l| !kept(abi, *l))
 }
 
 fn wide(seed: u64) -> u128 {
@@ -203,16 +200,17 @@ impl<W: FnMut(usize, &State) -> bool> World for Outside<'_, W> {
                 s.set(v.loc, v.value);
             }
         }
-        let rsp = s.get(Loc::Reg(RSP)) as u64;
-        let frame = self.sp.wrapping_sub(rsp);
-        // The frame above rsp stays; what is below it was the callee's.
+        // The first byte of the stack that is still the caller's. What is below it was the callee's.
+        let own = (s.get(Loc::Reg(RSP)) as u64).wrapping_add(home(self.abi) as u64);
         let low = self.sp.wrapping_sub(STACK);
-        s.mem.retain(|a, _| a.wrapping_sub(low) >= rsp.wrapping_sub(low) || a.wrapping_sub(low) >= STACK);
+        s.mem.retain(|a, _| a.wrapping_sub(low) >= own.wrapping_sub(low));
+        // Nothing of the frame is left if the callee's part of the stack goes beyond it.
+        let frame = u64::try_from(self.sp.wrapping_sub(own) as i64).unwrap_or(0);
         if let Some(f) = e.fill
             && frame <= 1 << 16
         {
-            let kept: BTreeMap<u64, u8> = (0..frame).map(|k| rsp.wrapping_add(k)).map(|a| (a, s.byte(a))).collect();
-            s.mem = kept;
+            let mine: BTreeMap<u64, u8> = (0..frame).map(|k| own.wrapping_add(k)).map(|a| (a, s.byte(a))).collect();
+            s.mem = mine;
             s.fill = f;
         }
         s.mem.extend(e.bytes.iter().copied());
@@ -333,10 +331,7 @@ pub fn difference(eyes: &Eyes, sp: u64, a: &Run, b: &Run) -> Option<String> {
             }
             let mut locs = vec![Loc::Reg(0)];
             locs.extend(&eyes.outputs);
-            locs.extend(eyes.abi.preserved().iter().map(|r| Loc::Reg(*r)));
-            if eyes.abi == Abi::Windows {
-                locs.extend((6..16).map(Loc::Xmm));
-            }
+            locs.extend(preserved(eyes.abi));
             let dead = STACK + dead_above(eyes.abi);
             locs.into_iter()
                 .find_map(|l| loc(l, s, t))

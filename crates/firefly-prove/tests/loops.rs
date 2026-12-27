@@ -72,6 +72,26 @@ fn a_load_that_moved_into_the_loop() {
     far(&a, &moved(&a));
 }
 
+/// One side fills a register with copies of a byte before the loop, the other makes them anew in every round.
+#[test]
+fn copies_of_a_byte() {
+    let four = |x: &str| format!("cat({x}[7:0], cat({x}[7:0], cat({x}[7:0], {x}[7:0])))");
+    let body = |before: &str, value: &str| {
+        r(&format!(
+            "bb0:\n rcx = 0\n{before} goto bb1\nbb1:\n if rcx <u zx64(rdx[7:0]) goto bb2 else bb3\nbb2:\n mem64[rdi + rcx * 8] = {value}\n rcx = rcx + 1\n goto bb1\nbb3:\n rax = rdi\n RET"
+        ))
+    };
+    let (rsi, half) = (four("rsi"), four("t0:32"));
+    let a = body(&format!(" t0:32 = {rsi}\n xmm3 = zx128(cat(t0:32, t0:32))\n"), "xmm3[63:0]");
+    let b = body(&format!(" t0:32 = {rsi}\n"), "cat(t0:32, t0:32)");
+    let c = body("", &format!("cat({rsi}, {rsi})"));
+    for (a, b) in [(&a, &b), (&b, &a), (&a, &c), (&c, &a)] {
+        proven(a, b);
+    }
+    refuted(&a, &body(&format!(" t0:32 = {rsi}\n"), "cat(t0:32, t0:32 + 1)"));
+    refuted(&a, &body(" t0:32 = 0\n", &format!("cat({rsi}, {half})")));
+}
+
 /// The candidate reads through a pointer that the original never uses. It may point into the frame, where the candidate
 /// itself has changed what stands there.
 #[test]

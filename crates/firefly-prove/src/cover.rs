@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use firefly_ir::{BinOp, Expr, Flag, Function, Loc, RSP, Stmt, Term, eval, mask};
 
-use crate::kernel::{arguments, locs, targets};
+use crate::kernel::{arguments, home, kept, locs, preserved, targets};
 use crate::proof::{Case, Cover, Edge, Item, Node, STACK};
 
 /// A value may be one of so many numbers.
@@ -226,13 +226,9 @@ impl Env {
 
     fn call(&mut self, f: &Function) {
         let rsp = self.item(Item::Loc(Loc::Reg(RSP)));
-        self.locs.retain(|l, _| match l {
-            Loc::Reg(r) => f.abi.preserved().contains(r),
-            Loc::Tmp(..) => true,
-            _ => false,
-        });
+        self.locs.retain(|l, _| kept(f.abi, *l) || matches!(l, Loc::Tmp(..)));
         if let Known::Sp(rsp) = rsp {
-            self.slots.retain(|k, _| *k >= rsp);
+            self.slots.retain(|k, _| *k >= rsp.saturating_add(home(f.abi)));
         }
         if self.open {
             self.slots.clear();
@@ -662,20 +658,27 @@ fn small(e: &Expr, left: &mut u32) -> Option<bool> {
     match e {
         Expr::Const(..) => Some(false),
         Expr::Loc(_) => Some(true),
-        Expr::Bin(_, a, b) => both(a, b),
+        Expr::Bin(_, a, b) | Expr::Concat(a, b) => both(a, b),
         Expr::Un(_, a) | Expr::Zext(_, a) | Expr::Sext(_, a) | Expr::Extract(_, _, a) => small(a, left),
-        Expr::Load(..) | Expr::Cmp(..) | Expr::Ite(..) | Expr::Concat(..) => None,
+        Expr::Load(..) | Expr::Cmp(..) | Expr::Ite(..) => None,
     }
 }
 
 fn exprs(f: &Function) -> Vec<Expr> {
     let mut out: Vec<Expr> = vec![];
+    // A vector register that is filled with copies of a byte is a concatenation of many parts. There are as many of
+    // these in code that shuffles vectors, so they must not take the place of the others.
+    let mut cats: Vec<Expr> = vec![];
     let mut see = |e: &Expr| {
         e.visit(&mut |e| {
-            let shape = matches!(e, Expr::Bin(..) | Expr::Zext(..) | Expr::Sext(..));
-            let mut left = 9;
-            if shape && out.len() < 96 && small(e, &mut left) == Some(true) && left < 7 && !out.contains(e) {
-                out.push(e.clone());
+            let (list, size, most) = match e {
+                Expr::Bin(..) | Expr::Zext(..) | Expr::Sext(..) => (&mut out, 9, 96),
+                Expr::Concat(..) if matches!(e.width(), Ok(32 | 64 | 128)) => (&mut cats, 50, 48),
+                _ => return,
+            };
+            let mut left = size;
+            if list.len() < most && small(e, &mut left) == Some(true) && left < size - 2 && !list.contains(e) {
+                list.push(e.clone());
             }
         });
     };
@@ -689,6 +692,7 @@ fn exprs(f: &Function) -> Vec<Expr> {
             see(e);
         }
     }
+    out.extend(cats);
     out
 }
 
@@ -821,13 +825,10 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env]) -> Frame {
             let regs = |rs: &[u8]| rs.iter().map(|r| Item::Loc(Loc::Reg(*r))).collect::<Vec<_>>();
             match term {
                 Term::Ret(_) => {
-                    out.extend(regs(f.abi.preserved()));
+                    out.extend(preserved(f.abi).map(Item::Loc));
                     out.extend(regs(&[0, 2]));
                     out.extend([0, 1].map(|x| Item::Loc(Loc::Xmm(x))));
                     out.extend(Flag::ALL.map(|x| Item::Loc(Loc::Flag(x))));
-                    if f.abi == firefly_ir::Abi::Windows {
-                        out.extend((6..16).map(|x| Item::Loc(Loc::Xmm(x))));
-                    }
                 }
                 Term::Call(..) => {
                     // A register that is not the same before the call is not the same after it. So those that are

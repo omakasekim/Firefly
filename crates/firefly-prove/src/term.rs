@@ -382,6 +382,49 @@ impl Terms {
         None
     }
 
+    /// An equation with a concatenation, without the pieces that both sides have in common.
+    fn pieces(&mut self, a: T, b: T) -> Option<T> {
+        let (mut left, other) = match (self.node(a), self.node(b)) {
+            (Node::Concat(..), _) => (Some(a), b),
+            (_, Node::Concat(..)) => (Some(b), a),
+            _ => return None,
+        };
+        // The slices that are not decided, from the top.
+        let mut open: Vec<(u8, u8)> = vec![];
+        let mut hi = self.width(a);
+        let mut common = false;
+        while let Some(x) = left {
+            let p;
+            (p, left) = match self.node(x) {
+                Node::Concat(p, q) => (p, Some(q)),
+                _ => (x, None),
+            };
+            let lo = hi - self.width(p);
+            let q = self.extract(hi - 1, lo, other);
+            if p == q {
+                common = true;
+            } else if self.as_int(p).is_some() && self.as_int(q).is_some() {
+                return Some(self.bool(false));
+            } else {
+                match open.last_mut() {
+                    Some(o) if o.1 == hi => o.1 = lo,
+                    _ => open.push((hi - 1, lo)),
+                }
+            }
+            hi = lo;
+        }
+        if !common {
+            return None;
+        }
+        let mut all = self.bool(true);
+        for (hi, lo) in open {
+            let (p, q) = (self.extract(hi, lo, a), self.extract(hi, lo, b));
+            let same = self.eq(p, q);
+            all = self.and(all, same);
+        }
+        Some(all)
+    }
+
     pub fn eq(&mut self, a: T, b: T) -> T {
         self.cmp(CmpOp::Eq, a, b)
     }
@@ -722,6 +765,9 @@ impl Terms {
                 _ => {}
             }
         } else if w != MEM {
+            if let Some(t) = self.pieces(a, b) {
+                return t;
+            }
             if let (Node::Ite(p, x, y), Node::Ite(q, u, v)) = (self.node(a), self.node(b))
                 && p == q
             {
@@ -1028,34 +1074,94 @@ impl Terms {
         c[..n].to_vec()
     }
 
-    /// Puts `t` in the place of a variable `x` wherever one of the first `given` roots, which are conditions, says that
-    /// `x` is `t`, and `x` is not a part of `t`. Such a condition only gives `x` its value, so the conditions and the
-    /// other roots can have the same values together as before. Returns whether there was one.
-    pub fn solve(&mut self, roots: &mut [T], given: usize) -> bool {
-        let mut any = false;
-        for _ in 0..SOLVED {
-            let found = roots[..given].iter().find_map(|g| {
-                let ways = match self.node(*g) {
-                    Node::Cmp(CmpOp::Eq, a, b) => [(a, b), (b, a)],
-                    _ => return None,
-                };
-                let var = |(x, t): &(T, T)| {
-                    matches!(self.node(*x), Node::Var(..)) && *x != self.sp && !self.reachable(&[*t]).contains(x)
-                };
-                ways.into_iter().find(var)
-            });
-            let Some((x, by)) = found else { return any };
-            any = true;
-            let mut new: HashMap<T, T> = HashMap::new();
-            for t in self.reachable(roots) {
-                let r = if t == x { by } else { self.replace_children(t, &new) };
-                new.insert(t, r);
+    /// Uses up the conditions that give an unknown its value: where one of `given` says `x = t` and `x` is not a part of
+    /// `t`, then `t` takes the place of `x` in all conditions and in `rest`. The same for some of the bits of `x`; the
+    /// others become new unknowns. Values for which all conditions hold are not lost, and none are added: from those
+    /// afterwards come those before if `x` gets the value of what took its place. Returns whether there was one.
+    pub fn solve(&mut self, given: &mut Vec<T>, rest: &mut [T]) -> bool {
+        let mut by: HashMap<T, T> = HashMap::new();
+        // What is put into a condition may make it one that can be used up.
+        for _ in 0..3 {
+            let before = by.len();
+            let mut memo = HashMap::new();
+            let mut left = vec![];
+            let mut todo: Vec<T> = given.iter().rev().copied().collect();
+            while let Some(g) = todo.pop() {
+                let g = self.put(g, &by, &mut memo);
+                if let (Node::Bin(BinOp::And, a, b), 1) = (self.node(g), self.width(g)) {
+                    todo.extend([b, a]);
+                } else if !self.is_true(g) {
+                    match self.gives(g).filter(|_| by.len() < SOLVED) {
+                        Some((x, t)) => {
+                            by.insert(x, t);
+                            memo.clear();
+                        }
+                        None => left.push(g),
+                    }
+                }
             }
-            for r in roots.iter_mut() {
-                *r = new[r];
+            *given = left;
+            if by.len() == before {
+                break;
             }
         }
-        any
+        let mut memo = HashMap::new();
+        for g in given.iter_mut().chain(rest) {
+            *g = self.put(*g, &by, &mut memo);
+        }
+        given.retain(|g| !self.is_true(*g));
+        !by.is_empty()
+    }
+
+    /// A term with others in the place of unknowns. What an unknown stands for has none that was replaced before it, so
+    /// this ends.
+    fn put(&mut self, t: T, by: &HashMap<T, T>, memo: &mut HashMap<T, T>) -> T {
+        if !memo.contains_key(&t) {
+            for x in self.reachable(&[t]) {
+                if !memo.contains_key(&x) {
+                    let r = match by.get(&x) {
+                        Some(u) => self.put(*u, by, memo),
+                        None => self.replace_children(x, memo),
+                    };
+                    memo.insert(x, r);
+                }
+            }
+        }
+        memo[&t]
+    }
+
+    /// The unknown that a condition gives a value, and the value.
+    fn gives(&mut self, g: T) -> Option<(T, T)> {
+        let ways = match self.node(g) {
+            Node::Var(..) => [(g, self.bool(true)); 2],
+            Node::Un(UnOp::Not, a) => [(a, self.bool(false)); 2],
+            Node::Bin(BinOp::Xor, a, b) => [(a, self.not(b)), (b, self.not(a))],
+            Node::Cmp(CmpOp::Eq, a, b) => [(a, b), (b, a)],
+            _ => return None,
+        };
+        for (x, t) in ways {
+            let (x, hi, lo) = match self.node(x) {
+                Node::Extract(h, l, x) => (x, h, l),
+                _ => (x, self.width(x).saturating_sub(1), 0),
+            };
+            let Node::Var(w, name) = self.node(x) else { continue };
+            // The stack pointer stays, because much is known of terms that have it.
+            if x == self.sp || self.reachable(&[t]).contains(&x) {
+                continue;
+            }
+            let (name, taint) = self.names[name as usize].clone();
+            let mut all = t;
+            if lo > 0 {
+                let low = self.var(lo, &format!("{name}[{}:0]", lo - 1), taint);
+                all = self.concat(all, low);
+            }
+            if hi + 1 < w {
+                let top = self.var(w - hi - 1, &format!("{name}[{}:{}]", w - 1, hi + 1), taint);
+                all = self.concat(top, all);
+            }
+            return Some((x, all));
+        }
+        None
     }
 
     /// The same operator on other operands.
