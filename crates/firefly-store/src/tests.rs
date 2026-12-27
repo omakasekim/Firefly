@@ -201,8 +201,9 @@ fn notes_and_what_was_refused() {
     let n = s.add_note(0x1000, "name", "decode", "annotator", "xor loop").unwrap();
     assert_eq!(s.add_note(0x1000, "name", "decode", "other", "").unwrap(), n);
     assert!(s.add_note(0x1000, "verdict", "proven", "annotator", "").is_err());
-    s.review(n, false).unwrap();
-    assert_eq!(s.notes().unwrap()[0].agreed, Some(false));
+    s.review(n, false, "it only copies").unwrap();
+    let note = &s.notes().unwrap()[0];
+    assert_eq!((note.agreed, note.review.as_str()), (Some(false), "it only copies"));
     let r = |outcome: &str, text: &str| Rejected {
         function: 0x1000,
         source: "simplifier".into(),

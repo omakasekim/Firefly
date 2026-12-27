@@ -1,0 +1,795 @@
+//! From a sample to a finished analysis: the list of what is left to do, several workers, the built-in simplifier,
+//! and agents if there are any.
+//!
+//! Every piece of work ends in one transaction of the store. A run that was stopped, at whatever moment, goes on
+//! with the pieces that are missing.
+
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use firefly_ir::{Function, text};
+use firefly_lift::{Edge, Image, Limits, TRAP_HOLE};
+use firefly_prove::{Certificate, Error as ProveError};
+use firefly_store::{
+    Call, Exchange, Flow, FunctionRow, Level, NewRewrite, Rejected, Rewrite, Sample, Status, Store, Task,
+};
+
+use crate::agent::{Agent, Trouble};
+use crate::contract::{self, Before, Proposal, Role};
+use crate::gate::{self, Judged, Proven, Settings};
+use crate::pseudo::{self, Callee, Names};
+use crate::sample::{self, Loaded};
+use crate::text::{count, short};
+
+/// A piece of work during which the whole program ended this many times is left out.
+const TRIES: u32 = 3;
+/// An agent that failed this many times in a row is not asked again in this run.
+const PATIENCE: u32 = 3;
+/// Functions with fewer nodes than this are not shown to a simplifying agent.
+const SMALL: usize = 12;
+
+pub const BUILTIN: &str = "builtin";
+/// How the assumption about places that are not modelled begins.
+pub const HOLES: &str = "no run reaches the places that are not modelled";
+
+pub struct Plan {
+    pub dir: PathBuf,
+    /// Names or addresses. Empty: all.
+    pub functions: Vec<String>,
+    /// No more functions than this.
+    pub limit: Option<usize>,
+    pub jobs: usize,
+    pub settings: Settings,
+    pub take_bounded: bool,
+    /// Lift functions with instructions that are not modelled, and say so.
+    pub holes: bool,
+    /// Simplify again what was simplified in an earlier run.
+    pub again: bool,
+    pub agents: BTreeMap<&'static str, Agent>,
+    /// Answers of a simplifying agent for one function.
+    pub attempts: u32,
+    /// Calls of agents in this run.
+    pub calls: u32,
+    pub total: Option<Duration>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Why a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Done,
+    /// Something is left to do: it was stopped, or out of time or of calls.
+    Open,
+}
+
+struct Shared<'a> {
+    store: Mutex<Store>,
+    plan: &'a Plan,
+    settings: Settings,
+    names: Names,
+    deadline: Option<Instant>,
+    calls: Mutex<u32>,
+    say: &'a (dyn Fn(&str) + Sync),
+    /// An error that ends the whole run.
+    fatal: Mutex<Option<String>>,
+    /// Failures in a row of each role; `u32::MAX`: not asked any more.
+    failures: Mutex<[u32; 3]>,
+}
+
+impl Shared<'_> {
+    fn store(&self) -> MutexGuard<'_, Store> {
+        // Every change is a transaction: a panic elsewhere leaves nothing half done.
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn failures(&self) -> MutexGuard<'_, [u32; 3]> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stopped(&self) -> bool {
+        self.plan.cancel.load(Ordering::Relaxed)
+            || self.deadline.is_some_and(|d| Instant::now() > d)
+            || self.fatal.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    fn fail(&self, e: String) {
+        self.fatal.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+    }
+}
+
+fn row(f: &firefly_lift::Found) -> FunctionRow {
+    FunctionRow {
+        addr: f.addr,
+        name: short(&f.name, 300),
+        size: f.size,
+        how: serde_json::to_value(f.how).ok().and_then(|v| v.as_str().map(Into::into)).unwrap_or_default(),
+        status: Status::Found,
+        reason: None,
+        original: None,
+        assumptions: vec![],
+    }
+}
+
+/// Lifts a function. With `holes`, one that has places that are not modelled is lifted with these left out, and
+/// an assumption says so.
+pub fn lift(image: &Image, addr: u64, holes: bool) -> Result<firefly_lift::Lifted, firefly_lift::Refusal> {
+    let whole = firefly_lift::lift(image, addr, &Limits::default());
+    let Err(first) = whole else { return whole };
+    if !holes {
+        return Err(first);
+    }
+    let limits = Limits { holes: true, ..Limits::default() };
+    let mut l = firefly_lift::lift(image, addr, &limits).map_err(|_| first)?;
+    let list: Vec<String> = l.holes.iter().take(5).map(ToString::to_string).collect();
+    let more = l.holes.len().saturating_sub(list.len());
+    let more = if more > 0 { format!("; and {more} more") } else { String::new() };
+    l.assumptions.push(format!("{HOLES}: {}{more}", list.join("; ")));
+    Ok(l)
+}
+
+/// Whether some way leads to a place that is not modelled.
+pub fn has_hole(f: &Function) -> bool {
+    f.blocks.iter().any(|b| b.term == Some(firefly_ir::Term::Trap(TRAP_HOLE)))
+}
+
+/// What the lift assumed and what the comparison assumed. If the simplified function was proven to be the same and
+/// has no place that is not modelled, the original does not reach one either.
+pub fn assumptions(f: &FunctionRow, r: Option<&Rewrite>) -> Vec<String> {
+    let clean = r.is_some_and(|r| r.level == Level::Proven && text::parse(&r.text).is_ok_and(|f| !has_hole(&f)));
+    let mut out: Vec<String> = f.assumptions.iter().filter(|a| !(clean && a.starts_with(HOLES))).cloned().collect();
+    for a in r.iter().flat_map(|r| &r.assumptions) {
+        if !out.contains(a) {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+fn flows(image: &Image, addr: u64, holes: bool) -> Vec<Flow> {
+    let Ok(c) = firefly_lift::cfg(image, addr, &Limits { holes, ..Limits::default() }) else { return vec![] };
+    let edge = |from: u64, e: &Edge| match e {
+        Edge::Block(a) => Flow { from, to: Some(*a), kind: "block".into() },
+        Edge::Tail(a) => Flow { from, to: Some(*a), kind: "tail".into() },
+        Edge::Computed => Flow { from, to: None, kind: "computed".into() },
+        Edge::Unknown => Flow { from, to: None, kind: "unknown".into() },
+    };
+    c.blocks.iter().flat_map(|b| b.next.iter().map(|e| edge(b.addr, e))).collect()
+}
+
+/// The names of all functions that are known, and how many arguments they take.
+pub fn names(store: &Store) -> firefly_store::Result<Names> {
+    let mut names = Names::default();
+    for c in store.calls()? {
+        if let (Some(to), Some(name)) = (c.to, c.name) {
+            names.functions.insert(to, Callee { name: short(&name, 80), arguments: None });
+        }
+    }
+    for f in store.functions()? {
+        let read = f.original.as_deref().and_then(|t| text::parse(t).ok());
+        let arguments = read.as_ref().map(pseudo::arguments);
+        names.functions.insert(f.addr, Callee { name: short(&f.name, 80), arguments });
+    }
+    Ok(names)
+}
+
+fn stack_arguments(store: &Store) -> firefly_store::Result<BTreeMap<u64, u32>> {
+    let mut out = BTreeMap::new();
+    for f in store.functions()? {
+        // Where a part is not modelled it may take more.
+        if let Some(l) = f.original.as_deref().and_then(|t| text::parse(t).ok()).filter(|l| !has_hole(l))
+            && let Some(n) = firefly_simplify::stack_arguments(&l)
+        {
+            out.insert(f.addr, n);
+        }
+    }
+    Ok(out)
+}
+
+/// Does all that is left to do.
+pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<Ended, String> {
+    let text = |e: firefly_store::Error| e.to_string();
+    let version = plan.settings.solver.version().map_err(|e| e.to_string())?;
+    let mut store = Store::open(&plan.dir, &sample.about).map_err(text)?;
+    store.set_meta("solver", &version).map_err(text)?;
+    let addrs = choose(&mut store, sample, plan)?;
+    store.plan("lift", &addrs).map_err(text)?;
+    if plan.again {
+        for stage in ["simplify", "agent", "annotate", "review"] {
+            store.redo(stage).map_err(text)?;
+        }
+    }
+    let mut shared = Shared {
+        store: Mutex::new(store),
+        plan,
+        settings: Settings { cancel: Some(plan.cancel.clone()), ..plan.settings.clone() },
+        names: Names::default(),
+        deadline: plan.total.map(|t| Instant::now() + t),
+        calls: Mutex::new(plan.calls),
+        say,
+        fatal: Mutex::new(None),
+        failures: Mutex::new([0; 3]),
+    };
+    let image = &sample.image;
+    stage(&shared, "lift", &|s, t| lift_one(s, image, t));
+    let lifted: Vec<u64> = {
+        let store = shared.store();
+        let all = store.functions().map_err(text)?;
+        all.iter().filter(|f| f.status == Status::Lifted && addrs.contains(&f.addr)).map(|f| f.addr).collect()
+    };
+    if !shared.stopped() {
+        let known = names(&shared.store()).map_err(text)?;
+        shared.names = known;
+        let known = stack_arguments(&shared.store()).map_err(text)?;
+        shared.settings.callee_args = known;
+        shared.store().plan("simplify", &lifted).map_err(text)?;
+        stage(&shared, "simplify", &simplify_one);
+    }
+    for (role, name, work) in [
+        (Role::Simplifier, "agent", &agent_one as &(dyn Fn(&Shared, &Task) -> Done + Sync)),
+        (Role::Annotator, "annotate", &annotate_one),
+        (Role::Reviewer, "review", &review_one),
+    ] {
+        if plan.agents.contains_key(role.name()) && !shared.stopped() {
+            shared.store().plan(name, &lifted).map_err(text)?;
+            stage(&shared, name, work);
+        }
+    }
+    if let Some(e) = shared.fatal.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        return Err(e);
+    }
+    let open = shared.store().progress().map_err(text)?.values().any(|p| p.0 > 0);
+    Ok(if open { Ended::Open } else { Ended::Done })
+}
+
+/// Which functions are looked at, by address.
+fn choose(store: &mut Store, sample: &Loaded, plan: &Plan) -> Result<Vec<u64>, String> {
+    let mut found: Vec<firefly_lift::Found> = if plan.functions.is_empty() {
+        firefly_lift::functions(&sample.image).into_iter().filter(|f| !f.stub).collect()
+    } else {
+        plan.functions.iter().map(|f| sample::find(&sample.image, f)).collect::<Result<_, _>>()?
+    };
+    if found.is_empty() {
+        let notes = sample.image.notes.iter().map(|n| short(n, 200)).collect::<Vec<_>>().join("; ");
+        return Err(format!(
+            "no function was found in {}{}{notes}. An address can be given with --function 0x...",
+            sample.about.name,
+            if notes.is_empty() { "" } else { ": " }
+        ));
+    }
+    if let Some(n) = plan.limit {
+        found.truncate(n);
+    }
+    let rows: Vec<FunctionRow> = found.iter().map(row).collect();
+    store.add_functions(&rows).map_err(|e| e.to_string())?;
+    Ok(rows.iter().map(|r| r.addr).collect())
+}
+
+/// What became of a task.
+enum Done {
+    Finished(String),
+    /// To be done in a later run.
+    Later(String),
+}
+
+type Work<'a> = &'a (dyn Fn(&Shared, &Task) -> Done + Sync);
+
+fn stage(s: &Shared, name: &str, work: Work) {
+    let total = match s.store().progress() {
+        Ok(p) => p.get(name).map_or(0, |p| p.0) as usize,
+        Err(e) => return s.fail(e.to_string()),
+    };
+    if total == 0 {
+        return;
+    }
+    let what = match name {
+        "lift" => "lifting",
+        "simplify" => "simplifying and checking",
+        "agent" => "asking the simplifying agent about",
+        "annotate" => "asking the annotating agent about",
+        _ => "asking the reviewing agent about",
+    };
+    (s.say)(&format!("{what} {}", count(total, "function")));
+    let later = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..s.plan.jobs.clamp(1, total) {
+            scope.spawn(|| {
+                while !s.stopped() {
+                    let task = match s.store().take(name) {
+                        Ok(Some(t)) => t,
+                        Ok(None) => return,
+                        Err(e) => return s.fail(e.to_string()),
+                    };
+                    let done = if task.tries > TRIES {
+                        Done::Finished(format!("given up: the program ended {TRIES} times during this work"))
+                    } else {
+                        // One function that brings out a mistake of ours must not take the others along.
+                        catch_unwind(AssertUnwindSafe(|| work(s, &task))).unwrap_or_else(|_| {
+                            Done::Finished("an internal error: please report it with the function".into())
+                        })
+                    };
+                    match done {
+                        Done::Finished(note) => {
+                            if let Err(e) = s.store().finish(&task, &note) {
+                                s.fail(e.to_string());
+                            }
+                        }
+                        // Not before the end of the stage: it would be taken again at once.
+                        Done::Later(note) => {
+                            later.lock().unwrap_or_else(PoisonError::into_inner).push((task, note));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    for (task, note) in later.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        // It was not the fault of the function.
+        let task = Task { tries: task.tries.saturating_sub(1), ..task };
+        if let Err(e) = s.store().reopen(&task, &note) {
+            s.fail(e.to_string());
+        }
+    }
+}
+
+fn lift_one(s: &Shared, image: &Image, t: &Task) -> Done {
+    let known = match s.store().function(t.function) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Done::Finished("not a known function".into()),
+        Err(e) => {
+            s.fail(e.to_string());
+            return Done::Later(String::new());
+        }
+    };
+    let (row, flow, calls) = match lift(image, t.function, s.plan.holes) {
+        Ok(l) => {
+            let calls = l.calls.iter().map(|c| Call {
+                from: t.function,
+                site: c.addr,
+                to: c.target,
+                name: c.name.as_ref().map(|n| short(n, 300)),
+                tail: c.tail,
+            });
+            let flow = flows(image, t.function, !l.holes.is_empty());
+            let row = FunctionRow {
+                status: Status::Lifted,
+                original: Some(l.function.to_string()),
+                assumptions: l.assumptions,
+                ..known
+            };
+            (row, flow, calls.collect())
+        }
+        Err(e) => {
+            (s.say)(&format!("  {}: not lifted: {e}", known.name));
+            (FunctionRow { status: Status::Refused, reason: Some(short(&e.to_string(), 500)), ..known }, vec![], vec![])
+        }
+    };
+    if let Err(e) = s.store().set_lifted(&row, &flow, &calls) {
+        s.fail(e.to_string());
+        return Done::Later(String::new());
+    }
+    Done::Finished(String::new())
+}
+
+/// A lifted function and its current form.
+struct Current {
+    row: FunctionRow,
+    original: Function,
+    rewrite: Option<Rewrite>,
+    now: Function,
+    proven: Option<Proven>,
+}
+
+fn current(store: &Store, addr: u64) -> Result<Current, String> {
+    let row = store.function(addr).map_err(|e| e.to_string())?.ok_or("not a known function")?;
+    let text = row.original.as_deref().ok_or("the function was not lifted")?;
+    let original = text::parse(text).map_err(|e| format!("the stored function cannot be read: {e}"))?;
+    let rewrite = store.current(addr).map_err(|e| e.to_string())?;
+    let mut now = original.clone();
+    let mut proven = None;
+    if let Some(r) = &rewrite {
+        now = text::parse(&r.text).map_err(|e| format!("the stored function cannot be read: {e}"))?;
+        if r.level == Level::Proven
+            && let Some(c) = store.certificate(r.id).map_err(|e| e.to_string())?
+        {
+            let certificates: Vec<Certificate> = serde_json::from_str(&c).map_err(|e| e.to_string())?;
+            proven = Some(Proven { function: now.clone(), assumptions: r.assumptions.clone(), certificates });
+        }
+    }
+    Ok(Current { row, original, rewrite, now, proven })
+}
+
+/// Stores a judged rewrite, or why it was refused.
+pub fn keep(
+    store: &mut Store,
+    addr: u64,
+    j: &Judged,
+    source: &str,
+    patterns: &[String],
+    summary: &str,
+    take_bounded: bool,
+) -> Result<(), String> {
+    let form = j.function.to_string();
+    let e = |e: firefly_store::Error| e.to_string();
+    if j.level != Some(Level::Proven) {
+        // Also kept as refused: the log says what was tried.
+        let outcome = if j.refuted.is_some() { "refuted" } else { "unknown" };
+        let r = Rejected {
+            function: addr,
+            source: source.into(),
+            text: form.clone(),
+            outcome: outcome.into(),
+            why: j.why(),
+            created: 0,
+        };
+        if j.refuted.is_some() || !(j.level == Some(Level::Bounded) && take_bounded) {
+            store.reject(&r).map_err(e)?;
+        }
+    }
+    let Some(level) = j.level else { return Ok(()) };
+    let packed = if level == Level::Proven { Some(gate::pack(&j.certificates)?) } else { None };
+    let new = NewRewrite {
+        function: addr,
+        level,
+        text: &form,
+        source,
+        patterns,
+        summary,
+        assumptions: &j.assumptions,
+        limit: j.limit.as_deref(),
+        runs: j.runs,
+        certificate: packed.as_ref().map(|p| (p.0.as_str(), p.1.as_slice())),
+        take_bounded,
+    };
+    store.add_rewrite(&new).map_err(e)?;
+    Ok(())
+}
+
+fn sizes(a: &Function, b: &Function) -> String {
+    let (a, b) = (firefly_simplify::size(a), firefly_simplify::size(b));
+    format!("blocks {} -> {}, expression nodes {} -> {}", a.blocks, b.blocks, a.nodes, b.nodes)
+}
+
+fn simplify_one(s: &Shared, t: &Task) -> Done {
+    let read = current(&s.store(), t.function);
+    let c = match read {
+        Ok(c) => c,
+        Err(e) => return Done::Finished(e),
+    };
+    let built = match gate::builtin(&c.original, &s.settings) {
+        Ok(b) => b,
+        Err(ProveError::Cancelled) => return Done::Later("stopped".into()),
+        Err(ProveError::Input(e)) => return Done::Finished(e),
+        Err(ProveError::Solver(e)) => {
+            s.fail(e.clone());
+            return Done::Later(e);
+        }
+    };
+    let Some(b) = built else {
+        (s.say)(&format!("  {}: nothing to simplify", c.row.name));
+        return Done::Finished("nothing to simplify".into());
+    };
+    let j = &b.judged;
+    let kept = keep(&mut s.store(), t.function, j, BUILTIN, &b.patterns, "", s.plan.take_bounded);
+    if let Err(e) = kept {
+        s.fail(e.clone());
+        return Done::Later(e);
+    }
+    let word = j.word();
+    let what = b.patterns.join(", ");
+    (s.say)(&match j.level {
+        Some(Level::Proven) => format!("  {}: proven; {}; {what}", c.row.name, sizes(&c.original, &j.function)),
+        _ => format!("  {}: {word}, not taken: {}", c.row.name, short(&j.why(), 200)),
+    });
+    Done::Finished(word.into())
+}
+
+/// One call of an agent, with its place in the transcript. `Err(None)`: not now, but later.
+fn ask(s: &Shared, role: Role, function: u64, prompt: &str) -> Result<(i64, String), Option<String>> {
+    let set = |n: u32| std::mem::replace(&mut s.failures()[role as usize], n);
+    if s.stopped() || s.failures()[role as usize] == u32::MAX {
+        return Err(None);
+    }
+    let agent = &s.plan.agents[role.name()];
+    // Take one from the budget, if there is one.
+    let left = {
+        let mut calls = s.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = *calls > 0;
+        *calls = calls.saturating_sub(1);
+        left
+    };
+    if !left {
+        if set(u32::MAX) != u32::MAX {
+            (s.say)("  the budget of agent calls is used up (--calls); the rest is left for the next run");
+        }
+        return Err(None);
+    }
+    let start = Instant::now();
+    let answer = agent.ask(prompt, &s.plan.cancel);
+    let mut x = Exchange {
+        id: 0,
+        created: 0,
+        role: role.name().into(),
+        agent: agent.command.clone(),
+        function: Some(function),
+        prompt: prompt.into(),
+        answer: String::new(),
+        outcome: "answered".into(),
+        ms: start.elapsed().as_millis() as u64,
+    };
+    match &answer {
+        Ok(a) => x.answer.clone_from(a),
+        Err(e) => x.outcome = e.to_string(),
+    }
+    let id = match s.store().add_exchange(&x) {
+        Ok(id) => id,
+        Err(e) => {
+            s.fail(e.to_string());
+            return Err(None);
+        }
+    };
+    match answer {
+        Ok(a) => {
+            set(0);
+            Ok((id, a))
+        }
+        Err(Trouble::Cancelled) => Err(None),
+        Err(Trouble::Unusable(e)) => {
+            if set(u32::MAX) != u32::MAX {
+                (s.say)(&format!("  {e}"));
+            }
+            Err(None)
+        }
+        Err(Trouble::Failed(e)) => {
+            let last = s.failures()[role as usize];
+            if last == u32::MAX {
+                return Err(None);
+            }
+            set(if last + 1 >= PATIENCE { u32::MAX } else { last + 1 });
+            if last + 1 >= PATIENCE {
+                (s.say)(&format!("  the {} failed {PATIENCE} times in a row and is not asked again: {e}", role.name()));
+                return Err(None);
+            }
+            Err(Some(e))
+        }
+    }
+}
+
+fn say_outcome(s: &Shared, exchange: i64, outcome: &str) {
+    if let Err(e) = s.store().set_outcome(exchange, outcome) {
+        s.fail(e.to_string());
+    }
+}
+
+fn agent_one(s: &Shared, t: &Task) -> Done {
+    let read = current(&s.store(), t.function);
+    let mut c = match read {
+        Ok(c) => c,
+        Err(e) => return Done::Finished(e),
+    };
+    if firefly_simplify::size(&c.now).nodes < SMALL {
+        return Done::Finished("small enough".into());
+    }
+    let mut before: Option<Before> = None;
+    let mut note = "no attempt".to_string();
+    for _ in 0..s.plan.attempts {
+        let prompt = contract::simplifier(&c.now, &facts(s, &c), before.as_ref());
+        let (id, answer) = match ask(s, Role::Simplifier, t.function, &prompt) {
+            Ok(a) => a,
+            Err(None) => return Done::Later("not finished".into()),
+            Err(Some(e)) => {
+                note = e;
+                continue;
+            }
+        };
+        let (function, patterns, summary) = match contract::read_simplifier(&answer) {
+            Ok(Proposal::Nothing) => {
+                say_outcome(s, id, "nothing to simplify");
+                note = "nothing to simplify".into();
+                break;
+            }
+            Ok(Proposal::Change { function, patterns, summary }) => (function, patterns, summary),
+            Err(e) => {
+                say_outcome(s, id, &format!("malformed: {e}"));
+                note.clone_from(&e);
+                before = Some(Before { proposal: None, problem: e });
+                continue;
+            }
+        };
+        let function = Function { name: c.original.name.clone(), addr: c.original.addr, ..function };
+        let form = function.to_string();
+        let size = |f: &Function| firefly_simplify::size(f).nodes;
+        let refuted = match s.store().refuted(t.function, &form) {
+            Ok(r) => r,
+            Err(e) => {
+                s.fail(e.to_string());
+                return Done::Later(String::new());
+            }
+        };
+        let problem = if let Some(why) = refuted {
+            format!("this was refused before: {why}")
+        } else if size(&function) >= size(&c.now) {
+            format!("not simpler: it has {} expression nodes, and the function has {}", size(&function), size(&c.now))
+        } else {
+            let j = match gate::judge(&c.original, c.proven.as_ref(), &function, &s.settings) {
+                Ok(j) => j,
+                Err(ProveError::Cancelled) => return Done::Later("stopped".into()),
+                Err(ProveError::Solver(e)) => {
+                    s.fail(e.clone());
+                    return Done::Later(e);
+                }
+                // Another calling convention, for example.
+                Err(ProveError::Input(e)) => {
+                    say_outcome(s, id, &format!("malformed: {e}"));
+                    note.clone_from(&e);
+                    before = Some(Before { proposal: Some(form), problem: e });
+                    continue;
+                }
+            };
+            let source = Role::Simplifier.name();
+            if let Err(e) = keep(&mut s.store(), t.function, &j, source, &patterns, &summary, s.plan.take_bounded) {
+                s.fail(e.clone());
+                return Done::Later(e);
+            }
+            note = j.word().into();
+            if j.level == Some(Level::Proven) {
+                say_outcome(s, id, "proven");
+                (s.say)(&format!("  {}: proven; {}; proposed by the agent", c.row.name, sizes(&c.now, &function)));
+                break;
+            }
+            explain(&j)
+        };
+        say_outcome(s, id, &problem);
+        (s.say)(&format!("  {}: the proposal of the agent was refused: {}", c.row.name, short(&problem, 160)));
+        before = Some(Before { proposal: Some(form), problem });
+        // Somebody else may have changed it meanwhile: a form taken over MCP.
+        if let Ok(new) = current(&s.store(), t.function) {
+            c = new;
+        }
+    }
+    Done::Finished(note)
+}
+
+/// What an agent is told about a proposal that did not pass.
+pub fn explain(j: &Judged) -> String {
+    match &j.refuted {
+        Some(x) => {
+            let mut p = format!("the functions differ: {}\non this input:", x.difference);
+            for v in x.input.regs.iter().filter(|v| v.value != 0) {
+                p += &format!("\n  {} = {:#x}", v.loc, v.value);
+            }
+            for (a, b) in x.input.memory.iter().take(32) {
+                p += &format!("\n  mem8[{a:#x}] = {b:#x}");
+            }
+            p + "\n(registers that are not listed are 0)"
+        }
+        None => format!(
+            "there is no proof that it is the same, although {} runs showed no difference: {}. A form that is closer \
+             to the function may be provable",
+            j.runs,
+            j.why()
+        ),
+    }
+}
+
+/// What is known about a function beside its code.
+fn facts(s: &Shared, c: &Current) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(r) = &c.rewrite {
+        out.push(format!("the function was simplified already ({}): {}", r.level.word(), r.patterns.join(", ")));
+    }
+    if let Ok(calls) = s.store().calls() {
+        let mut seen = Vec::new();
+        for x in calls.iter().filter(|x| x.from == c.row.addr) {
+            let known = x.to.and_then(|t| s.names.functions.get(&t)).map(|n| n.name.clone());
+            if let Some(n) = x.name.clone().or(known)
+                && !seen.contains(&n)
+            {
+                match x.to {
+                    Some(t) => out.push(format!("{t:#x} is {n}")),
+                    None => out.push(format!("a call goes to {n}")),
+                }
+                seen.push(n);
+            }
+        }
+    }
+    out.truncate(40);
+    out
+}
+
+fn annotate_one(s: &Shared, t: &Task) -> Done {
+    let read = current(&s.store(), t.function);
+    let c = match read {
+        Ok(c) => c,
+        Err(e) => return Done::Finished(e),
+    };
+    let prompt = contract::annotator(&pseudo::pseudo_c(&c.now, &s.names), &facts(s, &c));
+    let mut note = String::new();
+    for _ in 0..2 {
+        let (id, answer) = match ask(s, Role::Annotator, t.function, &prompt) {
+            Ok(a) => a,
+            Err(None) => return Done::Later("not finished".into()),
+            Err(Some(e)) => {
+                note = e;
+                continue;
+            }
+        };
+        match contract::read_annotator(&answer) {
+            Ok(r) => {
+                let why = r.why.unwrap_or_default();
+                let all = [("name", &r.name), ("signature", &r.signature), ("comment", &r.comment)];
+                for (kind, text) in all.iter().filter_map(|(k, t)| t.as_ref().map(|t| (k, t))) {
+                    let added = s.store().add_note(t.function, kind, text, Role::Annotator.name(), &why);
+                    if let Err(e) = added {
+                        s.fail(e.to_string());
+                        return Done::Later(String::new());
+                    }
+                }
+                say_outcome(s, id, "taken as a guess");
+                return Done::Finished(String::new());
+            }
+            Err(e) => {
+                say_outcome(s, id, &format!("malformed: {e}"));
+                note = e;
+            }
+        }
+    }
+    Done::Finished(note)
+}
+
+fn review_one(s: &Shared, t: &Task) -> Done {
+    let read = current(&s.store(), t.function);
+    let c = match read {
+        Ok(c) => c,
+        Err(e) => return Done::Finished(e),
+    };
+    let notes = match s.store().notes() {
+        Ok(n) => n,
+        Err(e) => {
+            s.fail(e.to_string());
+            return Done::Later(String::new());
+        }
+    };
+    let open: Vec<_> = notes.into_iter().filter(|n| n.addr == t.function && n.agreed.is_none()).collect();
+    if open.is_empty() {
+        return Done::Finished("nothing to review".into());
+    }
+    let list: Vec<_> = open.iter().enumerate().map(|(i, n)| (i + 1, n.kind.clone(), n.text.clone())).collect();
+    let prompt = contract::reviewer(&pseudo::pseudo_c(&c.now, &s.names), &list);
+    let mut note = String::new();
+    for _ in 0..2 {
+        let (id, answer) = match ask(s, Role::Reviewer, t.function, &prompt) {
+            Ok(a) => a,
+            Err(None) => return Done::Later("not finished".into()),
+            Err(Some(e)) => {
+                note = e;
+                continue;
+            }
+        };
+        match contract::read_reviewer(&answer, open.len()) {
+            Ok(reviews) => {
+                for r in &reviews {
+                    if let Err(e) = s.store().review(open[r.note - 1].id, r.agree, &r.why) {
+                        s.fail(e.to_string());
+                        return Done::Later(String::new());
+                    }
+                }
+                say_outcome(s, id, "taken");
+                return Done::Finished(String::new());
+            }
+            Err(e) => {
+                say_outcome(s, id, &format!("malformed: {e}"));
+                note = e;
+            }
+        }
+    }
+    Done::Finished(note)
+}
+
+/// The sample of a folder, and whether it is this one.
+pub fn belongs(store: &Store, sample: &Sample) -> bool {
+    store.sample().is_ok_and(|s| s.is_some_and(|s| s.sha256 == sample.sha256))
+}

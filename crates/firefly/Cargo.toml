@@ -10,10 +10,20 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+clap = { version = "4", features = ["derive", "wrap_help"] }
+clap_complete = "4"
+ctrlc = { version = "3", features = ["termination"] }
 firefly-ir = { path = "../firefly-ir" }
 firefly-lift = { path = "../firefly-lift" }
 firefly-prove = { path = "../firefly-prove" }
 firefly-simplify = { path = "../firefly-simplify" }
+firefly-store = { path = "../firefly-store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [lints]
 workspace = true

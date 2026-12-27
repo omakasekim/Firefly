@@ -201,6 +201,8 @@ pub struct Note {
     pub reason: String,
     /// `None`: not reviewed. Else whether the reviewer agreed.
     pub agreed: Option<bool>,
+    /// What the reviewer said.
+    pub review: String,
 }
 
 /// An attempt that led to nothing, for the log and so that it is not made again.
@@ -296,7 +298,8 @@ create table questions(rewrite integer not null references rewrites(id), name te
   primary key(rewrite, name)) without rowid;
 create table notes(
   id integer primary key, addr integer not null, kind text not null, text text not null, source text not null,
-  reason text not null, agreed integer, created integer not null, unique(addr, kind, text));
+  reason text not null, agreed integer, review text not null default '', created integer not null,
+  unique(addr, kind, text));
 create table rejected(
   id integer primary key, function integer not null, source text not null, text text not null,
   sha256 text not null, outcome text not null, why text not null, created integer not null);
@@ -684,15 +687,15 @@ impl Store {
         Ok(self.db.query_row(q, params![int(a), kind, text], |r| r.get(0))?)
     }
 
-    pub fn review(&self, note: i64, agreed: bool) -> Result<()> {
-        self.db.execute("update notes set agreed = ?2 where id = ?1", params![note, agreed])?;
+    pub fn review(&self, note: i64, agreed: bool, why: &str) -> Result<()> {
+        self.db.execute("update notes set agreed = ?2, review = ?3 where id = ?1", params![note, agreed, why])?;
         Ok(())
     }
 
     pub fn notes(&self) -> Result<Vec<Note>> {
-        let mut q = self
-            .db
-            .prepare("select id, addr, kind, text, source, reason, agreed from notes order by addr < 0, addr, id")?;
+        let mut q = self.db.prepare(
+            "select id, addr, kind, text, source, reason, agreed, review from notes order by addr < 0, addr, id",
+        )?;
         let rows = q.query_map([], |r| {
             Ok(Note {
                 id: r.get(0)?,
@@ -702,6 +705,7 @@ impl Store {
                 source: r.get(4)?,
                 reason: r.get(5)?,
                 agreed: r.get(6)?,
+                review: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -725,6 +729,12 @@ impl Store {
             ],
         )?;
         Ok(self.db.last_insert_rowid())
+    }
+
+    /// What became of an answer.
+    pub fn set_outcome(&self, exchange: i64, outcome: &str) -> Result<()> {
+        self.db.execute("update exchanges set outcome = ?2 where id = ?1", params![exchange, outcome])?;
+        Ok(())
     }
 
     pub fn exchanges(&self) -> Result<Vec<Exchange>> {
@@ -791,10 +801,19 @@ impl Store {
 
     fn set_task(&self, task: &Task, state: &str, note: &str) -> Result<()> {
         self.db.execute(
-            "update tasks set state = ?3, note = ?4 where function = ?1 and stage = ?2",
-            params![int(task.function), task.stage, state, note],
+            "update tasks set state = ?3, note = ?4, tries = ?5 where function = ?1 and stage = ?2",
+            params![int(task.function), task.stage, state, note, task.tries],
         )?;
         Ok(())
+    }
+
+    /// What was said about finished work: stage and note, by function.
+    pub fn task_notes(&self, function: u64) -> Result<Vec<(String, String)>> {
+        let mut q = self.db.prepare(
+            "select stage, note from tasks where function = ?1 and state = 'done' and note != '' order by stage",
+        )?;
+        let rows = q.query_map([int(function)], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Opens finished tasks of a stage again.
