@@ -124,13 +124,22 @@ impl Val {
         }
     }
 
-    fn has(&self, x: u64) -> bool {
+    pub fn has(&self, x: u64) -> bool {
         match self {
             Val::Set(v) => v.binary_search(&x).is_ok(),
             Val::Range(a, b) => (*a..=*b).contains(&x),
             Val::Bits(z, o) => x & z == 0 && x & o == *o,
             _ => true,
         }
+    }
+
+    /// Whether this leaves fewer numbers than the other one, as far as it is easy to see.
+    pub fn is_less(&self, o: &Val) -> bool {
+        let span = |v: &Val| match v.list() {
+            Some(l) => l.len() as u64 - 1,
+            None => v.bounds().1 - v.bounds().0,
+        };
+        span(self) < span(o)
     }
 
     /// What is in one of them.
@@ -356,9 +365,15 @@ pub(crate) fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
     match (op, &a, &b) {
         (_, Expr::Const(w, x), Expr::Const(_, y)) => Expr::int(*w, eval::bin(op, *w, *x, *y)),
         (Sub, _, Expr::Const(w, y)) => bin(Add, a, Expr::int(*w, y.wrapping_neg())),
-        (Add | Or | Xor, Expr::Const(..), _) => bin(op, b, a),
+        (Add | And | Or | Xor, Expr::Const(..), _) => bin(op, b, a),
         (Add | Or | Xor | Shl | LShr | AShr, _, Expr::Const(_, 0)) => a,
         (Mul, _, Expr::Const(_, 1)) => a,
+        // The lowest bits, which are the same whether they are taken from a byte or from the whole register.
+        (And, _, Expr::Const(w, m)) if m & m.wrapping_add(1) == 0 => match m.count_ones() as Width {
+            0 => b,
+            n if n == *w => a,
+            n => zext(*w, extract(n - 1, 0, a)),
+        },
         (Add, Expr::Bin(Add, x, y), Expr::Const(w, k)) if matches!(**y, Expr::Const(..)) => {
             let Expr::Const(_, j) = **y else { return Expr::bin(op, a, b) };
             bin(Add, (**x).clone(), Expr::int(*w, j.wrapping_add(*k)))
@@ -449,7 +464,8 @@ mod tests {
         let (pick, twice, half) = (rnd(1 << 20), rnd(4) == 0, rnd(2) == 0);
         match kind {
             0 => {
-                let v = [0, 1, u128::MAX, u128::from(pick), u128::from(mix(pick)) << 32][pick as usize % 5];
+                let lowest = mask((pick >> 3) as Width % w);
+                let v = [0, 1, u128::MAX, u128::from(pick), u128::from(mix(pick)) << 32, lowest][pick as usize % 6];
                 (Expr::int(w, v), Expr::int(w, v))
             }
             1 => (Expr::Loc(Loc::Tmp(pick as u32 % 3, w)), Expr::Loc(Loc::Tmp(pick as u32 % 3, w))),

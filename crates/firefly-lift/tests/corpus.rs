@@ -118,11 +118,13 @@ fn other_files() {
             .collect();
         let mut emu = Emulator::new(&image, 0, 0);
         let mut ends: BTreeMap<String, usize> = BTreeMap::new();
-        let (mut lifted, mut compared, mut strange) = (0, 0, 0);
+        let (mut lifted, mut open, mut compared, mut strange) = (0, 0, 0, 0);
         let all: Vec<_> = functions(&image).into_iter().filter(|f| !f.stub).collect();
         for f in &all {
-            let Ok(l) = lift(&image, f.addr, &Limits::default()) else { continue };
-            lifted += 1;
+            // Also those with places that are not modelled: whatever does not come there has to be right.
+            let Ok(l) = lift(&image, f.addr, &Limits { holes: true, ..Limits::default() }) else { continue };
+            lifted += usize::from(l.holes.is_empty());
+            open += usize::from(!l.holes.is_empty());
             let (mut done, mut second) = (false, false);
             let whole = |e: Stop| matches!(e, Stop::Back | Stop::Trap(_));
             for (n, s) in states.iter().enumerate() {
@@ -143,8 +145,8 @@ fn other_files() {
             strange += usize::from(second);
         }
         println!(
-            "{name}: {} functions, {lifted} lifted, {compared} compared up to the end, {strange} with strangers in \
-             place of the callees; {ends:?}",
+            "{name}: {} functions, {lifted} lifted, {open} with places that are not modelled, {compared} compared up to the \
+             end, {strange} with strangers in place of the callees; {ends:?}",
             all.len()
         );
         assert!(compared > 0);

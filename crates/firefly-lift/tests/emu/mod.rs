@@ -5,7 +5,7 @@ use firefly_ir::interp::{self, State, World, mix};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use firefly_ir::{Abi, Expr, Flag, Function, Loc, RSP, Stmt, Term};
-use firefly_lift::{Image, Lifted, lift_one};
+use firefly_lift::{Image, Lifted, TRAP_HOLE, lift_one};
 use iced_x86::{Decoder, Instruction, Mnemonic, OpKind};
 
 pub const BACK: u64 = 0x1234_5678_9000;
@@ -19,10 +19,14 @@ pub enum Stop {
     Steps,
     /// Something the emulator cannot run: an instruction that is not lifted.
     Cannot,
+    /// The lifted function came to one of the places that it names as not modelled, and the emulator went on.
+    Hole,
 }
 
 /// How a call ends of which the lifted function says that it does not return.
 const GONE: u8 = 254;
+/// How [`cut`] marks the way of a switch that is said to be impossible.
+const NEVER: u8 = 253;
 
 /// Where a function calls others: at these instructions, and by a jump to the start of these functions.
 #[derive(Default)]
@@ -366,10 +370,17 @@ pub fn bare(seed: u64) -> State {
     s
 }
 
-/// The function with an end in place of every call that does not return, and where these calls are.
+/// The function with an end in place of every call that does not return, and where these calls are. What a switch does
+/// with a value that it cannot have gets an end of its own: unlike a place that is not modelled, nobody may come there.
 fn cut(l: &Lifted) -> (Function, BTreeSet<u64>) {
     let mut f = l.function.clone();
-    let ends: Vec<bool> = f.blocks.iter().map(|b| matches!(b.term, Some(Term::Trap(GONE)))).collect();
+    for b in f.blocks.iter_mut().filter(|b| b.addr.is_none() && b.term == Some(Term::Trap(TRAP_HOLE))) {
+        b.term = Some(Term::Trap(NEVER));
+    }
+    let gone = |k: usize| f.blocks[k].term == Some(Term::Trap(GONE));
+    // Between the call and its end there may be a block in which the auxiliary carry flag gets any value.
+    let on = |b: &firefly_ir::Block| matches!(b.term, Some(Term::Goto(k)) if b.addr.is_none() && gone(k));
+    let ends: Vec<bool> = f.blocks.iter().enumerate().map(|(k, b)| gone(k) || on(b)).collect();
     for b in &mut f.blocks {
         if matches!(b.term, Some(Term::Call(_, k)) if ends[k]) {
             b.term = Some(Term::Trap(GONE));
@@ -427,7 +438,9 @@ fn compare(emu: &mut Emulator, l: &Lifted, s: &State, steps: usize) -> Result<St
     let mut real = s.clone();
     let end = emu.run(l.function.addr, BACK, &mut real);
     emu.sites = Sites::default();
-    if matches!(end, Stop::Steps | Stop::Cannot) {
+    // Nothing to compare with, but the lifted function may have come to a place that it does not model.
+    let open = matches!(end, Stop::Steps | Stop::Cannot);
+    if open && l.holes.is_empty() {
         return Ok(end);
     }
     let mut ours = s.clone();
@@ -440,6 +453,8 @@ fn compare(emu: &mut Emulator, l: &Lifted, s: &State, steps: usize) -> Result<St
     let image = emu.image;
     let mut w = Calls { emu, failed: None };
     let got = match interp::run(&function, &mut ours, &mut w, steps * 2) {
+        interp::End::Trap(TRAP_HOLE) if !l.holes.is_empty() => return Ok(Stop::Hole),
+        _ if open => return Ok(end),
         interp::End::Ret(BACK) => Stop::Back,
         interp::End::Ret(a) => return Err(format!("returns to {a:#x}")),
         interp::End::Trap(n) => Stop::Trap(n),

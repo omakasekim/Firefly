@@ -9,6 +9,7 @@
 //! value: a register at the entry, a result of a load, what several paths bring to a block.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use firefly_ir::{Abi, BinOp, CmpOp, Expr, Flag, Loc, RSP, Stmt, Term, UnOp, Width};
 use iced_x86::{Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, MandatoryPrefix, Mnemonic, OpKind};
@@ -36,7 +37,8 @@ pub(crate) enum Key {
 pub(crate) enum Out {
     Goto(Key),
     If(Expr, Key, Key),
-    Switch(Expr, Vec<(u64, Key)>),
+    /// Where it goes for each value, and for any other one. None if there is no other.
+    Switch(Expr, Vec<(u64, Key)>, Option<Key>),
     Call(Expr, Key),
     /// A jump that leaves the function for an address that is computed.
     Tail(Expr),
@@ -103,6 +105,33 @@ struct Table {
     rows: Vec<(u64, u64)>,
 }
 
+/// The same for a load of which nobody knows how far the selector goes, or where some rows are none.
+#[derive(Clone, Debug)]
+struct Open {
+    place: Place,
+    bytes: u8,
+    selector: Expr,
+    /// The address, with [`INDEX`] for the selector and nothing else in it that is not known.
+    addr: Expr,
+    /// What is known about the selector, and about so many of its lowest bits.
+    values: Val,
+    parts: Vec<(Width, Val)>,
+}
+
+/// The symbol for the selector in [`Open::addr`]. No other one has this number.
+const INDEX: u32 = 0;
+
+/// A table of jumps: the address of the first row that is used, and where the one for the index 0 is. By the second one
+/// sees that two jumps go through the same table, of which one leaves out some rows.
+type Rows = (u64, u64);
+
+/// What was read of a table whose end is not known: the target for each index, and why there are no more.
+struct Found {
+    table: Open,
+    rows: Vec<(u64, u64)>,
+    why: &'static str,
+}
+
 /// The load that a value follows from.
 struct Origin {
     place: Place,
@@ -138,8 +167,27 @@ pub(crate) struct Explorer<'a> {
     /// One of them is none any more, since another path has come.
     dropped: bool,
     temps: HashMap<(Place, Width), Loc>,
-    /// The loads whose selectors a jump needs. When there are new ones the nodes have to be written again.
-    pub kept: BTreeSet<Place>,
+    /// The loads whose selectors a jump needs.
+    kept: BTreeSet<Place>,
+    /// The same for tables whose end is not known, with the selectors and their temporaries.
+    held: BTreeMap<Place, Vec<(Expr, Loc)>>,
+    /// Counts what is new in these two: then the nodes have to be written again.
+    pub news: usize,
+    /// Loads of the node that is walked. Not those of other nodes: when they change, nobody would come back to the jump.
+    open: HashMap<u32, Open>,
+    /// Whether tables are read whose end is not known.
+    read_on: bool,
+    /// Those that were read, and what is behind their last rows.
+    read: BTreeMap<Rows, u64>,
+    /// Whether a table was looked at in this way, also before the exploration began anew.
+    pub has_read: bool,
+    /// All tables that jumps go through.
+    begins: BTreeSet<Rows>,
+    /// Where functions start as the file has it. Unlike `known` this does not change, and so what a table was taken for
+    /// does not either.
+    starts: Option<BTreeSet<u64>>,
+    /// For such a start: the instructions that one finds from there on, and where that has to be continued.
+    sweeps: HashMap<u64, (BTreeSet<u64>, u64)>,
     /// For a symbol that is `rsp` rounded down: the lowest and highest distance from the `rsp` of the entry.
     aligned: BTreeMap<u32, Option<(i64, i64)>>,
     lifted: HashMap<(u64, Option<bool>), Result<insn::Lifted, String>>,
@@ -149,6 +197,8 @@ pub(crate) struct Explorer<'a> {
     pub(crate) backs: HashMap<u64, bool>,
     tmp: u32,
     pub ins: BTreeMap<Key, State>,
+    /// How large all of these states are together.
+    entries: usize,
     visits: HashMap<Key, u32>,
     leaders: BTreeSet<u64>,
     owner: HashMap<u64, Key>,
@@ -196,6 +246,52 @@ fn size(e: &Expr) -> usize {
     let mut n = 0;
     e.visit(&mut |_| n += 1);
     n
+}
+
+/// The value of an expression in which only [`INDEX`] is not known, for one value of that.
+fn with_index(e: &Expr, k: u64) -> Option<u64> {
+    let mut w = None;
+    e.visit(&mut |x| {
+        if let Expr::Loc(Loc::Tmp(INDEX, n)) = x {
+            w = Some(*n);
+        }
+    });
+    State::default().eval(&replace(e, &sym(INDEX, w?), k)).single()
+}
+
+/// The expression whose lowest bits this one is made of, and how many of them are the same.
+fn lowest(e: &Expr) -> (&Expr, Width) {
+    match e {
+        Expr::Zext(_, a) | Expr::Sext(_, a) => lowest(a),
+        Expr::Extract(hi, 0, a) => {
+            let (a, n) = lowest(a);
+            (a, n.min(hi + 1))
+        }
+        _ => (e, e.width().unwrap_or(0)),
+    }
+}
+
+/// A kept index as a switch asks for it: with 64 bits.
+fn index(temp: Loc) -> Expr {
+    if temp.width() < 64 { Expr::zext(64, Expr::Loc(temp)) } else { Expr::Loc(temp) }
+}
+
+/// What in an address may be the index: what is multiplied, or else each register that is added.
+fn indices(program: &Expr) -> Vec<Expr> {
+    let mut out = Vec::new();
+    program.visit(&mut |e| {
+        if let Expr::Bin(BinOp::Shl | BinOp::Mul, x, k) = e
+            && matches!(**k, Expr::Const(..))
+        {
+            out.push((**x).clone());
+        }
+    });
+    program.visit(&mut |e| {
+        if let Expr::Bin(BinOp::Add, x, y) = e {
+            out.extend([x, y].into_iter().filter(|x| matches!(***x, Expr::Loc(_))).map(|x| (**x).clone()));
+        }
+    });
+    out
 }
 
 fn mentions(e: &Expr, id: u32) -> bool {
@@ -251,11 +347,29 @@ impl State {
         }
     }
 
+    /// How large this is.
+    fn entries(&self) -> usize {
+        self.cells.len() + self.slots.len() + self.syms.len() + self.facts.len()
+    }
+
     fn cell(&self, c: &Cell) -> Val {
         match c {
             Cell::Is(e) => self.eval(e),
             Cell::Within(v) => v.clone(),
         }
+    }
+
+    /// The only symbol in an expression whose value is not known.
+    fn unknown(&self, e: &Expr) -> Option<(u32, Width)> {
+        let mut found = BTreeSet::new();
+        e.visit(&mut |x| {
+            if let Expr::Loc(Loc::Tmp(n, w)) = x
+                && self.syms.get(n).and_then(Val::single).is_none()
+            {
+                found.insert((*n, *w));
+            }
+        });
+        if found.len() == 1 { found.pop_first() } else { None }
     }
 
     fn reg(&self, r: u8) -> Val {
@@ -364,7 +478,14 @@ impl State {
                     x.extend(y);
                     return x;
                 }
-                // One of the two holds.
+                // One of the two holds: the other one if this one cannot.
+                let never = |facts: &[(Expr, Val)]| facts.iter().any(|(e, v)| self.eval(e).meet(v).is_none());
+                if never(&x) {
+                    return y;
+                }
+                if never(&y) {
+                    return x;
+                }
                 x.iter().filter_map(|(e, v)| y.iter().find(|f| f.0 == *e).map(|f| (e.clone(), v.join(&f.1)))).collect()
             }
             Expr::Cmp(op, a, b) => {
@@ -635,20 +756,7 @@ impl Run<'_, '_> {
             let after = Some(from.place);
             return Some(Table { temp: self.x.temp(place, &selector), selector, after, rows });
         }
-        let mut choices = Vec::new();
-        program.visit(&mut |e| {
-            if let Expr::Bin(BinOp::Shl | BinOp::Mul, x, k) = e
-                && matches!(**k, Expr::Const(..))
-            {
-                choices.push((**x).clone());
-            }
-        });
-        program.visit(&mut |e| {
-            if let Expr::Bin(BinOp::Add, x, y) = e {
-                choices.extend([x, y].into_iter().filter(|x| matches!(***x, Expr::Loc(_))).map(|x| (**x).clone()));
-            }
-        });
-        choices.push(program.clone());
+        let choices = indices(program).into_iter().chain([program.clone()]);
         let (selector, rows) = choices.into_iter().find_map(|selector| {
             let x = self.peek(&selector)?;
             let rows = self.s.eval(&x).list()?.into_iter().map(|k| {
@@ -658,6 +766,44 @@ impl Run<'_, '_> {
             Some((selector, rows.collect::<Option<_>>()?))
         })?;
         Some(Table { temp: self.x.temp(place, &selector), selector, after: None, rows })
+    }
+
+    /// What it takes to read a table on: the rows lie one behind the other at a fixed place in read-only memory.
+    fn open(&self, place: Place, n: u8, a: &Expr, program: &Expr) -> Option<Open> {
+        indices(program).into_iter().find_map(|selector| {
+            let index = self.peek(&selector)?;
+            let w = index.width().ok()?;
+            if matches!(index, Expr::Const(..)) {
+                return None;
+            }
+            let mut addr = swap(a, &index, &sym(INDEX, w));
+            let mut ids = BTreeSet::new();
+            addr.visit(&mut |x| {
+                if let Expr::Loc(Loc::Tmp(n, w)) = x {
+                    ids.insert((*n, *w));
+                }
+            });
+            if !ids.remove(&(INDEX, w)) {
+                return None;
+            }
+            for (id, w) in ids {
+                addr = replace(&addr, &sym(id, w), self.s.syms.get(&id)?.single()?);
+            }
+            let values = self.s.eval(&index);
+            let first = values.bounds().0;
+            let at = with_index(&addr, first)?;
+            if with_index(&addr, first.wrapping_add(1))? != at.wrapping_add(n.into()) {
+                return None;
+            }
+            self.x.img.constant(at, n.into())?;
+            // `cmp al, 6` tells something about an index in rax.
+            let (whole, bits) = lowest(&index);
+            let parts = self.s.facts.iter().filter_map(|(e, v)| match e {
+                Expr::Extract(hi, 0, x) if **x == *whole && *hi < bits => Some((hi + 1, v.clone())),
+                _ => None,
+            });
+            Some(Open { place, bytes: n, selector, addr, values, parts: parts.collect() })
+        })
     }
 
     fn load(&mut self, n: u8, a: Expr, place: Place, program: &Expr) -> Expr {
@@ -712,6 +858,11 @@ impl Run<'_, '_> {
         match table {
             Some(t) => self.x.rows.insert(id, (place, t)),
             None => self.x.rows.remove(&id),
+        };
+        let open = if self.x.read_on && matches!(n, 4 | 8) { self.open(place, n, &a, program) } else { None };
+        match open {
+            Some(o) => self.x.open.insert(id, o),
+            None => self.x.open.remove(&id),
         };
         let e = self.renew(id, w, v);
         // So far from the stack pointer that the slots are not followed.
@@ -922,10 +1073,15 @@ fn left_below(r: u8) -> Stmt {
 
 /// An expression with a number in place of one that occurs in it.
 fn replace(e: &Expr, old: &Expr, new: u64) -> Expr {
+    swap(e, old, &Expr::int(old.width().unwrap_or(64), new.into()))
+}
+
+/// An expression with another one of the same width in place of one that occurs in it.
+fn swap(e: &Expr, old: &Expr, new: &Expr) -> Expr {
     if e == old {
-        return Expr::int(e.width().unwrap_or(64), new.into());
+        return new.clone();
     }
-    let f = |e: &Expr| replace(e, old, new);
+    let f = |e: &Expr| swap(e, old, new);
     match e {
         Expr::Const(..) | Expr::Loc(_) => e.clone(),
         Expr::Load(n, a) => Expr::load(*n, f(a)),
@@ -942,8 +1098,22 @@ fn replace(e: &Expr, old: &Expr, new: u64) -> Expr {
 
 type Res<T> = Result<T, Refusal>;
 
+/// Where control goes from a node, and with which state. A table leads to many places with the same one.
+type Outs = Vec<(Key, Rc<State>)>;
+
+/// So many entries may all states of a function have together, each of about 250 bytes. Of 13,000 functions of real
+/// programs none came to a seventh of it.
+const ENTRIES: usize = 1_000_000;
+
 impl<'a> Explorer<'a> {
-    pub fn new(img: &'a Image, entry: u64, limits: &'a Limits, mode: Mode, want_af: bool) -> Explorer<'a> {
+    pub fn new(
+        img: &'a Image,
+        entry: u64,
+        limits: &'a Limits,
+        mode: Mode,
+        want_af: bool,
+        read_on: bool,
+    ) -> Explorer<'a> {
         let known = img.starts.iter().filter(|s| s.2 != How::Unwind && s.2 != How::Init).map(|s| s.0);
         let known = known.chain(img.stubs.keys().copied()).filter(|a| *a != entry).collect();
         let bounds = img.starts.iter().filter(|s| matches!(s.2, How::Symbol | How::Export | How::Unwind)).map(|s| s.0);
@@ -965,6 +1135,15 @@ impl<'a> Explorer<'a> {
             dropped: false,
             temps: HashMap::new(),
             kept: BTreeSet::new(),
+            held: BTreeMap::new(),
+            news: 0,
+            open: HashMap::new(),
+            read_on,
+            read: BTreeMap::new(),
+            has_read: false,
+            begins: BTreeSet::new(),
+            starts: None,
+            sweeps: HashMap::new(),
             aligned: BTreeMap::new(),
             lifted: HashMap::new(),
             decoded: HashMap::new(),
@@ -972,6 +1151,7 @@ impl<'a> Explorer<'a> {
             backs: HashMap::new(),
             tmp: 0,
             ins: BTreeMap::new(),
+            entries: 0,
             visits: HashMap::new(),
             leaders: BTreeSet::new(),
             owner: HashMap::new(),
@@ -991,19 +1171,8 @@ impl<'a> Explorer<'a> {
 
     /// How a value follows from the selector of a load that it is computed from, if from nothing else.
     fn rows_of(&self, s: &State, e: &Expr) -> Option<(Origin, Vec<(u64, u64)>)> {
-        let mut ids = BTreeSet::new();
-        symbols(e, &mut ids);
-        let mut open = ids.into_iter().filter(|n| s.syms.get(n).and_then(Val::single).is_none());
-        let (Some(id), None) = (open.next(), open.next()) else { return None };
+        let (id, w) = s.unknown(e)?;
         let (place, table) = self.rows.get(&id)?;
-        let mut w = 64;
-        e.visit(&mut |x| {
-            if let Expr::Loc(Loc::Tmp(n, k)) = x
-                && *n == id
-            {
-                w = *k;
-            }
-        });
         let rows = table.rows.iter().map(|(k, v)| Some((*k, s.eval(&replace(e, &sym(id, w), *v)).single()?)));
         Some((Origin { place: *place, temp: table.temp }, rows.collect::<Option<_>>()?))
     }
@@ -1021,6 +1190,7 @@ impl<'a> Explorer<'a> {
     /// Asks for the selector of a load, and of the loads that it follows from in turn.
     fn keep(&mut self, mut p: Place) {
         while self.kept.insert(p) {
+            self.news += 1;
             let id = self.id(Point::Load(p));
             match self.rows.get(&id).and_then(|r| r.1.after) {
                 Some(q) => p = q,
@@ -1036,7 +1206,149 @@ impl<'a> Explorer<'a> {
             let id = self.id(Point::Load(p));
             self.rows.get(&id).map(|(_, t)| Stmt::Set(t.temp, t.selector.clone()))
         };
-        places.into_iter().filter_map(of).collect()
+        let mut out: Vec<Stmt> = places.into_iter().filter_map(of).collect();
+        let held = self.held.range((at, part, stmt, 0)..=(at, part, stmt, u32::MAX)).flat_map(|h| h.1);
+        out.extend(held.map(|(selector, temp)| Stmt::Set(*temp, selector.clone())));
+        out
+    }
+
+    /// Asks for the selector of a table whose end is not known.
+    fn hold(&mut self, o: &Open) -> Loc {
+        let held = self.held.entry(o.place).or_default();
+        if let Some((_, temp)) = held.iter().find(|h| h.0 == o.selector) {
+            return *temp;
+        }
+        self.tmp += 1;
+        let temp = Loc::Tmp(self.tmp, o.selector.width().unwrap_or(64));
+        held.push((o.selector.clone(), temp));
+        self.news += 1;
+        temp
+    }
+
+    /// Where the function begins that an address lies in, as far as the tables of the file tell.
+    fn start_of(&mut self, at: u64) -> Option<u64> {
+        let (img, entry) = (self.img, self.entry);
+        let starts = self.starts.get_or_insert_with(|| {
+            img.starts.iter().map(|s| s.0).chain(img.stubs.keys().copied()).chain([entry]).collect()
+        });
+        starts.range(..=at).next_back().copied()
+    }
+
+    /// Whether a jump from `from` to `to` stays in the function, and there is an instruction. Not for its start: a table
+    /// with that is rather one of functions.
+    fn is_inside(&mut self, from: u64, to: u64) -> bool {
+        let own = self.start_of(to);
+        own.is_some_and(|a| a < to)
+            && (own == Some(self.entry) || own == self.start_of(from))
+            && self.img.is_code(to)
+            && self.decode(to).is_ok()
+    }
+
+    /// Whether one comes to an address if one reads its function from the start, one instruction behind the other. If not,
+    /// it is in the middle of an instruction, and compilers make no jump to such a place.
+    fn is_in_step(&mut self, at: u64) -> bool {
+        let Some(start) = self.start_of(at) else { return true };
+        self.has_read = true;
+        let (mut seen, mut next) = self.sweeps.remove(&start).unwrap_or((BTreeSet::new(), start));
+        while next <= at && seen.len() < 100_000 {
+            self.steps += 1;
+            seen.insert(next);
+            let Some(n) = next.checked_add(length(self.img, next)) else { break };
+            next = n;
+        }
+        // So far away that nobody knows.
+        let yes = next <= at || seen.contains(&at);
+        self.sweeps.insert(start, (seen, next));
+        yes
+    }
+
+    /// Whether a table has fewer rows than the index has values, as far as the code shows: one of them leads into the
+    /// middle of an instruction of another function. The index of a `match` in Rust is often a byte from memory, and only
+    /// its type says that it is never more than 4. Not if everything has to be modelled: then each value has its place.
+    fn goes_beyond(&mut self, at: u64, targets: &[u64]) -> bool {
+        if !self.read_on || !self.limits.holes || targets.len() < 2 {
+            return false;
+        }
+        let here = [Some(self.entry), self.start_of(at)];
+        targets.iter().any(|a| !here.contains(&self.start_of(*a)) && !self.is_in_step(*a))
+    }
+
+    /// Notes where a table begins. Another one that was read to an unknown end may have gone on into it.
+    fn begin(&mut self, t: Rows) {
+        let into = |(r, end): (&Rows, &u64)| r.1 != t.1 && *end > t.0;
+        if self.begins.insert(t) && self.read.range(..(t.0, 0)).any(into) {
+            self.again = true;
+        }
+    }
+
+    /// The rows of the table that a jump goes through, for as long as they lead on in this function, if the range of its
+    /// index is not known: the target for each index, and where that came to its end. What was read is what the processor
+    /// does with these, so a row too many makes nothing wrong, nor does one too few: any other index goes to a place that
+    /// is not modelled.
+    fn rows_until(&mut self, at: u64, s: &State, to: &Expr) -> Option<Found> {
+        let (id, w) = s.unknown(to)?;
+        let o = self.open.get(&id)?.clone();
+        let bytes = u64::from(o.bytes);
+        let base = with_index(&o.addr, 0)?;
+        let (low, high) = o.values.bounds();
+        let few = o.values.list();
+        let many = (low..=high).take(value::MANY).filter(|k| o.values.has(*k));
+        let all: Vec<u64> = few.unwrap_or_else(|| many.collect());
+        let mut rows: Vec<(u64, u64)> = Vec::new();
+        let (mut first, mut end) = (0, 0);
+        let mut why = "which is the most that are read";
+        // In code that is made to confuse, this may be false of the jump itself. Then it says nothing about the rows.
+        let step = self.is_in_step(at);
+        for k in all {
+            self.steps += 1;
+            if !o.parts.iter().all(|(n, v)| v.has(k & full(*n))) {
+                if rows.is_empty() {
+                    continue;
+                }
+                why = "as many as a check of a part of the index lets through";
+                break;
+            }
+            let from = with_index(&o.addr, k)?;
+            if let Some((k0, _)) = rows.first() {
+                if (k - k0).checked_mul(bytes).and_then(|d| d.checked_add(first)) != Some(from) {
+                    why = "as many as lie one behind the other";
+                    break;
+                }
+                // Rows for an index that is never there were left out, so another table may also begin between two.
+                let other = self.begins.range((end, 0)..=(from, u64::MAX)).any(|r| r.1 != base);
+                if other || self.img.begins.range(end..=from).next().is_some() {
+                    why = "up to the start of another table";
+                    break;
+                }
+                if self.img.is_table(first) && !self.img.is_table(from) {
+                    why = "up to the end that the file gives for it";
+                    break;
+                }
+            }
+            let row = self.img.constant(from, o.bytes.into());
+            let value = row.map(|b| b.iter().rev().fold(0, |v, b| v << 8 | u64::from(*b)));
+            let target = value.and_then(|v| s.eval(&replace(to, &sym(id, w), v)).single());
+            let next = from.checked_add(bytes);
+            let mut is_good = |t: &u64| self.is_inside(at, *t) && (!step || self.is_in_step(*t));
+            let (Some(target), Some(next)) = (target.filter(&mut is_good), next) else {
+                why = "up to one that does not lead to an instruction of this function";
+                break;
+            };
+            if rows.is_empty() {
+                first = from;
+            }
+            end = next;
+            rows.push((k, target));
+        }
+        if rows.len() < 2 {
+            return None;
+        }
+        self.has_read = true;
+        self.used.constants = true;
+        let known = self.read.entry((first, base)).or_insert(end);
+        *known = end.max(*known);
+        self.begin((first, base));
+        Some(Found { table: o, rows, why })
     }
 
     /// The lowest and the highest distance of a place on the stack from the `rsp` of the entry.
@@ -1114,10 +1426,12 @@ impl<'a> Explorer<'a> {
         if !self.img.is_code(entry) {
             return self.refuse(entry, "there is no code at this address");
         }
-        self.explore()?;
-        while std::mem::take(&mut self.again) {
-            // Every time there is one start less that is taken for another function.
+        let mut end = self.explore();
+        // What was wrong at first may have been too much for the limits.
+        while std::mem::take(&mut self.again) && (end.is_ok() || self.has_read) {
+            // Every time there is one start less that is taken for another function, or one more that ends a table.
             self.ins.clear();
+            self.entries = 0;
             self.visits.clear();
             self.leaders.clear();
             self.owner.clear();
@@ -1129,24 +1443,34 @@ impl<'a> Explorer<'a> {
             self.results.clear();
             self.pointers.clear();
             self.kept.clear();
+            self.held.clear();
+            self.read.clear();
             self.holes.clear();
             self.used = Used::default();
-            self.explore()?;
+            end = self.explore();
         }
-        Ok(())
+        end
+    }
+
+    /// Whether a node was explored, so that what is known there is true of every path to it.
+    pub fn knows(&self, key: &Key) -> bool {
+        self.ins.contains_key(key)
     }
 
     fn explore(&mut self) -> Res<()> {
         let entry = self.entry;
         let first = self.start();
         self.leaders.insert(entry);
-        self.arrive(Key::At(entry, 0), first);
+        self.arrive(Key::At(entry, 0), first.into());
         while let Some(key) = self.todo.pop_first() {
             if self.ins.len() > self.limits.blocks {
                 return self.refuse(entry, format!("more than {} blocks", self.limits.blocks));
             }
             if self.is_tired() {
                 return self.refuse(entry, "too much work for the limits");
+            }
+            if self.entries > ENTRIES {
+                return self.refuse(entry, "too many values to remember for the limits");
             }
             let (_, outs) = self.walk(key)?;
             for (to, s) in outs {
@@ -1163,19 +1487,21 @@ impl<'a> Explorer<'a> {
     }
 
     /// Brings a state to a node and marks the node if it learns something new.
-    fn arrive(&mut self, to: Key, mut s: State) {
+    fn arrive(&mut self, to: Key, s: Rc<State>) {
         if let Key::Hole(_) | Key::Gone | Key::Tail(_) = to {
             self.ins.entry(to).or_default();
             return;
         }
+        // A small node that has much to remember is work, too.
+        self.steps += s.entries() / 4;
+        let mut s = Rc::unwrap_or_clone(s);
         // Temporaries do not outlive their instruction, but for the parts of the same one.
         if let Key::At(_, 0) = to {
             s.cells.retain(|l, _| !matches!(l, Loc::Tmp(..)) || *l == insn::AF);
         }
         let Some(old) = self.ins.get(&to).cloned() else {
             clean(&mut s);
-            self.ins.insert(to, s);
-            self.todo.insert(to);
+            self.enter(to, s);
             return;
         };
         let visits = self.visits.entry(to).or_insert(0);
@@ -1183,9 +1509,15 @@ impl<'a> Explorer<'a> {
         let wide = *visits > 12;
         let new = self.join(to, &old, &s, wide);
         if std::mem::take(&mut self.dropped) || new != old {
-            self.ins.insert(to, new);
-            self.todo.insert(to);
+            self.enter(to, new);
         }
+    }
+
+    /// Sets what is known at a node, which has to be walked again then.
+    fn enter(&mut self, to: Key, s: State) {
+        self.entries += s.entries();
+        self.entries -= self.ins.insert(to, s).map_or(0, |old| old.entries());
+        self.todo.insert(to);
     }
 
     fn join(&mut self, at: Key, a: &State, b: &State, wide: bool) -> State {
@@ -1259,6 +1591,36 @@ impl<'a> Explorer<'a> {
                 }
             }
         }
+        // A check of a part of a register says more than what is left of it in the whole: of `cmp al, 6` that would only be
+        // which bits are zero.
+        let checked = |s: &State, c: &Cell| match c {
+            Cell::Is(Expr::Concat(..)) => true,
+            Cell::Is(e) => s.facts.iter().any(|f| matches!(&f.0, Expr::Extract(_, 0, x) if **x == *e)),
+            Cell::Within(_) => false,
+        };
+        for l in (0..16).map(Loc::Reg) {
+            let (Some(x), Some(y), Some(Cell::Is(whole))) = (a.cells.get(&l), b.cells.get(&l), out.cells.get(&l))
+            else {
+                continue;
+            };
+            let whole = whole.clone();
+            let new = matches!(whole, Expr::Loc(Loc::Tmp(n, _)) if made.contains(&n));
+            if !new || !(checked(a, x) || checked(b, y)) {
+                continue;
+            }
+            for n in [8, 16, 32] {
+                let low = |s: &State, c: &Cell| match c {
+                    Cell::Is(e) => s.eval(&value::extract(n - 1, 0, e.clone())),
+                    Cell::Within(v) => v.extract(n - 1, 0, 64),
+                };
+                let old = low(a, x);
+                let v = old.join(&low(b, y));
+                let part = value::extract(n - 1, 0, whole.clone());
+                if (!wide || v == old) && v.is_less(&out.eval(&part)) && out.facts.len() < 32 {
+                    out.facts.push((part, v));
+                }
+            }
+        }
         clean(&mut out);
         out
     }
@@ -1314,7 +1676,7 @@ impl<'a> Explorer<'a> {
     }
 
     /// Runs a node from its state. Gives its statements, its end, and the states its successors get.
-    fn walk(&mut self, key: Key) -> Res<(Node, Vec<(Key, State)>)> {
+    fn walk(&mut self, key: Key) -> Res<(Node, Outs)> {
         let mut node = Node { stmts: vec![], out: Out::Trap(0), insns: vec![] };
         let (mut at, mut part) = match key {
             Key::At(a, p) => (a, p),
@@ -1326,6 +1688,7 @@ impl<'a> Explorer<'a> {
             Key::Tail(_) | Key::Gone => return Ok((node, vec![])),
         };
         let leader = at;
+        self.open.clear();
         let mut s = self.ins.get(&key).cloned().unwrap_or_default();
         loop {
             self.steps += 1;
@@ -1342,7 +1705,7 @@ impl<'a> Explorer<'a> {
                         }
                         let to = Key::At(at, 0);
                         node.out = Out::Goto(to);
-                        return Ok((node, vec![(to, s)]));
+                        return Ok((node, vec![(to, s.into())]));
                     }
                 }
                 self.owner.insert(at, key);
@@ -1352,7 +1715,7 @@ impl<'a> Explorer<'a> {
                 Err(e) => {
                     let to = self.hole(at, e)?;
                     node.out = Out::Goto(to);
-                    return Ok((node, vec![(to, s)]));
+                    return Ok((node, vec![(to, s.into())]));
                 }
             };
             if part == 0 {
@@ -1366,14 +1729,14 @@ impl<'a> Explorer<'a> {
                         matches!(i.flow_control(), FlowControl::Next | FlowControl::Call | FlowControl::Interrupt);
                     if self.mode != Mode::View || !through {
                         node.out = Out::Goto(to);
-                        return Ok((node, vec![(to, s)]));
+                        return Ok((node, vec![(to, s.into())]));
                     }
                     // For the listing: anything may have changed but the stack pointer.
                     s.cells.retain(|l, _| *l == Loc::Reg(RSP));
                     (at, part) = (i.next_ip(), 0);
                     if !self.img.is_code(at) {
                         node.out = Out::Goto(to);
-                        return Ok((node, vec![(to, s)]));
+                        return Ok((node, vec![(to, s.into())]));
                     }
                     continue;
                 }
@@ -1442,7 +1805,7 @@ impl<'a> Explorer<'a> {
         Ok(l)
     }
 
-    fn end(&mut self, node: &mut Node, end: &End, i: &Instruction, part: usize, s: State) -> Res<Vec<(Key, State)>> {
+    fn end(&mut self, node: &mut Node, end: &End, i: &Instruction, part: usize, s: State) -> Res<Outs> {
         let at = i.ip();
         let to_key = |x: &mut Self, t: &To, s: &State| match t {
             To::Part(p) => Ok(Key::At(at, *p)),
@@ -1472,7 +1835,7 @@ impl<'a> Explorer<'a> {
             End::Goto(t) => {
                 let to = to_key(self, t, &s)?;
                 node.out = Out::Goto(to);
-                Ok(vec![(to, s)])
+                Ok(vec![(to, s.into())])
             }
             End::If(q, a, b) => {
                 let mut run = Run { x: self, s, at, part, n: 1 << 16, stmt: END, loads: 0 };
@@ -1483,27 +1846,19 @@ impl<'a> Explorer<'a> {
                     let s = s.assume(&c, v == 1);
                     let to = to_key(self, if v == 1 { a } else { b }, &s)?;
                     node.out = Out::Goto(to);
-                    return Ok(vec![(to, s)]);
+                    return Ok(vec![(to, s.into())]);
                 }
                 let (yes, no) = (s.assume(&c, true), s.assume(&c, false));
                 let (a, b) = (to_key(self, a, &yes)?, to_key(self, b, &no)?);
                 node.out = if a == b { Out::Goto(a) } else { Out::If(q.clone(), a, b) };
-                Ok(vec![(a, yes), (b, no)])
+                Ok(vec![(a, yes.into()), (b, no.into())])
             }
             End::Jump(e) | End::Ret(e) => self.jump(node, e, i, part, s, matches!(end, End::Ret(_))),
             End::Call(e) => self.call(node, e, i, part, s),
         }
     }
 
-    fn jump(
-        &mut self,
-        node: &mut Node,
-        e: &Expr,
-        i: &Instruction,
-        part: usize,
-        s: State,
-        ret: bool,
-    ) -> Res<Vec<(Key, State)>> {
+    fn jump(&mut self, node: &mut Node, e: &Expr, i: &Instruction, part: usize, s: State, ret: bool) -> Res<Outs> {
         let at = i.ip();
         let mut run = Run { x: self, s, at, part, n: 1 << 16, stmt: END, loads: 0 };
         let to = run.read(e);
@@ -1516,15 +1871,50 @@ impl<'a> Explorer<'a> {
         if on_stack(&v) {
             return self.unmodelled(node, at, ON_STACK, s);
         }
-        if let Some(list) = v.list().filter(|l| l.iter().all(|a| self.img.is_code(*a))) {
+        let exact = v.list().filter(|l| l.iter().all(|a| self.img.is_code(*a)));
+        if exact.as_ref().is_none_or(|l| self.goes_beyond(at, l))
+            && let Some(Found { table, rows, why }) = self.rows_until(at, &s, &to)
+        {
+            let mut reason = String::from(match table.values.list() {
+                Some(_) => "jumps through a table, and the index may go beyond its end",
+                None => "jumps through a table, and the range of the index is not known",
+            });
+            // Without holes it ends here, and there may be more rows than were seen up to now.
+            if self.mode != Mode::Strict {
+                let n = rows.len();
+                reason +=
+                    &format!(": {n} rows were read from the table itself, {why}; any other index is not modelled");
+            }
+            let other = self.hole(at, reason)?;
+            let mut keys = BTreeMap::new();
+            for (_, a) in &rows {
+                if !keys.contains_key(a) {
+                    keys.insert(*a, self.go(at, *a, &s)?);
+                }
+            }
+            let temp = self.hold(&table);
+            node.stmts.extend(self.keepers(at, part, END));
+            let cases = rows.iter().filter_map(|(k, a)| Some((*k, *keys.get(a)?))).collect();
+            node.out = Out::Switch(index(temp), cases, Some(other));
+            self.used.tables.insert(at, keys.keys().copied().collect());
+            let s = Rc::new(s);
+            return Ok(keys.into_values().chain([other]).map(|k| (k, s.clone())).collect());
+        }
+        if let Some(list) = exact {
             let mut cases = Vec::new();
             for a in &list {
                 cases.push((*a, self.go(at, *a, &s)?));
             }
             if list.len() > 1 {
                 self.used.tables.insert(at, list);
+                let table = s.unknown(&to).and_then(|(id, _)| self.open.get(&id));
+                let row = |k| with_index(&table?.addr, k);
+                if let (Some(first), Some(base)) = (table.and_then(|o| row(o.values.bounds().0)), row(0)) {
+                    self.begin((first, base));
+                }
             }
-            let outs = cases.iter().map(|c| (c.1, s.clone())).collect();
+            let shared = Rc::new(s.clone());
+            let outs = cases.iter().map(|c| (c.1, shared.clone())).collect();
             node.out = match cases[..] {
                 [(_, k)] => Out::Goto(k),
                 _ => match self.rows_of(&s, &to) {
@@ -1534,9 +1924,9 @@ impl<'a> Explorer<'a> {
                         node.stmts.extend(self.keepers(at, part, END));
                         let key = |a: u64| cases.iter().find(|c| c.0 == a).map(|c| c.1);
                         let of = rows.iter().filter_map(|(k, a)| Some((*k, key(*a)?))).collect();
-                        Out::Switch(Expr::Loc(from.temp), of)
+                        Out::Switch(index(from.temp), of, None)
                     }
-                    _ => Out::Switch(e.clone(), cases),
+                    _ => Out::Switch(e.clone(), cases, None),
                 },
             };
             return Ok(outs);
@@ -1545,7 +1935,7 @@ impl<'a> Explorer<'a> {
         if name.as_ref().is_some_and(|n| callee::is_twice(n)) {
             let k = self.hole(at, TWICE)?;
             node.out = Out::Goto(k);
-            return Ok(vec![(k, s)]);
+            return Ok(vec![(k, s.into())]);
         }
         if name.is_some() || self.is_function(&to) {
             if let Some(back) = self.pushed(&s) {
@@ -1574,7 +1964,7 @@ impl<'a> Explorer<'a> {
             },
         )?;
         node.out = Out::Goto(k);
-        Ok(vec![(k, s)])
+        Ok(vec![(k, s.into())])
     }
 
     /// The import that a jump or call through a slot goes to.
@@ -1661,7 +2051,7 @@ impl<'a> Explorer<'a> {
         part: usize,
         s: State,
         back: u64,
-    ) -> Res<Vec<(Key, State)>> {
+    ) -> Res<Outs> {
         let at = site.addr;
         self.tmp += 1;
         let to = Loc::Tmp(self.tmp, 64);
@@ -1682,7 +2072,7 @@ impl<'a> Explorer<'a> {
             None => self.go(at, back, &s)?,
         };
         node.out = Out::Call(Expr::Loc(to), k);
-        Ok(vec![(k, s)])
+        Ok(vec![(k, s.into())])
     }
 
     /// What is called at an address, or None if there is no code.
@@ -1695,7 +2085,7 @@ impl<'a> Explorer<'a> {
         }
     }
 
-    fn call(&mut self, node: &mut Node, e: &Expr, i: &Instruction, part: usize, s: State) -> Res<Vec<(Key, State)>> {
+    fn call(&mut self, node: &mut Node, e: &Expr, i: &Instruction, part: usize, s: State) -> Res<Outs> {
         let at = i.ip();
         let next = i.next_ip();
         let mut run = Run { x: self, s, at, part, n: 1 << 16, stmt: END, loads: 0 };
@@ -1750,7 +2140,7 @@ impl<'a> Explorer<'a> {
                 node.stmts.extend(push);
                 let k = self.go(at, target.unwrap_or(next), &s)?;
                 node.out = Out::Goto(k);
-                return Ok(vec![(k, s)]);
+                return Ok(vec![(k, s.into())]);
             }
             Some(Callee::Function) => {}
         }
@@ -1759,7 +2149,7 @@ impl<'a> Explorer<'a> {
             // The listing goes on behind it.
             if self.mode != Mode::View {
                 node.out = Out::Goto(k);
-                return Ok(vec![(k, s)]);
+                return Ok(vec![(k, s.into())]);
             }
         }
         if s.df != Some(false) {
@@ -1779,7 +2169,7 @@ impl<'a> Explorer<'a> {
             };
             self.used.gone.insert(who);
             node.out = Out::Call(callee, Key::Gone);
-            return Ok(vec![(Key::Gone, s)]);
+            return Ok(vec![(Key::Gone, s.into())]);
         }
         let mut run = Run { x: self, s, at, part, n: 1 << 17, stmt: END - 1, loads: 0 };
         run.after_call();
@@ -1797,7 +2187,7 @@ impl<'a> Explorer<'a> {
             self.hole(at, "the code ends behind this call")?
         };
         node.out = Out::Call(callee, k);
-        Ok(vec![(k, s)])
+        Ok(vec![(k, s.into())])
     }
 
     /// A stack probe changes nothing that a function computes, so its call is left out. It goes over some bytes below
@@ -1810,7 +2200,7 @@ impl<'a> Explorer<'a> {
         i: &Instruction,
         part: usize,
         s: State,
-    ) -> Res<Vec<(Key, State)>> {
+    ) -> Res<Outs> {
         let (at, next) = (i.ip(), i.next_ip());
         if p.writes {
             self.used.probes.insert((name, p.saves.is_some()));
@@ -1843,7 +2233,7 @@ impl<'a> Explorer<'a> {
         node.stmts.extend(stmts);
         let k = self.go(at, next, &s)?;
         node.out = Out::Goto(k);
-        Ok(vec![(k, s)])
+        Ok(vec![(k, s.into())])
     }
 
     /// What else begins here, perhaps after some padding, if the file says so.
@@ -1863,10 +2253,10 @@ impl<'a> Explorer<'a> {
         None
     }
 
-    fn unmodelled(&mut self, node: &mut Node, at: u64, why: &str, s: State) -> Res<Vec<(Key, State)>> {
+    fn unmodelled(&mut self, node: &mut Node, at: u64, why: &str, s: State) -> Res<Outs> {
         let k = self.hole(at, why)?;
         node.out = Out::Goto(k);
-        Ok(vec![(k, s)])
+        Ok(vec![(k, s.into())])
     }
 
     pub fn insn_count(&self) -> usize {
@@ -1970,11 +2360,26 @@ pub(crate) fn decode(img: &Image, at: u64) -> Result<Instruction, String> {
     Ok(i)
 }
 
+/// How many bytes the instruction at an address has, or one if there is none.
+fn length(img: &Image, at: u64) -> u64 {
+    let mut buf = [0u8; 15];
+    for len in (1..=15).rev() {
+        if img.read(at, &mut buf[..len]).is_some() {
+            let i = Decoder::with_ip(64, &buf[..len], at, DecoderOptions::NONE).decode();
+            return if i.is_invalid() { 1 } else { i.len() as u64 };
+        }
+    }
+    1
+}
+
 pub(crate) fn term(t: &Out, number: impl Fn(&Key) -> usize, stray: usize) -> Term {
     match t {
         Out::Goto(k) => Term::Goto(number(k)),
         Out::If(q, a, b) => Term::If(q.clone(), number(a), number(b)),
-        Out::Switch(e, cases) => Term::Switch(e.clone(), cases.iter().map(|(v, k)| (*v, number(k))).collect(), stray),
+        Out::Switch(e, cases, other) => {
+            let cases = cases.iter().map(|(v, k)| (*v, number(k))).collect();
+            Term::Switch(e.clone(), cases, other.as_ref().map_or(stray, number))
+        }
         Out::Call(e, k) => Term::Call(e.clone(), number(k)),
         Out::Ret(e) => Term::Ret(e.clone()),
         Out::Trap(n) => Term::Trap(*n),

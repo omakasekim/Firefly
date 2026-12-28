@@ -1,6 +1,6 @@
 //! A program as its loader would put it into memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -268,6 +268,9 @@ pub struct Image {
     /// Tables between the functions, of which the file says so.
     #[serde(skip)]
     pub(crate) tables: Ranges,
+    /// Where each of these places begins; one can hold several tables.
+    #[serde(skip)]
+    pub(crate) begins: BTreeSet<u64>,
     #[serde(skip)]
     pub(crate) fixes: BTreeMap<u64, Fix>,
     /// Ranges that the loader fills with something that is not known from the file.
@@ -314,6 +317,7 @@ impl Image {
             sealed: Ranges::default(),
             loose: Ranges::default(),
             tables: Ranges::default(),
+            begins: BTreeSet::new(),
             fixes: BTreeMap::new(),
             copied: Ranges::default(),
             stubs: BTreeMap::new(),

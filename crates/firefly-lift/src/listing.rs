@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use iced_x86::Instruction;
 use serde::Serialize;
 
-use crate::explore::{Explorer, Key, Mode, Node, Out};
-use crate::{CallSite, Hole, Image, Limits, Refusal, Table, name_of, nodes, print};
+use crate::explore::{Key, Mode, Node, Out};
+use crate::{CallSite, Hole, Image, Limits, Refusal, Table, explored, name_of, nodes, print};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Line {
@@ -91,7 +91,7 @@ fn ends(nodes: &BTreeMap<Key, Node>, from: Key, seen: &mut BTreeSet<Key>, out: &
             to(a);
             to(b);
         }
-        Out::Switch(_, cases) => cases.iter().for_each(|c| to(&c.1)),
+        Out::Switch(_, cases, other) => cases.iter().map(|c| &c.1).chain(other).for_each(to),
         Out::Tail(_) => {
             out.insert(Edge::Computed);
         }
@@ -113,12 +113,7 @@ fn line(img: &Image, i: &Instruction) -> Line {
 
 /// The control flow graph of the function at an address.
 pub fn cfg(img: &Image, addr: u64, limits: &Limits) -> Result<Cfg, Refusal> {
-    let mut x = Explorer::new(img, addr, limits, Mode::View, false);
-    x.run()?;
-    if x.needs_af {
-        x = Explorer::new(img, addr, limits, Mode::View, true);
-        x.run()?;
-    }
+    let mut x = explored(img, addr, limits, Mode::View)?;
     let nodes = nodes(&mut x, addr)?;
     let mut insns: BTreeMap<u64, Instruction> = BTreeMap::new();
     let mut next: BTreeMap<u64, BTreeSet<Edge>> = BTreeMap::new();

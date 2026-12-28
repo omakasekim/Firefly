@@ -179,22 +179,43 @@ pub(crate) fn name_of(image: &Image, addr: u64) -> String {
 /// Lifts the function at an address.
 pub fn lift(image: &Image, addr: u64, limits: &Limits) -> Result<Lifted, Refusal> {
     let mode = if limits.holes { Mode::Holes } else { Mode::Strict };
-    let mut x = Explorer::new(image, addr, limits, mode, false);
-    x.run()?;
-    if x.needs_af {
-        x = Explorer::new(image, addr, limits, mode, true);
-        x.run()?;
+    build(image, addr, explored(image, addr, limits, mode)?)
+}
+
+/// Finds everything of a function. If that is too much because tables were read whose end is not known, it is tried once
+/// more without them.
+pub(crate) fn explored<'a>(
+    image: &'a Image,
+    addr: u64,
+    limits: &'a Limits,
+    mode: Mode,
+) -> Result<Explorer<'a>, Refusal> {
+    let run = |af, read_on| {
+        let mut x = Explorer::new(image, addr, limits, mode, af, read_on);
+        let end = x.run();
+        (x, end)
+    };
+    let mut read_on = true;
+    loop {
+        let (mut x, mut end) = run(false, read_on);
+        if end.is_ok() && x.needs_af {
+            (x, end) = run(true, read_on);
+        }
+        match end {
+            Ok(()) => return Ok(x),
+            Err(_) if read_on && x.has_read && mode != Mode::Strict => read_on = false,
+            Err(e) => return Err(e),
+        }
     }
-    build(image, addr, x)
 }
 
 /// The nodes that can be reached, with their final form.
 pub(crate) fn nodes(x: &mut Explorer, addr: u64) -> Result<BTreeMap<Key, Node>, Refusal> {
     // A jump may ask for the index of a load in a node that is already written.
     loop {
-        let kept = x.kept.len();
+        let news = x.news;
         let nodes = write(x, addr)?;
-        if x.kept.len() == kept {
+        if x.news == news {
             return Ok(nodes);
         }
     }
@@ -210,11 +231,15 @@ fn write(x: &mut Explorer, addr: u64) -> Result<BTreeMap<Key, Node>, Refusal> {
         if out.contains_key(&k) {
             continue;
         }
+        if matches!(k, Key::At(..)) && !x.knows(&k) {
+            let reason = "an inner error: a place that was not explored".into();
+            return Err(Refusal { addr, instruction: String::new(), reason });
+        }
         let n = x.node(k)?;
         match &n.out {
             Out::Goto(a) | Out::Call(_, a) => todo.push(*a),
             Out::If(_, a, b) => todo.extend([*a, *b]),
-            Out::Switch(_, cases) => todo.extend(cases.iter().map(|c| c.1)),
+            Out::Switch(_, cases, other) => todo.extend(cases.iter().map(|c| c.1).chain(*other)),
             Out::Tail(_) | Out::Ret(_) | Out::Trap(_) | Out::Hole => {}
         }
         out.insert(k, n);
@@ -238,7 +263,7 @@ fn build(image: &Image, addr: u64, mut x: Explorer) -> Result<Lifted, Refusal> {
     // Blocks without a place in the program come behind: the ends of tail calls and of switches.
     let mut extra: Vec<Block> = Vec::new();
     let base = number.len() + usize::from(af);
-    let stray = nodes.values().any(|n| matches!(n.out, Out::Switch(..))).then(|| {
+    let stray = nodes.values().any(|n| matches!(n.out, Out::Switch(.., None))).then(|| {
         extra.push(Block { addr: None, stmts: vec![], term: Some(Term::Trap(TRAP_HOLE)) });
         base
     });
@@ -362,8 +387,10 @@ fn assumptions(image: &Image, x: &Explorer) -> Vec<String> {
         let names: Vec<&str> = u.gone.iter().map(String::as_str).collect();
         out.push(format!("These functions do not return: {}.", names.join(", ")));
     }
-    if !x.holes.is_empty() {
-        out.push(format!("The function does not come to the {} places that are not modelled.", x.holes.len()));
+    match x.holes.len() {
+        0 => {}
+        1 => out.push("The function does not come to the place that is not modelled.".into()),
+        n => out.push(format!("The function does not come to the {n} places that are not modelled.")),
     }
     out
 }

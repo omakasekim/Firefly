@@ -217,6 +217,7 @@ pub fn parse(data: &[u8]) -> Result<Image, LoadError> {
             let (Some(from), Some(size)) = (list.u32(k), list.u16(k + 4)) else { break };
             if let Some(a) = img.addr_of(from.into()) {
                 img.tables.add(a, size.into());
+                img.begins.insert(a);
             }
         }
     }

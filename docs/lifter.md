@@ -37,7 +37,17 @@ shown of the function then holds only for runs that do not come there. This is o
 The function is explored with sets of possible values for registers and stack, not by patterns. So jump tables of any
 form, `push`/`ret` pairs, jumps into the middle of an instruction, and dispatchers that jump through a table are
 followed if the values show all targets. A switch is over the index of its table. If the targets cannot be shown to be
-all, the function is refused: "returns to an address that is computed", "the targets are not known".
+all, the function is refused: "returns to an address that is computed", "its targets could not be found".
+
+Sometimes the code does not show how far the index of a table goes. A check looks at `al` and the index is `rax`,
+because the compiler relies on the caller to have extended the argument; there is no check, because the compiler knows
+that `x % 9` is less than 9; or the index is a byte from memory, and only its type in Rust says that it is never more
+than 4. Then the size is read from the table itself: one row after the other, as long as they lead to instructions of
+this function, up to the next table that a jump goes through or that the file names, and at most 1,024. That is no guess
+about what the function does. With each index that was read the processor goes to that place, so nothing is wrong if
+there is a row too many, or one too few: every other index leads to a place that is not modelled. The result says so,
+and how many rows were read. Without `Limits::holes` such a function is refused, unless each value that the index may
+have leads to code.
 
 Names are not believed where the code is there to look at. The stack probes of Microsoft, LLVM, GCC and Rust, which a
 function with a large frame calls in the middle of its own work, are known by their instructions, and so are the thunks
@@ -86,13 +96,18 @@ contradict each other.
   flags, the stack below the return address, what a callee owns above it, and a byte where each argument points to.
 - The same test goes over any other program: `FIREFLY_FILES=a:b cargo test --release --test corpus other_files`. It is
   not part of the usual run. It went over the standard libraries of Rust 1.100 for Windows (GNU and Microsoft) and Linux
-  and over seven programs of macOS. Of 8,850 functions 8,640 were lifted. From at least one of six states 8,383 of them
-  came to an end, 7,324 also with strangers, and there was no difference. A way that none of these runs took has not
-  been compared.
+  and over eleven programs of macOS, 20,177 functions. 19,627 of them were lifted completely, and 550 with places that
+  are not modelled. From at least one of six states 19,394 of them came to an end, 16,884 also with strangers, and there
+  was no difference. A way that none of these runs took has not been compared.
 - The tests in `src/value.rs` compare expressions that the lifter has shortened with the long ones on random values, and
   check that no operator on sets of values loses one that is possible.
 - `tests/functions.rs` has the hard cases: values that a callee may change, code that is almost a stack probe (every bit
   of the real ones is turned once), thunks, calls written by hand, jumps that leave the function.
+- `tests/tables.rs` has tables whose size the code does not show, as clang made them and in a file of each kind: two of
+  them one behind the other, rows that are none, tables of functions, and tables that would take too much time or
+  memory. Besides, 448 small functions with a `switch` over all integer types, built by Apple clang 21 with six levels
+  of optimization, ran on a processor (Rosetta) and lifted, with 400 inputs each. All 1,075,200 results were the same.
+  That comparison is not part of the repository.
 - `tests/loaders.rs` compares the loaders with the crate `object`, checks for each place that a loader writes to that
   its value is not believed, and feeds them damaged files.
 
@@ -101,5 +116,7 @@ contradict each other.
 - Only 64-bit x86 code is lifted. Of 32-bit and ARM files the headers are read.
 - Rosetta is Apple's translation, not a chip of Intel or AMD. It was not compared with one.
 - Object files (`.o`) are not lifted: their addresses mean nothing before linking.
+- A function that was made to take long is given up after 5,000,000 steps or 1,000,000 values to remember. That is about
+  ten seconds and less than 500 MB. Of 13,000 functions of real programs none came to a quarter of it.
 - Functions of a stripped file are found from unwind tables, exports, calls and initialisers. One that is only reached
   through a pointer and has no unwind entry is not found, but can be lifted by giving its address.
