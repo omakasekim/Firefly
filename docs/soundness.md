@@ -63,8 +63,8 @@ against it either.
 A proof says something about the lifted function, not about the machine. The following would make it worthless:
 
 - a mistake in the lifter. It could give an instruction another meaning than the processor does. This is tested instruction by
-  instruction against an independent emulator, and against Rosetta, Apple's translation of Intel code; no chip of Intel or AMD was
-  asked. Or it could conclude something wrong about the function as a whole, such as that a branch is never taken, where a jump
+  instruction against an independent emulator and against chips of Intel and AMD, jumps and calls against the emulator only.
+  Or it could conclude something wrong about the function as a whole, such as that a branch is never taken, where a jump
   leads, or that a call does not come back. This is tested on whole functions against an emulator that goes instruction by
   instruction, also with callees that change everything that they may. Neither is proven.
 - a mistake in the encoding of the prover. It is tested against the interpreter with random expressions, and with thousands of

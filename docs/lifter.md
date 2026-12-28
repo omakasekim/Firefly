@@ -78,17 +78,24 @@ elsewhere.
 The integer instructions with all flags (AF included), string instructions with their prefixes, BMI1 and BMI2, ADX,
 `cmpxchg`, `cmpxchg16b`, `xadd`, and moves, logic, shuffles and integer arithmetic of SSE. Refused are floating point,
 AVX, x87, `cpuid`, `rdtsc`, `syscall`, privileged instructions, and code for other processors. Refused are also a few
-encodings on which processors or emulators differ, such as a 32-bit `cmpxchg` between registers, or prefixes that
-contradict each other.
+encodings on which processors or emulators differ, such as a 32-bit `cmpxchg` between registers, prefixes that
+contradict each other, or `f3 41 90`, which does nothing on a processor of Intel and exchanges two registers on one of AMD.
 
 ## How it was checked
 
 - `tests/semantics.rs` goes through every encoding that the decoder knows. Each one the lifter takes is run from random
-  and from special states, and registers, flags and memory are compared with Unicorn and with a processor (Rosetta on
-  macOS). A golden file keeps the results, so that the test also runs where neither is there: `FIREFLY_TOOLS=1` asks
-  them again. The places where one of the two is known to be wrong are listed in the test, each with its reason, and the
-  other one has to agree with us there. A second test decodes random bytes and fails if the lifter takes an encoding
-  that the first one has not covered.
+  and from special states, and registers, flags and memory are compared with Unicorn and with a processor (Rosetta on a
+  Mac with a chip of Apple). A golden file keeps the results, so that the test also runs where neither is there:
+  `FIREFLY_TOOLS=1` asks them again. The places where Unicorn or Rosetta is known to be wrong are listed in the test, each
+  with its reason, and the other one has to agree with us there. A second test decodes random bytes and fails if the
+  lifter takes an encoding that the first one has not covered.
+- With every change that test also runs on a chip of Intel or AMD, on a computer of GitHub and from other states each time.
+  Nothing is excused there. Jumps, calls and addresses with `fs` or `gs` are left out, so these were compared with Unicorn
+  only. A chip has to refuse an operand of 16 bytes that is not aligned: that is the first of the assumptions above.
+- Before the first release five chips were asked: Intel Core i7-8700B and Xeon 6975P-C, AMD EPYC 7763, 9V45 and 9V74. All but
+  the 9V45 also ran 3.4 million cases with odd prefixes and random changes, which `FIREFLY_ODD` makes. Two encodings that no
+  compiler writes were not the same on all of them: `f3 41 90`, and a 64-bit `movbe` with the prefix `66`, which the i7
+  does not know. Firefly had taken both without a word. Now they are refused.
 - `tests/corpus.rs` lifts every function of every sample and compares it with an emulator that goes instruction by
   instruction, from several states. What a single instruction means the emulator has from the lifter, so this test is
   about what the lifter concludes from the function as a whole. Each function runs twice: with the functions that it
@@ -114,7 +121,7 @@ contradict each other.
 ## Limits
 
 - Only 64-bit x86 code is lifted. Of 32-bit and ARM files the headers are read.
-- Rosetta is Apple's translation, not a chip of Intel or AMD. It was not compared with one.
+- Whole functions were not compared with a chip of Intel or AMD, only single instructions.
 - Object files (`.o`) are not lifted: their addresses mean nothing before linking.
 - A function that was made to take long is given up after 5,000,000 steps or 1,000,000 values to remember. That is about
   ten seconds and less than 500 MB. Of 13,000 functions of real programs none came to a quarter of it.

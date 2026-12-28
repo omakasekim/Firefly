@@ -189,8 +189,8 @@ file -> lift |                         | -> candidate -> run both -> prove -> st
 ```
 
 1. **Lift.** Each function becomes a small [language](docs/language.md) that says exactly what every instruction does, with all flags
-   and widths. This part is tested instruction by instruction against two others that know them: the emulator Unicorn, and
-   Rosetta, Apple's translator for Intel code. It was [not compared with a chip](docs/lifter.md) of Intel or AMD.
+   and widths. This part is tested instruction by instruction against others that know them: [chips of Intel and
+   AMD](docs/lifter.md#how-it-was-checked), the emulator Unicorn, and Rosetta, Apple's translator for Intel code.
 2. **Simplify.** The [built-in simplifier](docs/architecture.md#the-simplifier) works on values instead of text: equal values are
    one, mixed arithmetic is brought to a normal form, branches that always go one way are found, a dispatcher is
    resolved by following its state.
@@ -290,7 +290,7 @@ seconds, their size went from 9,901 to 3,559. The other twelve are among its lar
 
 | Part | How | Outcome |
 |---|---|---|
-| Lifter, single instructions | 325 instructions in 839 encodings, 29,719 cases from 8 to 16 states each, beside Unicorn 2.1.4 and, but for jumps, beside Rosetta | The same, except where one of the two is known to be wrong. [There the other one agrees with Firefly](docs/lifter.md#how-it-was-checked) |
+| Lifter, single instructions | 325 instructions in 839 encodings, 29,717 cases from 8 to 16 states each, beside Unicorn 2.1.4 and, but for jumps and calls, beside five chips of Intel and AMD and beside Rosetta | The same as on every chip. Two encodings on which the chips differ are refused. Unicorn and Rosetta are known to be wrong in a few places, and [there the other one agrees with Firefly](docs/lifter.md#how-it-was-checked) |
 | Lifter, whole functions | 20,177 functions of the standard libraries of Rust and of programs of macOS, from six states each, beside an emulator that goes instruction by instruction | No difference. 19,394 came to an end; what no run reached is not compared |
 | Gate, wrong candidates | 900 right candidates changed at random: in one place, for one input only, or in one round of a loop | 447 refuted, 162 without a decision, 291 proven. The reference interpreter, which the part that makes the proofs does not use, found no difference in those 291: many changes change nothing |
 | Gate, forged proofs | 38,000 proofs changed at random and presented for wrong candidates | None accepted |
@@ -303,7 +303,8 @@ whole functions and about the C text are not in this repository.
 
 ### Not measured
 
-- **No chip of Intel or AMD** was asked. The x86-64 code of all these tests ran in Unicorn or in Rosetta on an Apple M4.
+- **Whole functions on a chip of Intel or AMD.** Only single instructions ran there, without jumps and calls. The other x86-64
+  code of these tests ran in Unicorn or in Rosetta on an Apple M4.
 - **Floating point, AVX and x87** are not modelled, so there is no number for programs that calculate with them.
 - **Other obfuscators, real malware and protected programs.** Our samples come from our own tool. How far Firefly gets with others is open.
 - **Large programs as a whole.** The lifter went over programs with thousands of functions, the simplifier and the gate only over
