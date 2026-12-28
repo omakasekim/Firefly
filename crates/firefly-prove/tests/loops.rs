@@ -186,6 +186,22 @@ fn calls() {
     refused(&a, &r("bb0:\n t0:64 = rdi\n rdi = rsi\n goto bb1\nbb1:\n rax = t0:64\n RET"));
     // What a volatile register held is gone.
     refused(&a, &a.replace("rbx = rdi", "rbx = rdi\n r8 = rdi").replace("rax = rax + rbx", "rax = rax + r8"));
+    // It may also be left as it was. No call says that it is the same on both sides if it was not.
+    let before = |s: &str| {
+        r(&format!("bb0:\n rsp = rsp - 8\n {s}\n call 0x4000 then bb1\nbb1:\n rsp = rsp + 8\n rax = r11\n RET"))
+    };
+    refused(&before("r11 = 1"), &before("r11 = 2"));
+    refused(&before("r11 = 1"), &before("r11 = r11"));
+    // The callee finds the memory as it is at the call, also if there is an array in the frame.
+    for array in ["rcx = 0", "mem64[rsp + 0x10 + (rdi & 1) * 8] = 7"] {
+        let stores = |n: u32| {
+            r(&format!(
+                "bb0:\n rsp = rsp - 0x28\n {array}\n mem64[rsi] = {n}\n call 0x4000 then bb1\nbb1:\n rsp = rsp + 0x28\n RET"
+            ))
+        };
+        proven(&stores(1), &stores(1));
+        refuted(&stores(1), &stores(2));
+    }
     // Memory may have changed.
     let load = |s: &str| {
         r(&format!(
@@ -300,6 +316,18 @@ fn an_argument_that_is_the_return_address() {
     }
     let o = Options { callee_args: [(0x4000, 8)].into(), ..options() };
     assert!(run(&a, &b, &o).verdict.proven());
+    // The callee has so many arguments that it may change the address to which the original returns. The candidate has
+    // kept another copy.
+    let with = |kept: &str, end: &str| {
+        format!(
+            "bb0:\n rsp = rsp - 0x18\n mem64[rsp] = rdi\n mem64[rsp + 8] = rsi\n mem64[rsp + 0x10] = rbx\n rbx = {kept}\n call 0x4000 then bb1\nbb1:\n rax = 0\n t0:64 = rbx\n rbx = mem64[rsp + 0x10]\n {end}"
+        )
+    };
+    let a = r(&with("5", "rsp = rsp + 0x18\n RET"));
+    let b = with("mem64[rsp + 0x18]", "rsp = rsp + 0x20\n ret t0:64");
+    let known = |n| Options { callee_args: [(0x4000, n)].into(), ..options() };
+    assert!(run(&a, &b, &known(0x18)).verdict.proven());
+    refused_with(&a, &b, &known(0x20));
 }
 
 /// With an array in the frame it is not known which bytes are read after the call.
@@ -385,12 +413,74 @@ fn garbage_of_a_callee_that_the_next_one_may_take() {
 }
 
 #[test]
-fn a_callee_with_the_address_of_a_local() {
+fn garbage_that_two_callees_may_have_written() {
+    // The first callee leaves something else on each side. Whatever the second one does with it, it need not be the same
+    // afterwards.
     let a = r(
-        "bb0:\n rsp = rsp - 24\n mem64[rsp + 8] = 5\n rdi = rsp + 8\n call 0x4000 then bb1\nbb1:\n rax = mem64[rsp + 8]\n rsp = rsp + 24\n RET",
+        "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 0x10] = rbx\n call 0x4000 then bb1\nbb1:\n rsp = rsp - 0x10\n call 0x5000 then bb2\nbb2:\n rax = mem64[rsp]\n rbx = mem64[rsp + 0x20]\n rsp = rsp + 0x28\n RET",
     );
-    proven(&a, &a);
-    refused(&a, &a.replace("rax = mem64[rsp + 8]", "rax = 5"));
+    for runs in [0, 300] {
+        assert!(!run(&a, &a, &Options { runs, ..options() }).verdict.proven());
+    }
+}
+
+#[test]
+fn a_callee_with_the_address_of_a_local() {
+    let with = |give: &str, result: &str| {
+        r(&format!(
+            "bb0:\n rsp = rsp - 0x28\n mem64[rsp + 8] = 5\n {give}\n call 0x4000 then bb1\nbb1:\n rax = {result}\n rsp = rsp + 0x28\n RET"
+        ))
+    };
+    let local = "mem64[rsp + 8]";
+    for give in [
+        "rdi = rsp + 8",
+        "mem64[rsp] = rsp + 8",
+        // The index may lead out of the frame, to where the callee finds it.
+        "mem64[rsp + 0x10 + (rdi & 0xffff) * 8] = rsp + 8",
+    ] {
+        let a = with(give, local);
+        proven(&a, &a);
+        refused(&a, &with(give, "5"));
+    }
+    // A callee that does not get it leaves the local alone.
+    proven(&with("rdi = 1", local), &with("rdi = 1", "5"));
+}
+
+/// An address in the frame is still one behind a loop, in a register or in the frame itself.
+#[test]
+fn a_callee_with_the_address_of_a_local_behind_a_loop() {
+    let with = |take: &str, give: &str, result: &str| {
+        r(&format!(
+            "bb0:\n rsp = rsp - 0x38\n mem64[rsp + 0x30] = rbx\n mem64[rsp + 8] = 5\n {take}\n rcx = rdx\n goto bb1\nbb1:\n rcx = rcx - 1\n if rcx == 0 goto bb2 else bb1\nbb2:\n {give}\n call 0x4000 then bb3\nbb3:\n rax = {result}\n rbx = mem64[rsp + 0x30]\n rsp = rsp + 0x38\n RET"
+        ))
+    };
+    let local = "mem64[rsp + 8]";
+    for (take, give) in [
+        ("rbx = rsp + 8 + (rsi & 8)", "rdi = rbx"),
+        // With an array next to it.
+        ("mem64[rsp + 0x18 + (rdi & 1) * 8] = 0\n mem64[rsp + 0x10] = rsp + 8", "rdi = mem64[rsp + 0x10]"),
+    ] {
+        let a = with(take, give, local);
+        proven(&a, &a);
+        refused(&a, &with(take, give, "5"));
+    }
+    proven(&with("rbx = 1", "rdi = rbx", local), &with("rbx = 1", "rdi = rbx", "5"));
+}
+
+/// The frame holds the address of a local when a loop begins. Behind the loop it is stored where others may find it.
+#[test]
+fn an_address_that_the_frame_holds_through_a_loop() {
+    let with = |result: &str| {
+        // The array makes the frame one memory.
+        r(&format!(
+            "bb0:\n mem64[rsp - 0x40 + (rdi & 1) * 8] = rsi\n mem64[rsp - 0x10] = rsp - 0x20 - (r9 & 8)\n rcx = rdx\n goto bb1\nbb1:\n rcx = rcx - 1\n if rcx == 0 goto bb2 else bb1\nbb2:\n mem64[rsp - 0x20] = 5\n mem64[rsi] = mem64[rsp - 0x10]\n t0:64 = mem64[r8]\n mem64[t0:64] = 9\n rax = {result}\n RET"
+        ))
+    };
+    let a = with("mem64[rsp - 0x20]");
+    let Verdict::Proven { assumptions, .. } = proven(&a, &a).verdict else { unreachable!() };
+    // The function itself makes the frame accessible, so nothing may rest on its being private.
+    assert!(!assumptions.contains(&Assumption::PrivateFrame), "{assumptions:?}");
+    refused(&a, &with("5"));
 }
 
 #[test]

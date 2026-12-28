@@ -129,6 +129,12 @@ fn an_escaping_frame() {
     let b = with_ret("bb0:\n mem64[rsi] = rsp - 16\n t0:64 = mem64[rdx]\n mem64[t0:64] = 9\n rax = rdi\n RET");
     refuted_by_solver(&a, &b);
     proven(&a, &a.replace("rdx", "rdx + 0"));
+    // It is stored with an index that may lead out of the frame.
+    let a = with_ret(
+        "bb0:\n mem64[rsp - 0x20] = rdx\n mem64[rsp + 8 + (rdi & 0xffff) * 8] = rsp - 0x20\n t0:64 = mem64[rsi]\n mem64[t0:64] = 9\n rax = mem64[rsp - 0x20]\n RET",
+    );
+    proven(&a, &a);
+    refused(&a, &a.replace("rax = mem64[rsp - 0x20]", "rax = rdx"));
 }
 
 #[test]
@@ -139,6 +145,10 @@ fn what_a_return_shows() {
     refuted(&a, &with_ret("bb0:\n rax = 0\n rdx = 1\n RET"));
     refuted(&a, "bb0:\n rax = 0\n t9:64 = mem64[rsp]\n ret t9:64");
     refuted(&a, "bb0:\n rax = 0\n t9:64 = mem64[rsp] + 1\n rsp = rsp + 8\n ret t9:64");
+    // What lies above the stack pointer afterwards is no longer private.
+    let kept =
+        |n: u32| format!("bb0:\n rax = 0\n t9:64 = mem64[rsp]\n mem64[rsp - 8] = {n}\n rsp = rsp - 8\n ret t9:64");
+    refused(&kept(1), &kept(2));
     // The return address may also be changed in memory.
     refuted_by_solver(&a, &with_ret("bb0:\n rax = 0\n mem8[rsp] = 0x40\n RET"));
     // Other registers may change, and the result says so.
@@ -164,6 +174,16 @@ fn traps() {
     proven(&a, &a);
     refuted(&a, &a.replace("trap 0", "trap 3"));
     refuted(&a, &with_ret("bb0:\n rax = rdi /u rsi\n RET"));
+    // Whoever looks after the trap finds the memory as it is then.
+    let with = |s: &str| {
+        with_ret(&format!(
+            "bb0:\n r8 = mem64[rdi]\n if rsi == 0 goto bb1 else bb2\nbb1:\n {s}\n trap 0\nbb2:\n rax = rdi /u rsi\n RET"
+        ))
+    };
+    let a = with("mem64[rdi] = rdx + rdx");
+    proven(&a, &with("mem64[rdi] = rdx << 1"));
+    refuted(&a, &with("mem64[rdi] = rdx"));
+    refuted(&a, &with("rcx = 0"));
 }
 
 #[test]
@@ -249,6 +269,9 @@ fn a_table_in_constant_memory() {
     assert!(assumptions.contains(&Assumption::Constants(vec![(0x8000, 4)])), "{assumptions:?}");
     // The original comes to no trap 255, which had to be shown.
     assert!(!assumptions.contains(&Assumption::NoHoles));
+    // The other way round only the candidate has the table, and what never changes is not on the stack.
+    let r = run(&b, &a, &table(&[1, 5, 5, 9]));
+    assert!(r.verdict.proven(), "{:?}", r.verdict);
     for o in [table(&[1, 5, 9, 9]), table(&[1, 5, 5]), table(&[1, 5, 5, 7]), options()] {
         refused_with(&a, &b, &o);
     }
@@ -267,6 +290,18 @@ fn constant_memory_is_not_written_for_a_moment() {
     refused_with(&a, &end, &o);
     let any = with_ret("bb0:\n mem8[rdi] = mem8[rdi]\n rax = 2\n RET");
     refused_with(&a, &any, &o);
+    // This one finds the old byte with a pointer, so memory is as it was in the end. With the switch no attempt is made
+    // without the table, which would come upon the difference by itself.
+    let a = with_ret(
+        "bb0:\n r8 = zx64(mem8[rdi])\n switch rsi { 0: bb1, 1: bb2, else: bb2 }\nbb1:\n rax = zx64(mem8[0x8001])\n RET\nbb2:\n rax = 0\n RET",
+    );
+    let moment = |at: &str| {
+        with_ret(&format!(
+            "bb0:\n switch rsi {{ 0: bb1, 1: bb4, else: bb4 }}\nbb1:\n if rdi == {at} goto bb2 else bb3\nbb2:\n t1:8 = mem8[rdi]\n mem8[rdi] = 7:8\n rax = zx64(mem8[0x8001])\n mem8[rdi] = t1:8\n RET\nbb3:\n rax = 2\n RET\nbb4:\n rax = 0\n RET"
+        ))
+    };
+    refused_with(&a, &moment("0x8001"), &o);
+    assert!(run(&a, &moment("0x9001"), &o).verdict.proven());
     // What the original stores itself is assumed to be somewhere else.
     let a = with_ret("bb0:\n mem8[rdi] = 1:8\n rax = zx64(mem8[0x8001])\n RET");
     let b = with_ret("bb0:\n mem8[rdi] = 1:8\n rax = 2\n RET");

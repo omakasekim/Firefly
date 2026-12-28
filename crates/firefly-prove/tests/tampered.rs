@@ -12,9 +12,9 @@ use common::{ARRAY, f, options, proven};
 use firefly_ir::{Function, Loc};
 use firefly_prove::certificate::{Question, make};
 use firefly_prove::kernel::Claim;
-use firefly_prove::proof::{Call, Cut, Def, Edge, Item, Op, Proof, Side, Value};
+use firefly_prove::proof::{Call, Case, Cut, Def, Edge, Item, Op, Proof, Side, Value};
 use firefly_prove::solver::Sat;
-use firefly_prove::{Assumption, Certificate, Options, Solver, Verdict, check};
+use firefly_prove::{Assumption, Certificate, Options, Solver, StackArgs, Verdict, check};
 use serde_json::Value as Json;
 
 fn number(name: &str, default: u64) -> u64 {
@@ -354,6 +354,83 @@ fn a_callee_that_is_said_to_leave_nothing() {
         p.calls[0].dead = dead;
         assert!(make([&a, &b], &p, 100_000).is_err());
     }
+}
+
+/// A proof lists the bytes of the frame that each side writes, as a callee may take them for arguments. None can be left out.
+#[test]
+fn an_argument_that_is_left_out() {
+    let with = |l: &str| {
+        f(&r(&format!("bb0:\n rsp = rsp - 8\n mem64[rsp] = {l}\n call 0x4000 then bb1\nbb1:\n rsp = rsp + 8\n RET")))
+    };
+    let (a, b, solver) = (with("rdi"), with("rsi"), Solver::default());
+    let mut p = alone(certificate(&a, &a).proof);
+    assert!(open(&a, &b, &p, &solver).is_some_and(|n| n > 0));
+    p.written.iter_mut().for_each(|w| w.clear());
+    assert_eq!(open(&a, &b, &p, &solver), None);
+}
+
+/// Behind the call each side goes on where the number says that it has chosen before. A proof that speaks only of the cases in
+/// which both have chosen the same is refused if there are others.
+#[test]
+fn two_ways_behind_a_call() {
+    let with = |n: u32| {
+        f(&r(&format!(
+            "bb0:\n rsp = rsp - 0x18\n mem64[rsp + 0x10] = rbx\n rbx = 1\n goto bb1\nbb1:\n if rbx == 1 goto bb2 else bb3\nbb2:\n rbx = ite(rdi == {n}, 2, 3)\n call 0x4000 then bb1\nbb3:\n if rbx == 2 goto bb4 else bb5\nbb4:\n rax = 100\n rbx = 4\n goto bb1\nbb5:\n if rbx == 3 goto bb6 else bb7\nbb6:\n rax = 200\n rbx = 4\n goto bb1\nbb7:\n rbx = mem64[rsp + 0x10]\n rsp = rsp + 0x18\n RET"
+        )))
+    };
+    let solver = Solver::default();
+    let mut p = alone(certificate(&with(5), &with(5)).proof);
+    // The block behind the call gets another copy on each side, for the case that 2 was chosen.
+    let call = p.calls[0].at;
+    let [(a, one), (b, other)] = [0, 1].map(|s: usize| {
+        let nodes = &mut p.covers[s].nodes;
+        let Edge::To(old) = nodes[call[s]].next[0] else { panic!("not one way") };
+        let new = nodes.len();
+        nodes.push(nodes[old].clone());
+        let two = Case { value: 2, to: new };
+        nodes[call[s]].next = vec![Edge::By(Item::Loc(Loc::Reg(3)), vec![two], Box::new(Edge::To(old)))];
+        (old, new)
+    });
+    let cut = p.cuts.iter().find(|c| c.at == [a, b]).unwrap().clone();
+    p.cuts.push(Cut { at: [one, other], ..cut });
+    assert_eq!(open(&with(5), &with(5), &p, &solver), Some(0));
+    assert!(open(&with(5), &with(6), &p, &solver).is_some_and(|n| n > 0));
+}
+
+/// Where the original has what may be an argument, the candidate has its return address, of which it keeps a copy. The
+/// callee may have changed the place or not, so a proof must not say that it holds the same on both sides afterwards.
+#[test]
+fn an_argument_in_the_place_of_the_return_address() {
+    let with = |result: &str| {
+        let a = format!(
+            "bb0:\n rsp = rsp - 0x20\n mem64[rsp] = rbx\n mem64[rsp + 0x10] = rdi\n rbx = 5\n call 0x4000 then bb1\nbb1:\n rax = {result}\n rbx = mem64[rsp]\n rsp = rsp + 0x20\n RET"
+        );
+        let b = format!(
+            "bb0:\n rsp = rsp - 0x10\n mem64[rsp] = rbx\n rbx = mem64[rsp + 0x10]\n call 0x4000 then bb1\nbb1:\n rax = {result}\n t1:64 = rbx\n rbx = mem64[rsp]\n rsp = rsp + 0x18\n ret t1:64"
+        );
+        [f(&r(&a)), f(&b)]
+    };
+    let solver = Solver::default();
+    // If the callee takes no arguments on the stack, all is well.
+    let [a, b] = with("0");
+    let none = Options { stack_args: StackArgs::AssumeNone, ..options() };
+    let Verdict::Proven { certificate, .. } = check(&a, &b, &none).unwrap().verdict else { panic!("not proven") };
+    let mut p = alone(certificate.proof);
+    assert_eq!((p.calls.len(), p.calls[0].args), (1, Some(0)));
+    p.calls[0].args = None;
+    let after = p.cuts.iter().position(|c| c.at != [0, 0]).unwrap();
+    let place = Item::Slot(-0x10, 8);
+    p.cuts[after].relation.defs.extend([
+        Def { side: Side::Original, item: place, is: None, tainted: false },
+        Def {
+            side: Side::Candidate,
+            item: Item::Slot(0, 8),
+            is: Some(Value::Item(Side::Original, place)),
+            tainted: false,
+        },
+    ]);
+    let [a, b] = with("mem64[rsp + 0x10]");
+    assert!(open(&a, &b, &p, &solver).is_some_and(|n| n > 0));
 }
 
 /// The way from the call to the place where both sides look leads over a cut that goes on in another copy. The copy where

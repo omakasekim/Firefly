@@ -99,6 +99,8 @@ fn an_argument_that_is_changed_in_place() {
     for (a, b) in [(in_place, spared), (spared, in_place)] {
         let named = proven(a, b, &options());
         assert!(named.contains(&Assumption::SpentArgs(8)), "{named:?}");
+        // That it has got one is taken for granted as well.
+        assert!(named.contains(&Assumption::OwnArgs(8)), "{named:?}");
         told_apart(a, b, Granted::default());
     }
     let named = proven(in_place, &in_place.replace("* 3", "* 4 - mem64[rsp + 8]"), &options());

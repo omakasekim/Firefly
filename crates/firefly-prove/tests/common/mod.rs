@@ -41,12 +41,19 @@ pub fn refused(a: &str, b: &str) -> Report {
 }
 
 pub fn refused_with(a: &str, b: &str, o: &Options) -> Report {
-    let r = run(a, b, o);
-    assert!(!r.verdict.proven(), "this must not be proven:\n{a}\n{b}");
-    if let Verdict::Refuted(c) = &r.verdict {
-        assert_eq!(c.replay(&f(a), &f(b), o).as_ref(), Some(&c.difference));
+    let refused = |o: &Options| {
+        let r = run(a, b, o);
+        assert!(!r.verdict.proven(), "this must not be proven ({} runs):\n{a}\n{b}", o.runs);
+        if let Verdict::Refuted(c) = &r.verdict {
+            assert_eq!(c.replay(&f(a), &f(b), o).as_ref(), Some(&c.difference));
+        }
+        r
+    };
+    // The runs see most mistakes before the kernel is asked. It has to object to them alone as well.
+    if o.runs > 0 {
+        refused(&Options { runs: 0, total_ms: o.total_ms.min(20_000), ..o.clone() });
     }
-    r
+    refused(o)
 }
 
 pub fn refuted(a: &str, b: &str) -> Report {

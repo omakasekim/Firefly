@@ -8,7 +8,7 @@ use firefly_prove::certificate::make;
 use firefly_prove::kernel::check_shape;
 use firefly_prove::proof::Proof;
 use firefly_prove::solver::Sat;
-use firefly_prove::{Options, Report, Verdict};
+use firefly_prove::{Options, Report, Verdict, check};
 
 fn r(s: &str) -> String {
     s.replace("RET", "t9:64 = mem64[rsp]\n rsp = rsp + 8\n ret t9:64")
@@ -228,4 +228,12 @@ fn a_side_that_goes_on_somewhere_else() {
     let mut other = proof.clone();
     other.cuts[change].on = None;
     assert!(open(&other) > 0);
+    // A function begins at its entry, also if there is another copy of the first block.
+    let one = f(&r("bb0:\n rax = rdi\n RET"));
+    let Verdict::Proven { certificate, .. } = check(&one, &one, &options()).unwrap().verdict else { unreachable!() };
+    let mut p = certificate.proof;
+    p.covers.iter_mut().for_each(|c| c.nodes.push(c.nodes[0].clone()));
+    assert!(check_shape([&one, &one], &p).is_ok());
+    p.cuts[0].on = Some([1, 1]);
+    assert!(check_shape([&one, &one], &p).is_err());
 }
