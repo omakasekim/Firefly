@@ -38,7 +38,9 @@ memory, then a few expressions at a time, each step with a proof of its own. A c
 from one form to the next. What cannot be proven alone is left as it was.
 
 If the gate does not accept the whole result in time, weaker ones are tried: one that keeps more of what the caller might look at,
-and at last one in which only dead code is gone.
+then one in which each block by itself says in fewer words what it does (comparisons in place of flags, constants, copies, and
+no dead code), and at last one in which only dead code is gone. In those last two all that anybody reads later is where the
+original has it whenever a block ends, so there is little to prove.
 
 ## The orchestrator
 

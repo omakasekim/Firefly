@@ -186,10 +186,8 @@ impl Graph {
                         Some(k) if k != 0 => (all & !low(128 - ((!za & all) / k).leading_zeros()), 0),
                         _ => (0, 0),
                     },
-                    BinOp::URem => match self.as_const(b) {
-                        Some(k) if k != 0 => (all & !low(128 - (k - 1).leading_zeros()), 0),
-                        _ => (0, 0),
-                    },
+                    // That a remainder is small is left to the reader: the prover does not know it, and a solver does not
+                    // find it out in time where it stands inside of something else.
                     _ => (0, 0),
                 }
             }
@@ -409,6 +407,9 @@ impl Graph {
                 return self.ite(c, x, y);
             }
         }
+        if let Some(v) = self.narrow_division(op, a, cb, w) {
+            return v;
+        }
         let new = match op {
             Add => self.add(a, b, cb, w),
             Sub => self.sub(a, b, cb, w),
@@ -527,6 +528,26 @@ impl Graph {
             }
         }
         None
+    }
+
+    /// A number that was made wider, divided by a constant that fits into it before, is divided first and made wider then.
+    fn narrow_division(&mut self, op: BinOp, a: V, cb: Option<u128>, w: Width) -> Option<V> {
+        use BinOp::*;
+        let c = cb.filter(|c| *c != 0)?;
+        let (x, signed) = match (op, self.node(a)) {
+            (UDiv | URem, Node::Zext(x)) => (x, false),
+            // By -1 the least number has a quotient that does not fit.
+            (SDiv | SRem, Node::Sext(x)) if c != mask(w) => (x, true),
+            // A signed division of what was made wider with zeros is an unsigned one, but a solver does not see that in time.
+            _ => return None,
+        };
+        let n = self.width(x);
+        if n == 1 || !(if signed { fits(c, w, n) } else { c <= mask(n) }) {
+            return None;
+        }
+        let d = self.int(n, c);
+        let v = self.bin(op, x, d);
+        Some(if signed { self.sext(w, v) } else { self.zext(w, v) })
     }
 
     /// `a - q * d`, if q is `a / d`.
@@ -1250,6 +1271,7 @@ impl Graph {
                 let (x, y) = (self.extract(hi, lo, x), self.extract(hi, lo, y));
                 return self.bin(op, x, y);
             }
+            // Of a part of a quotient a solver does not see it in time.
             Node::Bin(Mul, x, m) if hi + 1 == self.width(a) => {
                 if let Some(m) = self.as_const(m)
                     && let Some(q) = self.quotient(x, m, lo, self.width(a))
@@ -1703,6 +1725,29 @@ mod tests {
             _ => Err(v),
         })
         .unwrap()
+    }
+
+    /// All numbers of 8 bits made wider and divided by small constants of either sign.
+    #[test]
+    fn divisions_of_small_numbers() {
+        let mut g = Graph::default();
+        let x = g.leaf(Leaf::Entry(Loc::Tmp(0, 8)), 8);
+        let mut narrow = 0;
+        for op in [BinOp::UDiv, BinOp::URem, BinOp::SDiv, BinOp::SRem] {
+            for wide in [g.zext(16, x), g.sext(16, x)] {
+                for c in (0..300).chain(0xfee0..=0xffff) {
+                    let d = g.int(16, c);
+                    let v = g.bin(op, wide, d);
+                    narrow += usize::from(matches!(g.node(v), Node::Zext(_) | Node::Sext(_)));
+                    for n in 0..256u128 {
+                        let long = if g.node(wide) == Node::Sext(x) { eval::signed(8, n) as u128 & 0xffff } else { n };
+                        let new = g.eval(v, &|_| n, &mut HashMap::new());
+                        assert_eq!(new, eval::bin(op, 16, long, c), "{n} {op:?} {c:#x}");
+                    }
+                }
+            }
+        }
+        assert!(narrow > 900, "{narrow}");
     }
 
     /// All factors and shifts for numbers of 6 bits, tried on all of them.

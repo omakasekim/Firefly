@@ -283,7 +283,7 @@ struct SolverArgs {
 struct Check {
     #[command(flatten)]
     solver: SolverArgs,
-    /// Seconds for one function
+    /// Seconds for one function. If no form is proven by then, plainer ones get up to 20 more
     #[arg(long, default_value_t = 60.0, value_name = "SECONDS")]
     time: f64,
     /// Inputs on which both functions are run before anything is proven

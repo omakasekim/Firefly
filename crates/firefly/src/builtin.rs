@@ -21,6 +21,10 @@ pub struct Built {
     pub wrong: Vec<Judged>,
 }
 
+/// Milliseconds that each form of the last resort gets, also if the time is over: without one of them a function stays as it
+/// was lifted.
+const LAST_MS: u64 = 10_000;
+
 fn proven(j: &Judged) -> bool {
     j.level == Some(Level::Proven)
 }
@@ -30,7 +34,8 @@ fn names(patterns: impl IntoIterator<Item = simple::Pattern>) -> Vec<String> {
 }
 
 /// Simplifies a function and checks the result. If the simplest form cannot be proven, it is reached in small steps, or
-/// forms that differ less from the original are tried. `None`: there is nothing to simplify.
+/// forms that differ less from the original are tried, in the end one in which every block does what it did. `None`: there
+/// is nothing to simplify.
 pub fn builtin(original: &Function, s: &Settings) -> Result<Option<Built>, Error> {
     let time = Budget(Instant::now(), s.total_ms);
     let solver = Solver { timeout_ms: s.solver.timeout_ms.min(2000), ..s.solver.clone() };
@@ -92,9 +97,10 @@ pub fn builtin(original: &Function, s: &Settings) -> Result<Option<Built>, Error
             b.wrong.extend(wrong);
             return Ok(Some(b));
         }
-        // What nobody reads can be left out nearly always, and that alone makes a function much shorter.
-        if let Some(f) = simple::sweep(original) {
-            let j = once(original, &f, Strict::Full, time.left().max(5000), s)?;
+        // What can be said in fewer words inside of a block, or at least what nobody reads, can be proven nearly always, and
+        // makes a function much shorter.
+        for f in [simple::local(original), simple::sweep(original)].into_iter().flatten() {
+            let j = once(original, &f, Strict::Full, time.left().max(LAST_MS), s)?;
             if proven(&j) {
                 // The simpler form that has no proof is not lost sight of: its reason goes along.
                 let why = best.and_then(|b| b.judged.limit);
@@ -102,6 +108,7 @@ pub fn builtin(original: &Function, s: &Settings) -> Result<Option<Built>, Error
                 let patterns = names([simple::Pattern::DeadCode]);
                 return Ok(Some(Built { judged: Judged { limit, ..j }, patterns, wrong }));
             }
+            wrong.extend(j.refuted.is_some().then_some(j));
         }
     }
     Ok(best.map(|b| Built { wrong, ..b }))
@@ -227,6 +234,25 @@ mod tests {
         assert_eq!(b.judged.function.blocks.len(), 1);
         assert!(b.wrong.is_empty());
         assert!(builtin(&f(&format!("bb0: rax = rdi {RET}")), &s).unwrap().is_none());
+    }
+
+    /// Without time for the simplest form there is still one that reads well.
+    #[test]
+    fn a_form_for_which_there_is_always_time() {
+        let a = f(&format!(
+            "bb0: mem64[rsp - 0x10] = 0 goto bb1
+             bb1: rax = mem64[rsp - 0x10] rcx = rdi t0:64 = rax - rcx sf = t0:64[63:63]
+                  of = ((rax ^ rcx) & (rax ^ t0:64))[63:63] goto bb2
+             bb2: if sf == of goto bb4 else bb3
+             bb3: rax = mem64[rsp - 0x10] rax = rax + 1 mem64[rsp - 0x10] = rax goto bb1
+             bb4: rax = mem64[rsp - 0x10] {RET}"
+        ));
+        let s = Settings { total_ms: 1, ..Settings::default() };
+        let b = builtin(&a, &s).unwrap().unwrap();
+        let text = b.judged.function.to_string();
+        assert_eq!(b.judged.level, Some(Level::Proven), "{:?}", b.judged);
+        assert!(b.judged.limit.is_some_and(|l| l.contains("a much simpler form was made too")) && b.wrong.is_empty());
+        assert!(text.contains("if rdi <=s ") && text.contains("mem64[rsp - 0x10] = "), "{text}");
     }
 
     /// Three layers of `x + y` and `x ^ y` written with other operations, each with a shift between them. As one

@@ -8,6 +8,7 @@
 mod emit;
 mod frame;
 mod graph;
+mod local;
 mod mba;
 mod narrow;
 mod ssa;
@@ -22,9 +23,10 @@ use std::time::{Duration, Instant};
 pub use emit::{common_dominator, dominators};
 use firefly_ir::{Expr, Flag, Function, Loc, Seg, Stmt, Term, UnOp};
 use graph::{Graph, V};
+pub use local::local;
 pub use narrow::class;
 pub use ssa::order;
-pub use tidy::{Taken, live_after, live_temporaries, loops, number, over, reads, sweep, sweep_for, with};
+pub use tidy::{Taken, join, live_after, live_temporaries, loops, number, over, reads, sweep, sweep_for, with};
 
 /// Answers whether a condition is the same in every state. It may say that it does not know.
 pub trait Oracle {

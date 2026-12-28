@@ -868,6 +868,7 @@ fn differences(g: &mut Graph, atoms: &[V]) -> Vec<Difference> {
                 Some(c) => (a, g.int(g.width(a), c.wrapping_neg())),
                 None => continue,
             },
+            Node::Un(UnOp::Neg, b) => (g.int(g.width(b), 0), b),
             _ => continue,
         };
         out.push(Difference { sign: *sign, turned: false, a, b });
@@ -881,11 +882,18 @@ fn differences(g: &mut Graph, atoms: &[V]) -> Vec<Difference> {
             }
             let top = g.width(*a) - 1;
             let sub = g.bin(BinOp::Sub, *a, *b);
-            if g.as_const(sub).is_some() {
+            let sign = g.extract(top, top, sub);
+            // Of the third number the sign is known, so no atom tells of it.
+            if g.as_const(sign).is_some() {
                 out.push(Difference { sign: *q, turned: false, a: *a, b: sub });
                 continue;
             }
-            let sign = g.extract(top, top, sub);
+            let sum = g.bin(BinOp::Add, *a, *b);
+            let above = g.extract(top, top, sum);
+            if g.as_const(above).is_some() {
+                out.push(Difference { sign: *p, turned: false, a: sum, b: *b });
+                continue;
+            }
             let not = g.not(sign);
             if let Some(i) = atoms.iter().position(|v| *v == sign || *v == not)
                 && ![*p, *q].contains(&i)
@@ -1071,6 +1079,10 @@ mod tests {
             ("((rdi - rsi)[63:63] ^ ((rdi ^ rsi) & (rdi ^ (rdi - rsi)))[63:63])", 1, "rdi <s rsi"),
             ("~((t0:32 - 5)[31:31] ^ ((t0:32 ^ 5) & (t0:32 ^ (t0:32 - 5)))[31:31]) & (t0:32 != 5)", 1, "5 <s t0:32"),
             ("(rdi != 1) & ~((rdi == 0x8000000000000000) ^ (rdi - 1)[63:63])", 1, "1 <s rdi"),
+            ("((0 - rdi) ^ (rdi & (0 - rdi)))[63:63]", 1, "0 <s rdi"),
+            // One of the numbers is never negative.
+            ("(zx64(t0:32) - (5 - rdi))[63:63] & ~(5 - rdi)[63:63]", 1, "zx64(t0:32) <s 5 - rdi"),
+            ("(5 - rdi - zx64(t0:32))[63:63] | (5 - rdi)[63:63]", 1, "5 - rdi <s zx64(t0:32)"),
             // The same where one side is a sum, so that the difference is written in another way.
             (
                 "((rdi + 1 - rsi) ^ ((rdi + 1 ^ rsi) & (rdi + 1 ^ (rdi + 1 - rsi))))[63:63] | (rsi == rdi + 1)",

@@ -50,7 +50,7 @@ pub fn tidy(f: &mut Function) {
 }
 
 /// Jumps to a block that only jumps go to where it leads.
-fn skip_empty(f: &mut Function) {
+pub fn skip_empty(f: &mut Function) {
     let to: Vec<usize> = (0..f.blocks.len())
         .map(|start| {
             let mut b = start;
@@ -85,8 +85,9 @@ pub fn entries(f: &Function) -> Vec<usize> {
     n
 }
 
-/// A block with one way in belongs to the block it is reached from, if that only goes there.
-fn join(f: &mut Function) {
+/// A block with one way in belongs to the block it is reached from, if that only goes there. The others keep their numbers,
+/// and nothing leads any more to what is left of this one.
+pub fn join(f: &mut Function) {
     let entries = entries(f);
     for b in order(f.blocks.len(), |b| next(f, b)) {
         while let Some(Term::Goto(t)) = f.blocks[b].term {
@@ -94,7 +95,6 @@ fn join(f: &mut Function) {
                 break;
             }
             let mut from = std::mem::take(&mut f.blocks[t]);
-            // What is left is not reached any more.
             f.blocks[t].term = Some(Term::Trap(0));
             f.blocks[b].stmts.append(&mut from.stmts);
             f.blocks[b].term = from.term;
@@ -199,7 +199,7 @@ fn polished(e: &Expr) -> Option<Expr> {
     g.write(v, &mut leaf).ok()
 }
 
-fn nodes(e: &Expr) -> usize {
+pub fn nodes(e: &Expr) -> usize {
     let mut n = 0;
     e.visit(&mut |_| n += 1);
     n
@@ -585,7 +585,7 @@ pub fn loops(f: &Function) -> Vec<HashSet<usize>> {
 
 /// Puts the blocks in an order that follows the control flow, loops in one piece, and drops those that are not
 /// reached.
-fn arrange(f: &mut Function) {
+pub fn arrange(f: &mut Function) {
     let loops = loops(f);
     let order = order(f.blocks.len(), |b| {
         let mut t = next(f, b);

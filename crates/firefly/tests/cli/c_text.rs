@@ -10,7 +10,7 @@ use firefly::cname::{self, CName, Whose};
 use firefly::pseudo::{Callee, Kind, Names, Shape, pseudo_c, shape};
 use firefly_ir::interp::{End, State, World, mix, run};
 use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Flag, Function, Loc, RSP, Stmt, Term, UnOp, Width, mask};
-use firefly_simplify::{Nobody, Options, simplify};
+use firefly_simplify::{Nobody, Options, local, simplify};
 
 use crate::common::{HOSTILE, compile, definitions, flags};
 
@@ -634,12 +634,13 @@ fn round(round: u64) {
             let kept = |l: u8| s.get(Loc::Reg(l)) == start(input).get(Loc::Reg(l));
             assert!(!matches!(end, End::Ret(_)) || [3, 12].into_iter().all(kept), "{f}");
         }
-        // Every other one in the form that the simplifier gives it.
-        if n % 2 == 0
-            && let Some(o) = simplify(&f, &Options::default(), &mut Nobody)
-        {
-            f = o.function;
-        }
+        // As it is, in the form that the simplifier gives it, or in the one in which each block stays by itself.
+        let other = match n % 3 {
+            0 => simplify(&f, &Options::default(), &mut Nobody).map(|o| o.function),
+            1 => local(&f),
+            _ => None,
+        };
+        f = other.unwrap_or(f);
         let shape: Shape = shape(&f, &names);
         if shape.result < 64 {
             for w in want.values_mut() {

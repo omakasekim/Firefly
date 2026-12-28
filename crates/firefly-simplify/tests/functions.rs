@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use firefly_ir::interp::{End, State, World, mix, run};
 use firefly_ir::text::parse;
 use firefly_ir::{Abi, Block, Function, Loc, RSP, Term};
-use firefly_simplify::{Nobody, Options, Outcome, Pattern, simplify, size, sweep};
+use firefly_simplify::{Nobody, Options, Outcome, Pattern, local, simplify, size, sweep};
 
 /// What a caller and the functions called can see.
 #[derive(Debug, PartialEq, Eq)]
@@ -465,7 +465,7 @@ fn joins_have_the_width_of_their_values() {
 
 #[test]
 fn random_functions() {
-    let mut shorter = 0;
+    let (mut shorter, mut inside) = (0, 0);
     for n in 0..1000u64 {
         let mut m = Maker { n: n << 32 };
         let mut f = function(&m.function());
@@ -477,12 +477,18 @@ fn random_functions() {
         if let Some(g) = sweep(&f) {
             same(&f, &g);
         }
+        if let Some(g) = local(&f) {
+            same(&f, &g);
+            let (before, after) = (size(&sweep(&f).unwrap_or(f.clone())), size(&g));
+            assert!(after.nodes <= before.nodes && after.blocks <= before.blocks, "{before:?} {after:?}\n{f}\n{g}");
+            inside += usize::from(after.nodes < before.nodes);
+        }
         let options = Options { keep_stack_arguments: n % 2 == 0, ..Options::default() };
         let Some(o) = simplify(&f, &options, &mut Nobody) else { continue };
         same(&f, &o.function);
         shorter += usize::from(size(&o.function) < size(&f));
     }
-    assert!(shorter > 750, "{shorter}");
+    assert!(shorter > 750 && inside > 500, "{shorter} {inside}");
 }
 
 #[test]

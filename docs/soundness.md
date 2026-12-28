@@ -12,8 +12,8 @@ proof covers and what it does not.
 | **tested** | No difference in the runs that were tried, and the prover came to no result. | no |
 | **guess** | Somebody said so: names, signatures and remarks. | it is never more than a remark |
 
-What the prover could not decide in time is not "probably right". It is tested at most, and the function is shown as it was
-lifted.
+What the prover could not decide in time is not "probably right". It is tested at most, and what is shown instead is a plainer form
+that is proven, or the function as it was lifted.
 
 ## What is compared
 
