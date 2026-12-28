@@ -25,9 +25,15 @@ The original is the function as it was lifted from the machine code. A candidate
 - the calls are the same, in the same order: target, arguments and memory;
 - memory is the same at every call and at the end, but for the function's own stack frame, which nobody can see any more.
 
-The flags and the other registers that a call may change are not compared: a caller that keeps to the calling convention does not
-look at them. If the flags, `rdx`, `xmm0` or `xmm1` may differ, the assumptions of the result say so. The others, such as `rcx`
-or `r8`, may differ without a word.
+What is not compared stands in the assumptions of the result if it may differ:
+
+- the flags and the other registers that a call may change, such as `rcx` and `r8`: each is named;
+- the registers where the original stops with an exception: only memory is compared there;
+- stores between two calls: the simplified form may leave out one that is written over, or do them in another order.
+
+Two traps that the lifter writes are no exceptions of the program and are not named there: `trap 254` stands behind a call that does
+not come back, so no run gets there, and of `trap 255`, an instruction without a model, another assumption says that no run comes
+to it.
 
 ## How it is proven
 
@@ -72,7 +78,9 @@ The assumptions of each result are printed with it. The usual ones are
 - that callees follow the calling convention, do the same when they are given the same, and do not look at return addresses;
 - that the function does not look at what a callee has left on its own part of the stack, and that a callee leaves the arguments
   that it got there as they were;
-- that the caller does not look at the flags after the return, nor at the arguments that it had put on the stack.
+- that the caller does not look at the flags or at other registers that are named after the return, nor at the arguments that it
+  had put on the stack;
+- that nobody else looks at memory while the function runs, where the simplified form may leave out, add or move a store.
 
 [proof.md](proof.md) lists all of them and says why each is needed.
 
