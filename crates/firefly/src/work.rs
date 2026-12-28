@@ -401,7 +401,7 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     let image = &*sample.image;
     stage(&shared, "lift", &|s, t| lift_one(s, image, t));
     // Behind jumps that are hidden, only the lifted code shows what is called.
-    while plan.functions.is_empty() && plan.limit.is_none() && !shared.stopped() {
+    while plan.functions.is_empty() && plan.limit.is_none() {
         let mut store = shared.store();
         let called: BTreeSet<u64> = store.calls().map_err(text)?.iter().filter_map(|c| c.to).collect();
         let more = called.difference(&chosen).filter(|a| image.import_at_stub(**a).is_none());
@@ -419,28 +419,34 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
         let all = store.functions().map_err(text)?;
         all.iter().filter(|f| f.status == Status::Lifted && chosen.contains(&f.addr)).map(|f| f.addr).collect()
     };
+    // What there is to do is written down also when the time is over by now. Otherwise nothing would be left, and this
+    // would look like the end.
+    shared.store().plan("simplify", &lifted).map_err(text)?;
     if !shared.stopped() {
         let known = names(&shared.store()).map_err(text)?;
         shared.names = known;
         let known = stack_arguments(&shared.store()).map_err(text)?;
         shared.settings.callee_args = known;
-        shared.store().plan("simplify", &lifted).map_err(text)?;
         stage(&shared, "simplify", &simplify_one);
     }
+    let mut stages = vec!["lift", "simplify"];
     for (role, name, work) in [
         (Role::Simplifier, "agent", &agent_one as &(dyn Fn(&Shared, &Task) -> Done + Sync)),
         (Role::Annotator, "annotate", &annotate_one),
         (Role::Reviewer, "review", &review_one),
     ] {
-        if plan.agents.contains_key(role.name()) && !shared.stopped() {
+        if plan.agents.contains_key(role.name()) {
             shared.store().plan(name, &lifted).map_err(text)?;
             stage(&shared, name, work);
+            stages.push(name);
         }
     }
     if let Some(e) = shared.fatal.lock().unwrap_or_else(PoisonError::into_inner).take() {
         return Err(e);
     }
-    let open = shared.store().progress().map_err(text)?.values().any(|p| p.0 > 0);
+    // What an earlier run left to an agent that this one does not have is not its work.
+    let left = shared.store().progress().map_err(text)?;
+    let open = stages.iter().any(|s| left.get(*s).is_some_and(|p| p.0 > 0));
     Ok(if open { Ended::Open } else { Ended::Done })
 }
 
@@ -487,7 +493,7 @@ fn stage(s: &Shared, name: &str, work: Work) {
         Ok(p) => p.get(name).map_or(0, |p| p.0) as usize,
         Err(e) => return s.fail(e.to_string()),
     };
-    if total == 0 {
+    if total == 0 || s.stopped() {
         return;
     }
     let what = match name {

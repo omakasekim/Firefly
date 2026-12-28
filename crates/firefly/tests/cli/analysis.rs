@@ -221,6 +221,20 @@ fn stopped_by_ctrl_c_and_by_time() {
     assert!(start.elapsed() < Duration::from_secs(20));
     let s = p.run(&["status", "sample.elf.firefly"]).ends(0).out();
     assert!(s.contains("agent: 0 done, 5 left") || s.contains("agent: 1 done, 4 left"), "{s}");
+    // Without the agent there is nothing left to do.
+    p.run(&["run", "sample.elf"]).ends(0);
+}
+
+#[test]
+fn stopped_between_two_kinds_of_work() {
+    let p = Place::new();
+    // The time is over while this one is lifted. Then no task is open, and yet not everything is done.
+    p.sample(&[("long", &("83c705".repeat(5000) + "89f8c3"))]);
+    for time in ["0.01", "0.03", "0.09"] {
+        let r = p.run(&["run", "sample.elf", "-o", time, "--jobs", "1", "--total-time", time]).ends(3);
+        assert!(r.err().contains("goes on from here"), "{}", r.err());
+    }
+    assert!(p.run(&["run", "sample.elf", "-o", "0.01"]).ends(0).out().contains("1  simplified, proven to be the same"));
 }
 
 #[test]
