@@ -136,7 +136,8 @@ fn switches(l: &Lifted) -> Vec<Switch> {
 fn lifted(image: &Image, at: u64, why: &[&str]) -> Lifted {
     let is_table = |reason: &str| reason.contains(UNKNOWN) || reason.contains(BEYOND);
     let r = strict(image, at).expect_err("something is missing");
-    assert!(is_table(&r.reason), "{r}");
+    // It ends at the first of them, where not all is known yet, and so it does not say how many rows there are.
+    assert!(is_table(&r.reason) && !r.reason.contains("rows"), "{r}");
     let l = lift(image, at, &with_holes()).unwrap();
     let reasons: Vec<&str> = l.holes.iter().map(|h| h.reason.as_str()).collect();
     assert_eq!(reasons.len(), why.len(), "{reasons:?}\n{}", l.function);
@@ -226,6 +227,30 @@ fn a_check_of_which_one_half_cannot_hold() {
     let s = switches(&l);
     assert_eq!((s.len(), s[0].indices(), s[0].open), (1, vec![0, 1, 2], false), "{}", l.function);
     for x in 0..40 {
+        assert_eq!(run(&image, &l, &[(RDI, x)]), Stop::Back);
+    }
+    // Here it is the first part of `<= 5`: what is not below 5 can only be 5, and so there is only one row.
+    let image = parts(&[
+        (0, &|a| {
+            let (mut out, mut on) = (a.create_label(), a.create_label());
+            a.cmp(edi, 5)?;
+            a.jb(out)?;
+            a.cmp(edi, 5)?;
+            a.jbe(on)?;
+            a.set_label(&mut out)?;
+            a.xor(eax, eax)?;
+            a.ret()?;
+            a.set_label(&mut on)?;
+            a.mov(edi, edi)?;
+            a.jmp(qword_ptr(rdi * 8 + (BASE + 0x80)))
+        }),
+        (0x40, &case(20)),
+        (0x80, &addresses(&[0x100_0000; 5])),
+        (0xa8, &addresses(&[0x40])),
+    ]);
+    let l = strict(&image, BASE).unwrap();
+    assert!(switches(&l).is_empty() && l.function.to_string().contains("rax = 0x14"), "{}", l.function);
+    for x in 0..12 {
         assert_eq!(run(&image, &l, &[(RDI, x)]), Stop::Back);
     }
 }
@@ -463,6 +488,62 @@ fn one_table_behind_the_other() {
     }
 }
 
+/// What only the rows behind a table led to is forgotten when it is known where the table ends. Here one of them comes to
+/// a third jump, by a way on which nobody has checked the index of that, one to a call, and one to an instruction that is
+/// not modelled.
+#[test]
+fn nothing_is_left_of_the_rows_behind_a_table() {
+    let (first, second, third) = (0x100, 0x108, 0x140);
+    let nops = |a: &mut CodeAssembler, n: usize| (0..n).try_for_each(|_| a.nop());
+    let image = parts(&[
+        (0, &|a| through(a, first, rdi)),
+        (0x20, &case(20)),
+        (0x30, &|a| {
+            let mut out = a.create_label();
+            a.cmp(rsi, 2)?;
+            a.ja(out)?;
+            a.lea(r11, ptr(BASE + second as u64))?;
+            a.movsxd(rax, dword_ptr(r11 + rsi * 4))?;
+            a.add(rax, r11)?;
+            a.jmp(rax)?;
+            a.set_label(&mut out)?;
+            a.ret()
+        }),
+        (0x58, &case(21)),
+        (0x60, &case(22)),
+        (0x68, &case(23)),
+        // The rows of the second table lead to 8 bytes behind these places, and to them if they are taken for more rows of
+        // the first table.
+        (0x80, &|a| {
+            nops(a, 8)?;
+            a.jmp(qword_ptr(rsi * 8 + (BASE as i32 + third)))
+        }),
+        (0xa0, &|a| {
+            a.call(BASE + 0x180)?;
+            nops(a, 3)?;
+            case(24)(a)
+        }),
+        (0xc0, &|a| {
+            a.cpuid()?;
+            nops(a, 6)?;
+            case(25)(a)
+        }),
+        (first, &offsets(first, &[0x20, 0x30])),
+        (second, &offsets(second, &[0x88, 0xa8, 0xc8])),
+        (third as usize, &addresses(&[0x58, 0x60, 0x68])),
+        (0x180, &case(26)),
+    ]);
+    let l = lifted(&image, BASE, &[OTHER]);
+    let s: Vec<_> = switches(&l).iter().map(|s| (s.indices(), s.open)).collect();
+    assert_eq!(s, [(vec![0, 1], true), (vec![0, 1, 2], false), (vec![0, 1, 2], false)], "{}", l.function);
+    assert!(l.calls.is_empty(), "{:?}", l.calls);
+    for x in 0..5 {
+        for y in 0..4 {
+            assert_eq!(run(&image, &l, &[(RDI, x), (RSI, y)]), if x < 2 { Stop::Back } else { Stop::Hole }, "{x} {y}");
+        }
+    }
+}
+
 /// The same with addresses in the rows, which mean the same in whichever table they are.
 #[test]
 fn one_table_of_addresses_behind_the_other() {
@@ -494,11 +575,11 @@ fn one_table_of_addresses_behind_the_other() {
 }
 
 /// What lies behind the table looks like more rows, which lead to instructions of the function. The processor does not know
-/// better either: with such an index it goes exactly there. Only a row that leads into the middle of an instruction shows
-/// that this is no table any more.
+/// better either: with such an index it goes exactly there. Only a row that leads into the middle of an instruction, or to
+/// where there is none, shows that this is no table any more.
 #[test]
 fn data_that_looks_like_rows() {
-    for (last, n) in [(0x25, 6), (0x51, 5)] {
+    for (last, n) in [(0x25, 6), (0x51, 5), (0x60, 5)] {
         let image = parts(&[
             (0, &|a| through(a, 0x80, rdi)),
             (0x20, &case(20)),
@@ -506,6 +587,8 @@ fn data_that_looks_like_rows() {
             (0x40, &case(22)),
             // The place behind its first byte is `ret` once more.
             (0x50, &case(0xc3c3)),
+            // `push es`, which 64-bit code does not have.
+            (0x60, &|a| a.db(&[0x06])),
             (0x80, &offsets(0x80, &[0x20, 0x30, 0x40])),
             (0x8c, &offsets(0x80, &[0x50, 0x35, last])),
             (0x98, &|a| a.dd(&[0x7654_3210])),

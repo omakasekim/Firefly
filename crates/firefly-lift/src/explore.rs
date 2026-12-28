@@ -1247,8 +1247,8 @@ impl<'a> Explorer<'a> {
     /// Whether one comes to an address if one reads its function from the start, one instruction behind the other. If not,
     /// it is in the middle of an instruction, and compilers make no jump to such a place.
     fn is_in_step(&mut self, at: u64) -> bool {
-        let Some(start) = self.start_of(at) else { return true };
         self.has_read = true;
+        let Some(start) = self.start_of(at) else { return true };
         let (mut seen, mut next) = self.sweeps.remove(&start).unwrap_or((BTreeSet::new(), start));
         while next <= at && seen.len() < 100_000 {
             self.steps += 1;
@@ -1343,7 +1343,6 @@ impl<'a> Explorer<'a> {
         if rows.len() < 2 {
             return None;
         }
-        self.has_read = true;
         self.used.constants = true;
         let known = self.read.entry((first, base)).or_insert(end);
         *known = end.max(*known);
@@ -1445,8 +1444,6 @@ impl<'a> Explorer<'a> {
             self.kept.clear();
             self.held.clear();
             self.read.clear();
-            self.holes.clear();
-            self.used = Used::default();
             end = self.explore();
         }
         end

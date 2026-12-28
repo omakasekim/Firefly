@@ -371,7 +371,6 @@ pub(crate) fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
         // The lowest bits, which are the same whether they are taken from a byte or from the whole register.
         (And, _, Expr::Const(w, m)) if m & m.wrapping_add(1) == 0 => match m.count_ones() as Width {
             0 => b,
-            n if n == *w => a,
             n => zext(*w, extract(n - 1, 0, a)),
         },
         (Add, Expr::Bin(Add, x, y), Expr::Const(w, k)) if matches!(**y, Expr::Const(..)) => {
