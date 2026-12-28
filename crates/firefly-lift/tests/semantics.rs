@@ -7,6 +7,7 @@
 //! `semantics.golden` has a hash of the results of each form from a run in which both agreed with the lifter, and
 //! `cargo test` compares with these. `FIREFLY_TOOLS=1` asks Unicorn (through `uv`) and the processor (through a C
 //! compiler) again, which takes some minutes; `FIREFLY_BLESS=1` does that too and writes the hashes after a change.
+//! `FIREFLY_SEED=n` with `FIREFLY_TOOLS=1` asks them with other states.
 //!
 //! A case for the runners: length of the code, whether it is a branch, number of states (u16), 16 bytes of code. A
 //! state: 16 registers, flags, 16 vector registers, 256 bytes of memory at 0x20000000. A result: how it ended (256:
@@ -457,7 +458,8 @@ fn dump(s: &State, down: bool) -> Vec<u8> {
     out
 }
 
-fn random_state(r: &mut Rng, c: &Case) -> State {
+/// `align`: with an operand that is aligned, if a processor insists on it.
+fn random_state(r: &mut Rng, c: &Case, align: bool) -> State {
     let mut s = State::default();
     let pointer = |r: &mut Rng| u128::from(MEM + 96 + 16 * r.below(5));
     for n in 0..16 {
@@ -545,7 +547,35 @@ fn random_state(r: &mut Rng, c: &Case) -> State {
         }
         _ => {}
     }
+    if let (true, Some(a)) = (align, aligned_operand(&c.insn, &s)) {
+        let (base, index) = (c.insn.memory_base(), c.insn.memory_index());
+        if base.is_gpr() {
+            let l = Loc::Reg(base.number() as u8);
+            let v = s.get(l) as u64;
+            s.set(l, v.wrapping_sub(a & 15).into());
+        } else if index.is_gpr() {
+            s.set(Loc::Reg(index.number() as u8), 0);
+        }
+    }
     s
+}
+
+/// The address of an operand that a processor takes only at a multiple of 16. The lifter does not look at that: it is
+/// one of its assumptions.
+fn aligned_operand(i: &Instruction, s: &State) -> Option<u64> {
+    use Mnemonic::*;
+    if i.memory_size().size() != 16 || matches!(i.mnemonic(), Movdqu | Movups | Movupd | Lddqu) {
+        return None;
+    }
+    let n = (0..i.op_count()).find(|n| i.op_kind(*n) == OpKind::Memory)?;
+    i.virtual_address(n, 0, |r, _, _| {
+        Some(match r {
+            Register::FS => s.get(Loc::Base(Seg::Fs)) as u64,
+            Register::GS => s.get(Loc::Base(Seg::Gs)) as u64,
+            r if r.is_gpr() => s.get(Loc::Reg(r.number() as u8)) as u64,
+            _ => 0,
+        })
+    })
 }
 
 /// A state before, the result after, and which bits of the result are defined.
@@ -555,6 +585,12 @@ struct Shot {
     after: Vec<u8>,
     mask: Vec<u8>,
     end: End,
+    /// The operand is not aligned as a processor wants it.
+    misaligned: bool,
+}
+
+fn other_seed() -> Option<u64> {
+    std::env::var("FIREFLY_SEED").ok().map(|s| s.parse().expect("FIREFLY_SEED is a number"))
 }
 
 fn shots(c: &Case) -> Vec<Shot> {
@@ -562,7 +598,7 @@ fn shots(c: &Case) -> Vec<Shot> {
     let one = lift_one(&image, CODE, c.down).unwrap();
     let f = firefly_ir::Function { name: "one".into(), addr: CODE, abi: Abi::SysV, blocks: one.blocks.clone() };
     f.check().unwrap_or_else(|e| panic!("{}: {e}", c.text));
-    let mut seed = 0xcbf2_9ce4_8422_2325u64;
+    let mut seed = 0xcbf2_9ce4_8422_2325u64 ^ other_seed().unwrap_or(0);
     for b in &c.bytes {
         seed = (seed ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
     }
@@ -572,7 +608,7 @@ fn shots(c: &Case) -> Vec<Shot> {
         if out.len() == STATES {
             break;
         }
-        let s = random_state(&mut r, c);
+        let s = random_state(&mut r, c, out.len() % 2 == 0);
         if one.needs.iter().any(|n| s.eval(n).1 != 1) {
             continue;
         }
@@ -591,8 +627,10 @@ fn shots(c: &Case) -> Vec<Shot> {
                 *m &= !(x ^ y);
             }
         }
-        out.push(Shot { before: dump(&s, c.down), after, mask, end });
+        let misaligned = aligned_operand(&c.insn, &s).is_some_and(|a| a % 16 != 0);
+        out.push(Shot { before: dump(&s, c.down), after, mask, end, misaligned });
     }
+    assert!(c.odd || out.iter().any(|s| !s.misaligned), "{}: never aligned", c.text);
     assert!(out.len() >= 8 || c.odd, "{}: only {} states stay in the arena", c.text, out.len());
     out
 }
@@ -639,8 +677,9 @@ fn field(at: usize) -> String {
     }
 }
 
-/// Compares what a runner wrote with the lifter. For each case the first difference.
-fn compare(who: &str, cases: &[(&Case, Vec<Shot>)], got: &[u8]) -> Vec<Option<String>> {
+/// Compares what a runner wrote with the lifter. For each case the first difference. `strict` are the instructions
+/// with which the runner has to refuse an operand that is not aligned.
+fn compare(who: &str, strict: fn(Mnemonic) -> bool, cases: &[(&Case, Vec<Shot>)], got: &[u8]) -> Vec<Option<String>> {
     let mut all_found = Vec::new();
     let size = cases[0].1[0].after.len();
     let count: usize = cases.iter().map(|c| c.1.len()).sum();
@@ -666,6 +705,12 @@ fn compare(who: &str, cases: &[(&Case, Vec<Shot>)], got: &[u8]) -> Vec<Option<St
                 End::Trap(n) => {
                     if status != n.into() {
                         found = Some(format!("trap {n} expected, ended with {status}"));
+                    }
+                    continue;
+                }
+                End::At(_) if s.misaligned && strict(c.insn.mnemonic()) => {
+                    if !matches!(status, 13 | 1010 | 1011) {
+                        found = Some(format!("takes an operand that is not aligned, ended with {status}"));
                     }
                     continue;
                 }
@@ -745,7 +790,7 @@ fn unicorn(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<Option<String>>> {
     c.args(["run", "--no-project", "--quiet", "--with", "unicorn==2.1.4", "python"]);
     c.arg(here("semantics/unicorn_run.py")).arg(&input).arg(&output);
     start(c, "uv (for Unicorn)")?;
-    Some(compare("Unicorn", cases, &std::fs::read(output).unwrap()))
+    Some(compare("Unicorn", |m| m == Mnemonic::Cmpxchg16b, cases, &std::fs::read(output).unwrap()))
 }
 
 fn native(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<Option<String>>> {
@@ -767,8 +812,11 @@ fn native(cases: &[(&Case, Vec<Shot>)]) -> Option<Vec<Option<String>>> {
     let mut c = Command::new(&program);
     c.arg(&input).arg(&output);
     start(c, "the native runner")?;
-    Some(compare("Processor", cases, &std::fs::read(output).unwrap()))
+    Some(compare("Processor", |_| !ROSETTA, cases, &std::fs::read(output).unwrap()))
 }
+
+/// On a Mac with a processor of Apple, x86-64 code runs in Rosetta, which takes operands that are not aligned.
+const ROSETTA: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 fn golden() -> PathBuf {
     here("semantics.golden")
@@ -844,7 +892,7 @@ fn every_instruction() {
         }
     }
     for (k, of_unicorn, w, c) in bad {
-        let excused = if of_unicorn { unicorn_is_wrong(c) } else { cfg!(target_os = "macos") && rosetta_is_wrong(c) };
+        let excused = if of_unicorn { unicorn_is_wrong(c) } else { ROSETTA && rosetta_is_wrong(c) };
         // With a segment only Unicorn runs it, and the same instruction without one is tested by both.
         let segment = matches!(c.insn.segment_prefix(), Register::FS | Register::GS);
         if !(excused && (right.contains(&k) || segment || !both)) {
@@ -862,6 +910,10 @@ fn every_instruction() {
         panic!("{} differences\n{}", wrong.len(), shown.join("\n"));
     }
 
+    if other_seed().is_some() {
+        assert!(ask && !bless, "FIREFLY_SEED only goes with FIREFLY_TOOLS");
+        return;
+    }
     let mut now: BTreeMap<String, u64> = BTreeMap::new();
     for (c, s) in &all {
         let h = now.entry(format!("{:?}", c.insn.code())).or_default();
@@ -908,8 +960,6 @@ fn unicorn_is_wrong(c: &Case) -> bool {
         Pdep => c.insn.op0_register().size() == 4,
         // It does not know the second encoding of test.
         Test => c.insn.op1_kind() != OpKind::Register,
-        // It checks the alignment, which the lifter names as an assumption.
-        Cmpxchg16b => true,
         // With a REX prefix it takes spl for ah, and an extension of the opcode for one of a register.
         Lahf | Sahf => c.bytes.len() > 1,
         Mov => c.odd && c.insn.op1_kind() != OpKind::Register,
