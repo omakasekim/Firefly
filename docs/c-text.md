@@ -20,8 +20,10 @@ What it leaves out, because no caller and no callee can use it:
 What it adds, because the code shows it:
 
 - A function goes by its name in the file. If that is no name in C, such as `foo.cold`, if it means something else there or in
-  this text, such as `int` or `edi`, or if several functions have it, the address comes behind it: `foo_cold_6e9`. A function
-  without a name is `sub_6e9`.
+  this text, such as `int` or `edi`, or if several functions have it, the address comes behind it: `foo_cold_6e9`. That also
+  goes for names with two underscores in front, or with one and a capital letter: C leaves them to compilers, and every
+  compiler has its own. What many programs have stays as it is, such as `__stack_chk_fail`, `__cxa_throw` and the names of
+  C++ and Rust. A function without a name is `sub_6e9`.
 - A parameter is a number with as many bits as are read of it. `ecx` and `cl` are the names of the lower 32 and 8 bits of
   `rcx`, as in assembly.
 - A parameter is a pointer such as `u32 *rdi` if the function only reads and writes values of one size with it.

@@ -137,45 +137,40 @@ const OURS: &str = "u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 bool fn undefined fr
 /// Whether C or a compiler has something else under a name: a keyword, a macro, a type or a function of its own.
 fn theirs(n: &str) -> bool {
     static ALL: LazyLock<HashSet<&str>> = LazyLock::new(|| THEIRS.split_whitespace().collect());
-    let first = |all: &[&str]| all.iter().any(|x| n.starts_with(x));
     let last = |all: &[&str]| all.iter().any(|x| n.ends_with(x));
-    // INT8_MAX and _LP64, __linux__, uint8_t.
+    // INT8_MAX and _LP64.
     let macros =
         !n.bytes().any(|b| b.is_ascii_lowercase()) && (n.starts_with('_') || last(&["_MAX", "_MIN", "_C", "_WIDTH"]));
-    let marked = n.starts_with("__") && last(&["__", "_defined"]);
-    macros || marked || last(&["_t"]) || first(&FAMILIES) || ALL.contains(n)
+    let first = n.starts_with("_mm_") || n.starts_with("TARGET_");
+    macros || first || last(&["_t"]) || reserved(n) && !of_a_runtime(n) || ALL.contains(n)
 }
 
-const FAMILIES: [&str; 12] = [
-    "__arm_",
-    "__atomic_",
-    "__builtin_",
-    "__c11_",
-    "__has_",
-    "__hip_atomic_",
-    "__is_target_",
-    "__opencl_atomic_",
-    "__scoped_atomic_",
-    "__sync_",
-    "_mm_",
-    "TARGET_",
-];
+/// C leaves these names to compilers, and each compiler has its own words and macros among them.
+fn reserved(n: &str) -> bool {
+    n.strip_prefix('_').is_some_and(|n| n.starts_with(|c: char| c == '_' || c.is_ascii_uppercase()))
+}
+
+/// Functions with such a name that many files have. A compiler that had a macro there could not be used with them.
+fn of_a_runtime(n: &str) -> bool {
+    let checked = n.ends_with("_chk") && !n.starts_with("__builtin_");
+    !n.ends_with("__") && (checked || RUNTIMES.split_whitespace().any(|x| n.starts_with(x)))
+}
+
+/// How they begin: names of C++, Rust and blocks, and what the libraries of the systems call their own.
+const RUNTIMES: &str = "
+_Z __Z _RC _RI _RM _RN _RX _RY _Block_ __Block_
+_CxxThrowException _IO_ _ITM_ _NSGet _RTC_ _Unwind_
+__CxxFrameHandler __C_specific_handler __GSHandlerCheck __acrt_ __assert_fail __assert_rtn __chkstk __ctype_ __cxa_ __do_global_
+__errno_location __error __gcc_personality_ __getmainargs __gxx_personality_ __isoc23_ __isoc99_ __libc_ __main __mingw_ __p__
+__rdl_ __report_ __rust_ __scrt_ __security_ __set_app_type __setusermatherr __stack_chk_ __std_ __stdio_common_ __tls_get_addr
+__tmainCRTStartup
+";
 
 const THEIRS: &str = "
 auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return
 short signed sizeof static struct switch typedef union unsigned void volatile while
-alignas alignof asm constexpr false nullptr static_assert thread_local true typeof typeof_unqual i386 linux unix NULL
-_Accum _Alignas _Alignof _Atomic _BitInt _Bool _Complex _Countof _Decimal128 _Decimal32 _Decimal64 _Decimal64x _ExtInt _Float128
-_Float128x _Float16 _Float32 _Float32x _Float64 _Float64x _Fract _Generic _Imaginary _Maxof _Minof _Nonnull _Noreturn
-_Null_unspecified _Nullable _Nullable_result _Pragma _Sat _Static_assert _Thread_local
-__CFConstantStringClassReference __NSConstantString __alignof __amd64 __arithmetic_fence __arm64 __asm __attribute __auto_type
-__bf16 __block __building_module __cdecl __complex __const __core2 __declspec __fastcall __float128 __float80 __fp16 __funcref
-__i386 __ibm128 __imag __inline __int128 __is_bitwise_cloneable __is_destructible __is_identifier __is_nothrow_destructible __k8
-__linux __mfp8 __nonnull __null __null_unspecified __nullable __nullptr __objc_no __objc_yes __pascal __ptrauth
-__ptrauth_restricted_intptr __rdtsc __real __regcall __restrict __seg_fs __seg_gs __signed __stdcall __stdint_join3 __strong
-__thiscall __thread __transaction_atomic __transaction_cancel __transaction_relaxed __typeof __typeof_unqual __unix
-__unsafe_unretained __vectorcall __volatile __warn_memset_zero_len __weak __x86_64 __xray_customevent __xray_typedevent
-_m_prefetch _m_prefetchw
+alignas alignof asm constexpr false nullptr static_assert thread_local true typeof typeof_unqual NULL
+WIN32 WIN64 WINNT i386 linux mips sparc sun unix _m_prefetch _m_prefetchw
 ";
 
 #[cfg(test)]
@@ -193,7 +188,10 @@ mod tests {
             "_start",
             "a$b",
             "_ZN3foo3barEv",
+            "_RNvCs1234_7mycrate3foo",
+            "_Unwind_Resume",
             "__libc_start_main",
+            "__memcpy_chk",
             "__stack_chk_fail",
             "sub_6e9",
             "v",
@@ -222,10 +220,17 @@ mod tests {
             ("return", "return_6e9"),
             ("__builtin_trap", "__builtin_trap_6e9"),
             ("__linux__", "__linux_6e9"),
+            ("__builtin___memcpy_chk", "__builtin___memcpy_chk_6e9"),
             ("INT8_MAX", "INT8_MAX_6e9"),
             ("uint8_t", "uint8_t_6e9"),
             ("u32", "u32_6e9"),
             ("rotl32", "rotl32_6e9"),
+            // Of compilers for ARM, older ones, and those of Windows, and a word that none has yet.
+            ("__FP_FAST_FMAF32x", "__FP_FAST_FMAF32x_6e9"),
+            ("__int16_c_suffix", "__int16_c_suffix_6e9"),
+            ("__uint_c", "__uint_c_6e9"),
+            ("__forceinline", "__forceinline_6e9"),
+            ("_Newword", "_Newword_6e9"),
             // Registers, flags and variables.
             ("edi", "edi_6e9"),
             ("r8d", "r8d_6e9"),
