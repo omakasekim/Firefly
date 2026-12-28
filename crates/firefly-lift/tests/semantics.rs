@@ -7,7 +7,8 @@
 //! `semantics.golden` has a hash of the results of each form from a run in which both agreed with the lifter, and
 //! `cargo test` compares with these. `FIREFLY_TOOLS=1` asks Unicorn (through `uv`) and the processor (through a C
 //! compiler) again, which takes some minutes; `FIREFLY_BLESS=1` does that too and writes the hashes after a change.
-//! `FIREFLY_SEED=n` with `FIREFLY_TOOLS=1` asks them with other states.
+//! `FIREFLY_SEED=n` with it asks them with other states, `FIREFLY_ODD=n` with so many odd encodings of each form, and
+//! `FIREFLY_TOOLS=processor` leaves out Unicorn, which is slow.
 //!
 //! A case for the runners: length of the code, whether it is a branch, number of states (u16), 16 bytes of code. A
 //! state: 16 registers, flags, 16 vector registers, 256 bytes of memory at 0x20000000. A result: how it ended (256:
@@ -303,13 +304,15 @@ fn cases() -> Vec<Case> {
         }
     }
     // Bytes that no assembler writes: prefixes that do nothing or little, other registers.
-    let mut rng = Rng(7);
+    let odd = number("FIREFLY_ODD");
+    // It counts from here, so another seed has to begin far away.
+    let mut rng = Rng(7 + (odd.and(number("FIREFLY_SEED")).unwrap_or(0) << 32));
     let mut of: BTreeMap<Code, Vec<Vec<u8>>> = BTreeMap::new();
     for c in out.values() {
         of.entry(c.insn.code()).or_default().push(c.bytes.clone());
     }
     for list in of.into_values() {
-        for _ in 0..14 {
+        for _ in 0..odd.unwrap_or(14) {
             let mut b = list[rng.below(list.len() as u64) as usize].clone();
             if rng.below(3) == 0 {
                 let at = rng.below(b.len() as u64) as usize;
@@ -362,6 +365,28 @@ fn nothing_untested() {
         }
     }
     assert!(missing.is_empty(), "lifted, but not tested: {missing:?}");
+}
+
+/// Encodings that do one thing on one processor and another on the next one, as was seen on them.
+#[test]
+fn where_processors_differ() {
+    let refused = |b: &[u8]| {
+        let image = Image::raw(b, CODE, Abi::SysV).unwrap();
+        lift_one(&image, CODE, false)
+            .err()
+            .is_some_and(|e| e.reason.ends_with("on which processors and emulators differ"))
+    };
+    let pause: [&[u8]; 3] = [&[0xf3, 0x41, 0x90], &[0xf3, 0x49, 0x90], &[0x66, 0xf3, 0x47, 0x90]];
+    let movbe: [&[u8]; 2] = [&[0x66, 0x48, 0x0f, 0x38, 0xf0, 0x07], &[0x66, 0x48, 0x0f, 0x38, 0xf1, 0x07]];
+    for b in pause.iter().chain(&movbe) {
+        assert!(refused(b), "{b:02x?}");
+    }
+    // Their neighbours, on which all agree.
+    let pause: [&[u8]; 3] = [&[0xf3, 0x90], &[0xf3, 0x40, 0x90], &[0x41, 0x90]];
+    let movbe: [&[u8]; 2] = [&[0x48, 0x0f, 0x38, 0xf0, 0x07], &[0x66, 0x0f, 0x38, 0xf0, 0x07]];
+    for b in pause.iter().chain(&movbe) {
+        assert!(!refused(b), "{b:02x?}");
+    }
 }
 
 /// How it ended: a trap or an address.
@@ -589,8 +614,8 @@ struct Shot {
     misaligned: bool,
 }
 
-fn other_seed() -> Option<u64> {
-    std::env::var("FIREFLY_SEED").ok().map(|s| s.parse().expect("FIREFLY_SEED is a number"))
+fn number(variable: &str) -> Option<u64> {
+    std::env::var(variable).ok().map(|s| s.parse().unwrap_or_else(|_| panic!("{variable} is no number")))
 }
 
 fn shots(c: &Case) -> Vec<Shot> {
@@ -598,7 +623,7 @@ fn shots(c: &Case) -> Vec<Shot> {
     let one = lift_one(&image, CODE, c.down).unwrap();
     let f = firefly_ir::Function { name: "one".into(), addr: CODE, abi: Abi::SysV, blocks: one.blocks.clone() };
     f.check().unwrap_or_else(|e| panic!("{}: {e}", c.text));
-    let mut seed = 0xcbf2_9ce4_8422_2325u64 ^ other_seed().unwrap_or(0);
+    let mut seed = 0xcbf2_9ce4_8422_2325u64 ^ number("FIREFLY_SEED").unwrap_or(0);
     for b in &c.bytes {
         seed = (seed ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
     }
@@ -836,7 +861,9 @@ fn every_instruction() {
     println!("{} mnemonics, {} encodings, {} cases", names.len(), forms.len(), all.len());
 
     let bless = std::env::var_os("FIREFLY_BLESS").is_some();
-    let ask = bless || std::env::var_os("FIREFLY_TOOLS").is_some();
+    let tools = std::env::var("FIREFLY_TOOLS").ok();
+    let ask = bless || tools.is_some();
+    let without_unicorn = tools.as_deref() == Some("processor");
     let mut wrong = Vec::new();
 
     // iced's table of undefined flags, a second opinion on what is havoc.
@@ -863,7 +890,7 @@ fn every_instruction() {
         }
     }
 
-    let u = if ask { unicorn(&all) } else { None };
+    let u = if ask && !without_unicorn { unicorn(&all) } else { None };
     let straight: Vec<(&Case, Vec<Shot>)> = all
         .iter()
         .filter(|(c, _)| {
@@ -871,10 +898,12 @@ fn every_instruction() {
                 || matches!(c.insn.mnemonic(), Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Int)
         })
         .filter(|(c, _)| !matches!(c.insn.segment_prefix(), Register::FS | Register::GS))
+        // The code is at another address there.
+        .filter(|(c, _)| !c.insn.is_ip_rel_memory_operand())
         .cloned()
         .collect();
     let n = if ask { native(&straight) } else { None };
-    assert!(!ask || (u.is_some() && n.is_some()), "a tool is missing");
+    assert!(!ask || ((u.is_some() || without_unicorn) && n.is_some()), "a tool is missing");
     let both = u.is_some() && n.is_some();
     println!("compared with Unicorn: {}, with a processor: {}", u.is_some(), n.is_some());
     // A runner may be wrong, or not know an instruction, only where it is known for that, and only if the other one
@@ -910,8 +939,8 @@ fn every_instruction() {
         panic!("{} differences\n{}", wrong.len(), shown.join("\n"));
     }
 
-    if other_seed().is_some() {
-        assert!(ask && !bless, "FIREFLY_SEED only goes with FIREFLY_TOOLS");
+    if ["FIREFLY_SEED", "FIREFLY_ODD"].iter().any(|v| number(v).is_some()) {
+        assert!(ask && !bless, "FIREFLY_SEED and FIREFLY_ODD only go with FIREFLY_TOOLS");
         return;
     }
     let mut now: BTreeMap<String, u64> = BTreeMap::new();

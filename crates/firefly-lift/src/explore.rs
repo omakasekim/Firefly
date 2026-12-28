@@ -2328,6 +2328,14 @@ fn prefixes(bytes: &[u8], i: &Instruction) -> Result<(), String> {
     if size && rep && code.first() == Some(&0x0f) && !(counts && rex.is_none_or(|r| r & 8 == 0)) {
         return differs("an operand size prefix together with a repeat prefix");
     }
+    // `f3 41 90` does nothing on processors of Intel, and exchanges eax and r8d on those of AMD.
+    if i.mnemonic() == Mnemonic::Pause && rex.is_some_and(|r| r & 1 != 0) {
+        return differs("a pause with a REX.B prefix");
+    }
+    // Newer processors ignore it, and to an Intel Core i7-8700B it is no instruction.
+    if i.mnemonic() == Mnemonic::Movbe && size && rex.is_some_and(|r| r & 8 != 0) {
+        return differs("a movbe of 64 bits with an operand size prefix");
+    }
     // Intel ignores it, AMD takes 16-bit targets.
     if i.flow_control() != FlowControl::Next && size && rex.is_none_or(|r| r & 8 == 0) {
         return differs("a jump with an operand size prefix");
