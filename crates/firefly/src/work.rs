@@ -151,8 +151,8 @@ pub fn assumptions(f: &FunctionRow, r: Option<&Rewrite>) -> Vec<String> {
     // The lift and the proof both assume this, in other words.
     let memory = firefly_prove::Assumption::Memory.to_string();
     let said = out.iter().any(|a| a.starts_with("No access to memory faults"));
-    for a in r.iter().flat_map(|r| &r.assumptions) {
-        if !out.contains(a) && !(said && *a == memory) {
+    for a in r.iter().flat_map(|r| &r.assumptions).filter(|a| !(said && **a == memory)) {
+        if !out.contains(a) {
             out.push(a.clone());
         }
     }
