@@ -51,6 +51,26 @@ fn what_is_not_modelled_is_said() {
 }
 
 #[test]
+fn functions_that_only_lifted_code_calls() {
+    let p = Place::new();
+    // `push` and `ret` jump to a call of a function that does the same, and that one calls `lea eax, [rdi + 5]; ret`.
+    let hidden = |to: u8| format!("68{to:02x}104000 c3cccc e813000000 ffc0c3 {}", "cc".repeat(16));
+    p.sample(&[("first", &(hidden(0x08) + &hidden(0x28) + "8d4705c3"))]);
+    assert_eq!(p.run(&["functions", "sample.elf"]).ends(0).out().lines().count(), 1);
+    p.run(&["run", "sample.elf"]).ends(0);
+    let j = json(&p.path("sample.elf.firefly"));
+    for (name, calls) in [("first", Some("sub_401020")), ("sub_401020", Some("sub_401040")), ("sub_401040", None)] {
+        let f = function(&j, name);
+        assert_eq!((&f["level"], f["calls"][0]["name"].as_str()), (&"proven".into(), calls), "{name}");
+    }
+    p.run(&["verify", "sample.elf.firefly", "--sample", "sample.elf"]).ends(0);
+    assert_eq!(p.run(&["run", "sample.elf"]).ends(0).err(), "going on with the analysis in sample.elf.firefly\n");
+    // Who asks for one function gets one.
+    p.run(&["run", "sample.elf", "-o", "one", "--function", "first"]).ends(0);
+    assert_eq!(json(&p.path("one"))["functions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn a_changed_analysis_does_not_verify() {
     let p = Place::new();
     p.sample(&ALL[..2]);

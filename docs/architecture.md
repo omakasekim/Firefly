@@ -48,6 +48,9 @@ The store holds a list of tasks for each function: lift, simplify, ask the simpl
 one by one, and finishing one stores its result and its follow-ups in the same transaction. Nothing else is remembered, so
 there is nothing to lose.
 
+The list begins with the functions that the file names and those that a walk through its code finds. Behind hidden jumps only the
+lifted code shows what is called, so whatever it calls is added until nothing new comes.
+
 ## Processes
 
 Firefly starts the solver, the agents that you name, and, if you ask for them, Rizin, radare2 or Ghidra. Each gets no shell, a limit on

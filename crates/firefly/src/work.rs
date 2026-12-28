@@ -4,7 +4,7 @@
 //! Every piece of work ends in one transaction of the store. A run that was stopped, at whatever moment, goes on
 //! with the pieces that are missing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -359,7 +359,7 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     let text = |e: firefly_store::Error| e.to_string();
     let version = plan.settings.solver.version().map_err(|e| e.to_string())?;
     let rows = choose(sample, plan)?;
-    let addrs: Vec<u64> = rows.iter().map(|r| r.addr).collect();
+    let mut chosen: BTreeSet<u64> = rows.iter().map(|r| r.addr).collect();
     let mut store = Store::open(&plan.dir, &sample.about).map_err(text)?;
     if !store.functions().map_err(text)?.is_empty() {
         // It need not be ours: anybody can put one next to a sample.
@@ -367,8 +367,7 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     }
     store.set_meta("solver", &version).map_err(text)?;
     remember(&store, &sample.image)?;
-    store.add_functions(&rows).map_err(text)?;
-    store.plan("lift", &addrs).map_err(text)?;
+    add(&mut store, &rows).map_err(text)?;
     if plan.again {
         for stage in ["simplify", "agent", "annotate", "review"] {
             store.redo(stage).map_err(text)?;
@@ -401,10 +400,24 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     };
     let image = &*sample.image;
     stage(&shared, "lift", &|s, t| lift_one(s, image, t));
+    // Behind jumps that are hidden, only the lifted code shows what is called.
+    while plan.functions.is_empty() && plan.limit.is_none() && !shared.stopped() {
+        let mut store = shared.store();
+        let called: BTreeSet<u64> = store.calls().map_err(text)?.iter().filter_map(|c| c.to).collect();
+        let more = called.difference(&chosen).filter(|a| image.import_at_stub(**a).is_none());
+        let more: Vec<FunctionRow> = more.filter_map(|a| sample::unlisted(image, *a)).map(|f| row(&f)).collect();
+        if more.is_empty() {
+            break;
+        }
+        chosen.extend(more.iter().map(|f| f.addr));
+        add(&mut store, &more).map_err(text)?;
+        drop(store);
+        stage(&shared, "lift", &|s, t| lift_one(s, image, t));
+    }
     let lifted: Vec<u64> = {
         let store = shared.store();
         let all = store.functions().map_err(text)?;
-        all.iter().filter(|f| f.status == Status::Lifted && addrs.contains(&f.addr)).map(|f| f.addr).collect()
+        all.iter().filter(|f| f.status == Status::Lifted && chosen.contains(&f.addr)).map(|f| f.addr).collect()
     };
     if !shared.stopped() {
         let known = names(&shared.store()).map_err(text)?;
@@ -429,6 +442,12 @@ pub fn run(sample: &Loaded, plan: &Plan, say: &(dyn Fn(&str) + Sync)) -> Result<
     }
     let open = shared.store().progress().map_err(text)?.values().any(|p| p.0 > 0);
     Ok(if open { Ended::Open } else { Ended::Done })
+}
+
+/// Adds functions to the list, and to the work.
+fn add(store: &mut Store, rows: &[FunctionRow]) -> firefly_store::Result<()> {
+    store.add_functions(rows)?;
+    store.plan("lift", &rows.iter().map(|r| r.addr).collect::<Vec<_>>())
 }
 
 /// Which functions are looked at, by address.
