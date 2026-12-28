@@ -85,6 +85,21 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  yara:
+    name: With rules for YARA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          z3: "false"
+      - run: cargo clippy --locked -p firefly -p firefly-triage --all-targets --features firefly/yara -- -D warnings
+      - run: cargo test --locked -p firefly-triage --features yara
+      - run: cargo test --locked -p firefly --features yara --test cli -- rules
+
   oldest:
     name: Oldest Rust
     runs-on: ubuntu-24.04
