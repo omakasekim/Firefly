@@ -35,7 +35,9 @@ in it. Check it first, as below, or take another folder with `-o`.
 firefly verify FOLDER --sample FILE
 ```
 
-believes nothing that can be found out again. The exit code is 1 if something is wrong.
+believes nothing that can be found out again. Each line says `ok`, `WRONG`, or `OPEN` if the solver had no answer in time. That is
+not wrong, but it is not confirmed either: `--solver-time` gives it more than 5 seconds for a question, and `--solver` takes
+another one. The exit code is 1 if anything is wrong or open.
 
 - **Every "proven"**: the questions are made again from the two functions, the solver has to answer each once more, and what the
   proof takes for granted has to stand in the list of assumptions.

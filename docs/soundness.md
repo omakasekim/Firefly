@@ -55,6 +55,9 @@ firefly verify sample.bin.firefly --solver cvc5
 firefly verify sample.bin.firefly --sample sample.bin    # makes all that comes from the sample again, and compares it
 ```
 
+Another solver may have no answer to a question in time. Then that proof is called open: it is not confirmed, and nothing speaks
+against it either.
+
 ## What you have to believe
 
 A proof says something about the lifted function, not about the machine. The following would make it worthless:

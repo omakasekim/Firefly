@@ -291,6 +291,27 @@ impl Granted {
     }
 }
 
+/// Why a proof was not confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Doubt {
+    /// It does not show what it is said to show.
+    Wrong(String),
+    /// The solver did not decide a question in time. Another one, or more time, may.
+    Open(String),
+}
+
+impl From<String> for Doubt {
+    fn from(s: String) -> Doubt {
+        Doubt::Wrong(s)
+    }
+}
+
+impl From<&str> for Doubt {
+    fn from(s: &str) -> Doubt {
+        Doubt::Wrong(s.into())
+    }
+}
+
 /// Checks again what a list of certificates is worth: that they lead from the one function to the other, that the
 /// questions are the right ones, and that the solver still refutes each.
 pub fn verify(
@@ -298,7 +319,7 @@ pub fn verify(
     simplified: &str,
     certificates: &[Certificate],
     solver: &Solver,
-) -> Result<Granted, String> {
+) -> Result<Granted, Doubt> {
     let same = |a: &str, b: &str| -> Result<bool, String> {
         let read = |t: &str| text::parse(t).map_err(|e| format!("a function cannot be read: {e}"));
         Ok(read(a)? == read(b)?)
@@ -318,16 +339,21 @@ pub fn verify(
         }
     }
     let mut all = Granted { assumptions: vec![], constants: vec![] };
+    let mut open = None;
     for c in certificates {
         // How large the questions may become is up to the certificate, which can be from anybody.
         if c.max_terms > firefly_prove::Options::default().max_terms {
             return Err("the certificate asks for more work than one of ours ever does".into());
         }
-        let assumptions = c.verify(solver).map_err(|e| e.to_string())?;
-        all.assumptions.extend(assumptions.iter().map(ToString::to_string));
+        match c.verify(solver) {
+            Ok(assumptions) => all.assumptions.extend(assumptions.iter().map(ToString::to_string)),
+            // The next one can still be wrong.
+            Err(Error::Solver(s)) => open = open.or(Some(s)),
+            Err(e) => return Err(Doubt::Wrong(e.to_string())),
+        }
         all.constants.extend(c.proof.constants.iter().cloned());
     }
-    Ok(all)
+    open.map_or(Ok(all), |s| Err(Doubt::Open(s)))
 }
 
 /// The certificates as they are stored: one JSON list, and the questions with names that do not collide.

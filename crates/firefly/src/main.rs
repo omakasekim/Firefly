@@ -13,7 +13,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use firefly::agent::Agent;
 use firefly::builtin::builtin;
 use firefly::contract::Role;
-use firefly::gate::{self, Settings};
+use firefly::gate::{self, Doubt, Settings};
 use firefly::report::{self, Report};
 use firefly::sample::{self, Loaded, Raw};
 use firefly::text::{count, hex_addresses, short};
@@ -27,8 +27,8 @@ use firefly_store::{Level, Store};
 use serde_json::json;
 
 const AFTER: &str = "\
-Exit codes: 0 all is well; 1 the answer is no (not proven, a file was changed, a certificate does not hold);
-2 the command could not be carried out; 3 the analysis was stopped with work left, and the same command goes on.
+Exit codes: 0 all is well; 1 the answer is no (not proven, a file was changed, a certificate does not hold or was not
+confirmed); 2 the command could not be carried out; 3 the analysis was stopped with work left, and the same command goes on.
 
 The sample is opened for reading only and is never run.";
 
@@ -916,7 +916,7 @@ fn verify(dir: &Path, sample: Option<Loaded>, solver: &Solver) -> Result<ExitCod
         }
         other.into_iter().for_each(&mut wrong);
     }
-    let mut proofs = 0;
+    let (mut proofs, mut open) = (0, 0);
     for f in store.functions().map_err(e)? {
         let (Some(original), who) = (&f.original, format!("{:#x} {}", f.addr, short(&f.name, 80))) else { continue };
         let Some(r) = store.current(f.addr).map_err(e)? else { continue };
@@ -927,24 +927,43 @@ fn verify(dir: &Path, sample: Option<Loaded>, solver: &Solver) -> Result<ExitCod
         let text = store.certificate(r.id).map_err(e)?.unwrap_or_default();
         let questions = store.questions(r.id).map_err(e)?;
         let result = serde_json::from_str::<Vec<Certificate>>(&text)
-            .map_err(|x| format!("the certificate cannot be read: {x}"))
+            .map_err(|x| Doubt::Wrong(format!("the certificate cannot be read: {x}")))
             .and_then(|c| {
-                gate::verify(original, &r.text, &c, solver)?
-                    .check(&r.assumptions, sample.as_ref().map(|l| &*l.image))?;
-                let mut asked = gate::pack(&c)?.1;
-                asked.sort_unstable();
-                if asked == questions { Ok(()) } else { Err("its files have other questions than the proof".into()) }
+                let files = || {
+                    let mut asked = gate::pack(&c)?.1;
+                    asked.sort_unstable();
+                    if asked == questions {
+                        Ok(())
+                    } else {
+                        Err("its files have other questions than the proof".into())
+                    }
+                };
+                match gate::verify(original, &r.text, &c, solver) {
+                    Ok(granted) => granted.check(&r.assumptions, sample.as_ref().map(|l| &*l.image))?,
+                    Err(Doubt::Open(x)) => return files().and(Err(Doubt::Open(x))),
+                    Err(wrong) => return Err(wrong),
+                }
+                files()
             });
         match result {
             Ok(()) => {
                 proofs += 1;
                 print(&format!("ok       {who}"));
             }
-            Err(x) => wrong(format!("{who}: {}", short(&x, 400))),
+            Err(Doubt::Wrong(x)) => wrong(format!("{who}: {}", short(&x, 400))),
+            Err(Doubt::Open(x)) => {
+                open += 1;
+                print(&format!("OPEN     {who}: {}", short(&x, 400)));
+            }
         }
     }
-    print(&format!("\n{} verified, {} wrong", count(proofs, "proof"), bad));
-    Ok(if bad == 0 { ExitCode::SUCCESS } else { NO })
+    let mut end = format!("\n{} verified, {bad} wrong", count(proofs, "proof"));
+    if open > 0 {
+        let _ =
+            write!(end, ", {open} open. --solver-time gives the solver more than {} s", solver.timeout_ms as f64 / 1e3);
+    }
+    print(&end);
+    Ok(if bad + open == 0 { ExitCode::SUCCESS } else { NO })
 }
 
 fn prompt(dir: &Path, function: &str, role: RoleArg) -> Result<(), String> {

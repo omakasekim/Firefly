@@ -64,6 +64,13 @@ fn a_changed_analysis_does_not_verify() {
     );
     fs::write(&file, good).unwrap();
     p.run(&["verify", "sample.elf.firefly"]).ends(0);
+    // A solver that gives no answer says nothing against a proof, and nothing for it.
+    let v = p.run(&["verify", "sample.elf.firefly", "--solver", "/bin/echo"]).ends(1).out();
+    assert!(
+        v.contains("OPEN     0x401000") && !v.contains("WRONG") && v.contains("0 proofs verified, 0 wrong, "),
+        "{v}"
+    );
+    assert!(v.contains(" open. --solver-time gives the solver more than 5 s"), "{v}");
     // Somebody who can write the database puts in another function, with the old certificate.
     let db = rusqlite::Connection::open(dir.join("session.db")).unwrap();
     let n = db
