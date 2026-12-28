@@ -85,6 +85,36 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The computers of GitHub have chips of Intel or of AMD, one time these and one time those.
+  processor:
+    name: Instructions beside a processor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          z3: "false"
+      - name: uv, which fetches Unicorn
+        env:
+          UV: uv==0.14.0 --hash=sha256:db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66
+        run: |
+          echo "$UV" >"$RUNNER_TEMP/uv.txt"
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/pip" install --quiet --only-binary :all: --require-hashes -r "$RUNNER_TEMP/uv.txt"
+          echo "$RUNNER_TEMP/uv/bin" >>"$GITHUB_PATH"
+      - run: lscpu | grep "Model name"
+      - run: cargo test --locked --release -p firefly-lift --test semantics -- --nocapture
+        env:
+          FIREFLY_TOOLS: 1
+      - name: The same with other states in each run
+        run: cargo test --locked --release -p firefly-lift --test semantics every_instruction -- --nocapture
+        env:
+          FIREFLY_TOOLS: 1
+          FIREFLY_SEED: ${{ github.run_number }}
+
   yara:
     name: With rules for YARA
     runs-on: ubuntu-24.04
