@@ -13,8 +13,8 @@ use firefly_simplify::{dominators, loops, order};
 
 use crate::cexpr::{Places, Printer, number, unsigned};
 use crate::cname::CName;
-pub use crate::shape::{Callee, Kind, Names, Shape, shape};
-use crate::shape::{Role, Shown, at_end, callee, given, on_stack, shown};
+pub use crate::shape::{Callee, Calls, Kind, Names, Shape, shape};
+use crate::shape::{Role, Shown, at_end, callee, on_stack, shown};
 use crate::stack::{FRAME, argument};
 
 struct Writer<'a> {
@@ -221,7 +221,8 @@ fn write(f: &Function, names: &Names) -> String {
         lines.pop();
     }
     chains(&mut lines);
-    let mut out = w.head();
+    let words = lines.iter().flat_map(|l| l.1.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'));
+    let mut out = w.head(&words.collect());
     for (indent, l) in lines {
         // What is nested deeper than this does not go further to the right.
         let _ = writeln!(out, "{:1$}{l}", "", 4 * indent.min(24));
@@ -283,7 +284,8 @@ fn chains(lines: &mut Vec<(usize, Cow<str>)>) {
 }
 
 impl<'a> Writer<'a> {
-    fn head(&self) -> String {
+    /// What stands before the first statement, for a text with these words in it.
+    fn head(&self, words: &HashSet<&str>) -> String {
         let name = own_name(self.f, self.names);
         let shape = &self.shown.shape;
         let args: Vec<String> = shape
@@ -300,7 +302,8 @@ impl<'a> Writer<'a> {
         let kind = if shape.result == 0 { "void".into() } else { unsigned(shape.result) };
         let mut s = format!("{kind} {name}({args})\n{{\n");
         let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for l in &self.shown.variables {
+        // What a call returns needs no variable if it is returned at once.
+        for l in self.shown.variables.iter().filter(|l| words.contains(&*self.shown.name(**l))) {
             let (kind, name) = match self.shown.points(*l) {
                 Some(bytes) => (unsigned(bytes * 8) + " ", format!("*{}", self.shown.name(*l))),
                 None => (unsigned(l.width()), self.shown.name(*l)),
@@ -600,6 +603,9 @@ impl<'a> Writer<'a> {
                     let t = self.remark(e);
                     self.line(&format!("/* returns to {t} */"));
                 }
+                if self.shown.left[b] {
+                    self.line("/* left in rdx: rdx */");
+                }
                 let result = self.shown.shape.result;
                 let text = match at_end(&f.blocks[b], Loc::Reg(0)) {
                     _ if result == 0 => "return;".into(),
@@ -691,10 +697,14 @@ impl<'a> Writer<'a> {
         let block = &self.f.blocks[b];
         let known = callee(block, self.names);
         let kinds = known.and_then(|c| c.shape.as_ref()).map_or(&[][..], |s| &s.arguments);
-        let given = self.f.abi.args().iter().take(given(block, self.f.abi, self.names)).enumerate().map(|(i, r)| {
+        let passed = &self.shown.passed[b];
+        let given = self.f.abi.args().iter().take(passed.count).enumerate().map(|(i, r)| {
             let set = at_end(block, Loc::Reg(*r)).map(|x| x.1);
             let own = Loc::Reg(*r);
             match (set, kinds.get(i)) {
+                // Left there by another callee, or by nobody.
+                (None, Some(Kind::Pointer(n))) if !passed.known(i) => format!("({} *)undefined()", unsigned(n * 8)),
+                (None, _) if !passed.known(i) => "undefined()".into(),
                 (Some(e), Some(Kind::Pointer(n))) => self.c().address(e, *n),
                 // What the function was given is handed on.
                 (None, Some(Kind::Pointer(n))) if self.shown.points(own) == Some(*n) => self.shown.name(own),
@@ -720,13 +730,17 @@ impl<'a> Writer<'a> {
                 Kind::Address => self.c().anything(&e),
             })
         });
-        let given: Vec<String> = given.chain(more).collect();
+        let mut given = given.chain(more).collect::<Vec<String>>().join(", ");
+        let rest: Vec<String> = passed.rest.iter().map(|r| self.shown.argument(*r)).collect();
+        if !rest.is_empty() {
+            let _ = write!(given, "{}{} */", if given.is_empty() { "/* " } else { " /*, " }, rest.join(", "));
+        }
         let name = match (known, target) {
             (Some(c), _) => c.name.to_string(),
             (None, Expr::Const(_, a)) => format!("sub_{a:x}"),
             (None, e) => format!("((fn *){})", self.c().operand(e)),
         };
-        format!("{name}({})", given.join(", "))
+        format!("{name}({given})")
     }
 }
 
@@ -921,7 +935,7 @@ mod tests {
     u64 rax;
 
     if (rsi != 0) {
-        rax = sub_2000(rdi + 1);
+        rax = sub_2000(rdi + 1 /*, rsi */);
         return rax * 2;
     }
     *(u8 *)rdi = 7;
@@ -964,6 +978,12 @@ mod tests {
         assert!(text.contains("u32 f(u32 *rdi, u32 esi)") && !text.contains("v0"), "{text}");
         assert!(text.contains("sub_2000(1, 2)") && text.contains("rdi[1] = 7;"), "{text}");
         assert!(text.contains("return eax + esi;"), "{text}");
+        // In a register that the function saves for its caller.
+        let text = c(&format!(
+            "bb0: mem64[rsp - 8] = rbx rsp = rsp - 8 rbx = rdi rdi = 1 call 0x2000 then bb1
+             bb1: mem32[rbx + 4] = 7 rbx = mem64[rsp] rsp = rsp + 8 {RET}"
+        ));
+        assert!(text.contains("rdi[1] = 7;") && !text.contains("rbx"), "{text}");
     }
 
     #[test]
@@ -1116,6 +1136,86 @@ mod tests {
         );
         let a = text("sysv", "bb0: call 0x2010 then bb1 bb1: rsp = rsp + 8 ret mem64[rsp - 8]");
         assert_eq!(a, "void f(void *rdi)\n{\n    free(rdi);\n}\n");
+    }
+
+    /// What nobody in the function reads any more is there for the caller. A callee may have changed it.
+    #[test]
+    fn what_is_left_in_rdx() {
+        let of = |last: &str| {
+            c(&format!(
+                "bb0: rdx = rsi * 3 if rdi == 0 goto bb1 else bb2 bb1: mem64[rsi] = 1 goto bb3
+                 bb2: mem64[rsi] = rdx goto bb3 bb3: {last}"
+            ))
+        };
+        let text = of(&format!("rax = 1 {RET}"));
+        assert!(
+            text.contains("    rdx = rsi * 3;\n") && text.contains("    /* left in rdx: rdx */\n    return 1;"),
+            "{text}"
+        );
+        let text = of(&format!("rdx = 0 rax = 1 {RET}"));
+        assert!(text.contains("/* left in rdx: 0 */") && !text.contains("rdx: rdx"), "{text}");
+        let text = of(&format!("rax = 1 call 0x2000 then bb4 bb4: {RET}"));
+        assert!(!text.contains("left in"), "{text}");
+    }
+
+    /// Of a function that nobody knows, the arguments are what is set for it, and what may be handed on is said.
+    #[test]
+    fn arguments_for_an_unknown_function() {
+        let has = |body: &str, call: &str| {
+            let text = c(&format!("{body} {RET}"));
+            assert!(text.contains(call), "{call}: {text}");
+            text
+        };
+        // One after the other in blocks that only lead there, also in a loop.
+        has(
+            "bb0: rax = rsi goto bb1 bb1: rsi = zx64(rax[31:0]) goto bb2 bb2: rdi = sx64(rsi[7:0]) goto bb3
+             bb3: call 0x2000 then bb4 bb4: if rax[0:0] goto bb1 else bb5 bb5:",
+            "sub_2000((i64)(i8)rsi, rsi)",
+        );
+        // In two branches, or in one if the function was given it otherwise.
+        let two = "bb0: if r8 == 0 goto bb1 else bb2 bb1: rdi = 1 rsi = 2 goto bb3 bb2: rdi = 2 rsi = 1 goto bb3";
+        has(&format!("{two} bb3: call 0x2000 then bb4 bb4:"), "sub_2000(rdi, rsi /*, rdx, rcx, r8 */)");
+        let one = "bb0: if rdi == 0 goto bb1 else bb2 bb1: rdi = 0x5000 goto bb2";
+        has(&format!("{one} bb2: call 0x2000 then bb3 bb3:"), "sub_2000(rdi)");
+        // But not what was needed for something else in one of the branches.
+        let one = "bb0: rdi = 1 if rdx == 0 goto bb1 else bb2 bb1: rsi = rdx * 3 mem64[rdx] = rsi goto bb2";
+        has(&format!("{one} bb2: call 0x2000 then bb3 bb3:"), "sub_2000(/* rdi, rsi, rdx */)");
+        // Set earlier, and what the function got itself.
+        let early = "bb0: rdi = 1 rsi = 5 if rdx == 0 goto bb1 else bb2 bb1: call 0x2000 then bb2";
+        has(&format!("{early} bb2:"), "sub_2000(/* rdi, rsi, rdx */)");
+        // Something that another callee has left, and nothing behind it.
+        let two = "bb0: rdx = rdi call 0x2000 then bb1 bb1: rsi = 5 call 0x3000 then bb2 bb2:";
+        let text = has(two, "sub_3000(undefined(), 5)");
+        assert!(text.contains("sub_2000(rdi, rsi, rdi)"), "{text}");
+    }
+
+    /// A register that holds what the callee gets already is not set any more in a simplified form. In the code itself it is.
+    #[test]
+    fn what_the_code_sets_is_an_argument() {
+        let f = |body: &str| parse(&format!("fn f @ 0x1000 sysv {{\n{body}\n}}")).unwrap();
+        for (to, rest) in [("0x2000", "dl"), ("mem64[0x5000]", "dl"), ("mem64[rcx]", "dl, rcx")] {
+            let original = f(&format!(
+                "bb0: t0:64 = rsi t1:64 = {to} goto bb1 bb1: rsi = t0:64 rdi = zx64(rdx[7:0] & 0x7f) call t1:64 then bb2
+                 bb2: {RET}"
+            )
+            .replace("t1:64 = 0x2000", "t1:64 = 0x2000:64"));
+            let now = f(&format!("bb0: rdi = zx64(rdx[7:0] & 0x7f) call {to} then bb1 bb1: {RET}"));
+            let mut names = Names::default();
+            let text = pseudo_c(&now, &names);
+            assert!(text.contains(&format!("(dl & 0x7f /*, rsi, {rest} */);")), "{text}");
+            names.calls.insert(0x1000, Calls::of(&original));
+            let text = pseudo_c(&now, &names);
+            assert!(text.contains(&format!("(dl & 0x7f, rsi /*, {rest} */);")), "{text}");
+        }
+        // Of two calls that cannot be told apart only what both have is certain.
+        let original = f(&format!("bb0: rdi = 1 rsi = 2 call rax then bb1 bb1: rdi = 1 call rax then bb2 bb2: {RET}"));
+        let mut names = Names::default();
+        names.calls.insert(0x1000, Calls::of(&original));
+        let now = f(&format!(
+            "bb0: rdi = 1 goto bb1 bb1: if rsi == 0 goto bb2 else bb3 bb2: call mem64[rdx] then bb3 bb3: {RET}"
+        ));
+        let text = pseudo_c(&now, &names);
+        assert!(text.contains("(rdi /*, rsi, rdx */)"), "{text}");
     }
 
     #[test]

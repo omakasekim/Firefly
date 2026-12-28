@@ -32,8 +32,8 @@ What it adds, because the code shows it:
 - An address that is a number and something small is a table: `((u64 *)0x2b20)[i]`.
 - A comment behind a number says what it stands for: the text at that address, or the function with that hash.
 - The result has the smallest type that holds what is returned, `bool` if it is always 0 or 1.
-- A comment before the end, such as `/* left in rdx: edi & esi */`, names a new value in `rdx` or `xmm0`. It can be a second
-  result, or only what a computation left behind.
+- A comment before the end, such as `/* left in rdx: edi & esi */`, names a new value in `rdx` or `xmm0`, and `rdx` itself if it
+  was set further above. It can be a second result, or only what a computation left behind.
 - Values that only hold small numbers have a small type.
 - A loop whose first block does nothing but test is a `while`, one that only its last test repeats a `do ... while`, and any
   other a `for (;;)` with its `break`s. Conditions stay where the code has them.
@@ -43,9 +43,14 @@ These types come from the code, which does not say everything that the source sa
 number to which offsets are added.
 
 A call of a function in the same file has the arguments that this function reads. For the functions of the C library, of POSIX
-and of Windows that programs use most, about 600, Firefly knows how many arguments they take and which of them are addresses: a
-`void *` in a declaration is such an address. For any other function the arguments are the registers that were set right before
-the call, which can be too few or too many. A call through a slot of the import table goes by the name of the import.
+and of Windows that programs use most, about 850, Firefly knows how many arguments they take and which of them are addresses: a
+`void *` in a declaration is such an address. For any other function the arguments are the registers that are set right before
+the call, in the code itself or in its simplified form, which can be too many. Behind them, in a comment, are those that still
+hold something from before: `ext(5 /*, rsi, dl */)` may hand on `rsi` and `dl` as well. That cannot be told, and neither can
+it of a register that the function itself never looks at: such a one is not named, and what lies on the stack is not either.
+`undefined()` stands for a value that nobody knows, such as what another call has left in a register.
+
+A call through a slot of the import table goes by the name of the import.
 
 ## Definitions
 

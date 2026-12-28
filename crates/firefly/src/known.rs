@@ -25,6 +25,12 @@ const KNOWN: &str = "
 32 __fprintf_chk p 32 s +
 32 __sprintf_chk s 32 64 s +
 32 __snprintf_chk s 64 32 64 s +
+32 __vprintf_chk 32 s p
+32 __vfprintf_chk p 32 s p
+32 __vsprintf_chk s 32 64 s p
+32 __vsnprintf_chk s 64 32 64 s p
+32 asprintf p s +
+32 vasprintf p s p
 32 putchar 32
 32 putc 32 p
 32 fputc 32 p
@@ -32,8 +38,13 @@ const KNOWN: &str = "
 32 getchar
 32 getc p
 32 fgetc p
+32 ungetc 32 p
+32 _IO_getc p
+32 _IO_putc 32 p
 64 fgets s 32 p
 64 gets s
+64 getline p p p
+64 getdelim p p 32 p
 32 scanf s +
 32 sscanf s s +
 32 fscanf p s +
@@ -47,9 +58,15 @@ const KNOWN: &str = "
 64 fwrite p 64 64 p
 32 fseek p 64 32
 64 ftell p
+32 fseeko p 64 32
+64 ftello p
 0 rewind p
 32 feof p
 32 ferror p
+0 clearerr p
+0 setbuf p s
+32 setvbuf p s 32 64
+32 setlinebuf p
 32 fileno p
 0 perror s
 64 popen s s
@@ -57,10 +74,27 @@ const KNOWN: &str = "
 32 remove s
 32 rename s s
 64 tmpfile
+32 mkstemp s
+64 mkdtemp s
 64 malloc 64
 64 calloc 64 64
 64 realloc p 64
 0 free p
+64 reallocarray p 64 64
+64 reallocf p 64
+32 posix_memalign p 64 64
+64 aligned_alloc 64 64
+64 malloc_usable_size p
+64 malloc_size p
+64 malloc_type_malloc 64 64
+64 malloc_type_calloc 64 64 64
+64 malloc_type_realloc p 64 64
+64 _Znwm 64
+64 _Znam 64
+0 _ZdlPv p
+0 _ZdlPvm p 64
+0 _ZdaPv p
+0 _ZdaPvm p 64
 64 memcpy p p 64
 64 memmove p p 64
 64 memset p 32 64
@@ -69,11 +103,17 @@ const KNOWN: &str = "
 64 memmem p 64 p 64
 0 bcopy p p 64
 0 bzero p 64
+32 bcmp p p 64
 64 __memcpy_chk p p 64 64
 64 __memmove_chk p p 64 64
 64 __memset_chk p 32 64 64
 64 __strcpy_chk s s 64
 64 __strcat_chk s s 64
+64 __stpcpy_chk s s 64
+64 __strncpy_chk s s 64 64
+64 __strncat_chk s s 64 64
+64 __strlcpy_chk s s 64 64
+64 __strlcat_chk s s 64 64
 64 strlen s
 64 strnlen s 64
 64 strcpy s s
@@ -81,28 +121,45 @@ const KNOWN: &str = "
 64 stpcpy s s
 64 strcat s s
 64 strncat s s 64
+64 strlcpy s s 64
+64 strlcat s s 64
 32 strcmp s s
 32 strncmp s s 64
 32 strcasecmp s s
 32 strncasecmp s s 64
+32 strcoll s s
 32 _stricmp s s
 32 _strnicmp s s 64
 64 strchr s 32
 64 strrchr s 32
+64 index s 32
+64 rindex s 32
 64 strstr s s
 64 strcasestr s s
+64 strnstr s s 64
 64 strtok s s
 64 strtok_r s s p
+64 strsep p s
 64 strpbrk s s
 64 strspn s s
 64 strcspn s s
 64 strdup s
 64 strndup s 64
 64 strerror 32
+0 warn s +
+0 warnx s +
+0 err 32 s +
+0 errx 32 s +
+0 syslog 32 s +
+0 vsyslog 32 s p
+0 openlog s 32 32
+0 closelog
 64 strtol s p 32
 64 strtoul s p 32
 64 strtoll s p 32
 64 strtoull s p 32
+64 strtoimax s p 32
+64 strtoumax s p 32
 32 atoi s
 64 atol s
 64 atoll s
@@ -113,7 +170,25 @@ const KNOWN: &str = "
 32 _wcsicmp w w
 64 wcschr p 32
 64 wcsstr p p
+64 mbstowcs p s 64
+64 wcstombs s p 64
+32 mbtowc p s 64
+64 mbrtowc p s 64 p
+32 wcwidth 32
+64 setlocale 32 s
+64 nl_langinfo 32
+64 localeconv
+64 gettext s
+64 dcgettext s s 32
+64 textdomain s
+64 bindtextdomain s s
+32 regcomp p s 32
+32 regexec p s 64 p 32
+64 regerror 32 p s 64
+0 regfree p
+32 fnmatch s s 32
 64 getenv s
+64 secure_getenv s
 32 setenv s s 32
 32 putenv s
 32 unsetenv s
@@ -122,12 +197,54 @@ const KNOWN: &str = "
 0 _exit 32
 0 abort
 32 atexit p
+0 __assert_fail s s 32 s
+0 __assert_rtn s s 32 s
+32 getopt 32 p s
+32 getopt_long 32 p s p p
+32 getopt_long_only 32 p s p p
+64 getprogname
+0 setprogname s
+32 _NSGetExecutablePath s p
+32 _setjmp p
+32 setjmp p
+32 sigsetjmp p 32
+32 __sigsetjmp p 32
+0 longjmp p 32
+0 siglongjmp p 32
+64 __cxa_allocate_exception 64
+0 __cxa_free_exception p
+0 __cxa_throw p p p
+64 __cxa_begin_catch p
+0 __cxa_end_catch
+0 __cxa_rethrow
+32 __cxa_guard_acquire p
+0 __cxa_guard_release p
+0 __cxa_pure_virtual
+0 _Unwind_Resume p
+0 _ZSt9terminatev
 32 rand
 0 srand 32
 64 random
 0 srandom 32
 32 getentropy p 64
 64 getrandom p 64 32
+32 arc4random
+32 arc4random_uniform 32
+0 arc4random_buf p 64
+64 crypt s s
+32 CC_MD5_Init p
+32 CC_MD5_Update p p 32
+32 CC_MD5_Final p p
+32 CC_SHA1_Init p
+32 CC_SHA1_Update p p 32
+32 CC_SHA1_Final p p
+32 CC_SHA256_Init p
+32 CC_SHA256_Update p p 32
+32 CC_SHA256_Final p p
+64 CC_MD5 p 32 p
+64 CC_SHA1 p 32 p
+64 CC_SHA256 p 32 p
+32 CCCrypt 32 32 32 p 64 p p 64 p 64 p
 0 qsort p 64 64 p
 64 bsearch p p 64 64 p
 32 toupper 32
@@ -136,13 +253,25 @@ const KNOWN: &str = "
 32 isdigit 32
 32 isalnum 32
 32 isspace 32
+64 __ctype_b_loc
+64 __ctype_tolower_loc
+64 __ctype_toupper_loc
 64 time p
 64 clock
 64 localtime p
 64 gmtime p
+64 localtime_r p p
+64 gmtime_r p p
+64 ctime p
+64 ctime_r p s
+64 asctime p
 64 mktime p
+64 timegm p
 64 strftime s 64 s p
+64 strptime s s p
 32 gettimeofday p p
+32 settimeofday p p
+32 setitimer 32 p p
 32 clock_gettime 32 p
 32 nanosleep p p
 32 sleep 32
@@ -151,6 +280,7 @@ const KNOWN: &str = "
 32 open64 s 32 +
 32 openat 32 s 32 +
 32 creat s 32
+32 umask 32
 32 close 32
 64 read 32 p 64
 64 write 32 p 64
@@ -159,31 +289,78 @@ const KNOWN: &str = "
 64 lseek 32 64 32
 32 dup 32
 32 dup2 32 32
+32 dup3 32 32 32
 32 pipe p
+32 pipe2 p 32
+64 readv 32 p 32
+64 writev 32 p 32
 32 fcntl 32 32 +
 32 ioctl 32 64 +
 32 access s 32
 32 stat s p
 32 lstat s p
 32 fstat 32 p
+32 fstatat 32 s p 32
+32 __xstat 32 s p
+32 __lxstat 32 s p
+32 __fxstat 32 32 p
+32 statfs s p
+32 fstatfs 32 p
+32 statvfs s p
 32 chmod s 32
 32 fchmod 32 32
 32 chown s 32 32
+32 fchown 32 32 32
+32 lchown s 32 32
+32 utime s p
+32 utimes s p
+32 utimensat 32 s p 32
+32 futimens 32 p
 32 mkdir s 32
+32 mkdirat 32 s 32
+32 mkfifo s 32
 32 rmdir s
 32 unlink s
+32 unlinkat 32 s 32
+32 renameat 32 s 32 s
 32 link s s
 32 symlink s s
 64 readlink s s 64
 32 chdir s
+32 fchdir 32
+32 chroot s
 64 getcwd s 64
+64 realpath s s
+64 basename s
+64 dirname s
 64 opendir s
+64 fdopendir 32
 64 readdir p
 32 closedir p
+32 dirfd p
+32 scandir s p p p
+64 fts_open p 32 p
+64 fts_read p
+32 fts_set p p 32
+32 fts_close p
+32 nftw s p 32 32
+32 glob s 32 p p
+0 globfree p
 32 ftruncate 32 64
+32 truncate s 64
 32 fsync 32
+32 fdatasync 32
+0 sync
 32 flock 32 32
 32 isatty 32
+64 ttyname 32
+32 tcgetattr 32 p
+32 tcsetattr 32 32 p
+32 tcgetpgrp 32
+32 tcsetpgrp 32 32
+32 openpty p p s p p
+32 forkpty p s p p
+64 getpass s
 32 fork
 32 vfork
 32 execve s p p
@@ -191,10 +368,15 @@ const KNOWN: &str = "
 32 execvp s p
 32 execl s s +
 32 execlp s s +
+32 execle s s +
 32 posix_spawn p s p p p p
+32 posix_spawnp p s p p p p
 32 wait p
 32 waitpid 32 p 32
+32 wait3 p 32 p
+32 wait4 32 p 32 p
 32 kill 32 32
+32 killpg 32 32
 32 raise 32
 32 getpid
 32 getppid
@@ -205,7 +387,18 @@ const KNOWN: &str = "
 32 getegid
 32 setuid 32
 32 setgid 32
+32 seteuid 32
+32 setegid 32
+32 setreuid 32 32
+32 setregid 32 32
 32 setsid
+32 getsid 32
+32 getpgrp
+32 getpgid 32
+32 setpgid 32 32
+32 initgroups s 32
+32 getgroups 32 p
+32 setpriority 32 32 32
 32 daemon 32 32
 32 prctl 32 64 64 64 64
 64 ptrace 32 32 p p
@@ -213,6 +406,15 @@ const KNOWN: &str = "
 64 signal 32 p
 32 sigaction 32 p p
 32 sigprocmask 32 p p
+32 pthread_sigmask 32 p p
+32 sigemptyset p
+32 sigfillset p
+32 sigaddset p 32
+32 sigdelset p 32
+32 sigismember p 32
+32 sigsuspend p
+32 sigaltstack p p
+32 pause
 32 alarm 32
 64 mmap p 64 32 32 32 64
 64 mmap64 p 64 32 32 32 64
@@ -220,11 +422,13 @@ const KNOWN: &str = "
 32 mprotect p 64 32
 32 madvise p 64 32
 32 mlock p 64
+32 munlock p 64
 32 msync p 64 32
 32 memfd_create s 32
 32 shm_open s 32 32
 64 sysconf 32
 32 getpagesize
+32 getdtablesize
 64 dlopen s 32
 64 dlsym p s
 32 dlclose p
@@ -235,21 +439,42 @@ const KNOWN: &str = "
 32 pthread_detach 64
 0 pthread_exit p
 64 pthread_self
+32 pthread_kill 64 32
+32 pthread_cancel 64
+32 pthread_once p p
+32 pthread_attr_init p
+32 pthread_attr_destroy p
+32 pthread_attr_setdetachstate p 32
+32 pthread_attr_setstacksize p 64
 32 pthread_mutex_init p p
 32 pthread_mutex_lock p
+32 pthread_mutex_trylock p
 32 pthread_mutex_unlock p
 32 pthread_mutex_destroy p
 32 pthread_cond_wait p p
+32 pthread_cond_timedwait p p p
 32 pthread_cond_signal p
+32 pthread_cond_broadcast p
+32 pthread_cond_init p p
+32 pthread_cond_destroy p
+32 sem_init p 32 32
+32 sem_wait p
+32 sem_post p
+32 sem_destroy p
+32 sched_yield
 32 socket 32 32 32
 32 connect 32 p 32
 32 bind 32 p 32
 32 listen 32 32
 32 accept 32 p p
+32 accept4 32 p p 32
 64 send 32 p 64 32
 64 recv 32 p 64 32
 64 sendto 32 p 64 32 p 32
 64 recvfrom 32 p 64 32 p p
+64 sendmsg 32 p 32
+64 recvmsg 32 p 32
+32 socketpair 32 32 32 p
 32 shutdown 32 32
 32 setsockopt 32 32 32 p 32
 32 getsockopt 32 32 32 p p
@@ -257,9 +482,19 @@ const KNOWN: &str = "
 32 getpeername 32 p p
 32 getaddrinfo s s p p
 0 freeaddrinfo p
+64 gai_strerror 32
+32 getnameinfo p 32 s 32 s 32 32
 64 gethostbyname s
+64 gethostbyaddr p 32 32
+64 getservbyname s s
+64 getprotobyname s
+32 getifaddrs p
+0 freeifaddrs p
+32 if_nametoindex s
+64 if_indextoname 32 s
 32 gethostname s 64
 32 inet_addr s
+32 inet_aton s p
 64 inet_ntoa 32
 32 inet_pton 32 s p
 64 inet_ntop 32 p s 32
@@ -272,6 +507,8 @@ const KNOWN: &str = "
 32 epoll_create1 32
 32 epoll_ctl 32 32 32 p
 32 epoll_wait 32 p 32 32
+32 kqueue
+32 kevent 32 p 32 p 32 p
 64 __errno_location
 64 __error
 0 __stack_chk_fail
@@ -281,9 +518,15 @@ const KNOWN: &str = "
 32 uname p
 32 getrlimit 32 p
 32 setrlimit 32 p
+32 getrusage 32 p
 32 sysinfo p
 64 getauxval 64
 64 getpwuid 32
+64 getpwnam s
+32 getpwuid_r 32 p s 64 p
+32 getpwnam_r s p s 64 p
+64 getgrgid 32
+64 getgrnam s
 64 getlogin
 32 sysctl p 32 p p p 64
 32 sysctlbyname s p p p 64
@@ -636,6 +879,8 @@ const KNOWN: &str = "
 const WINDOWS: &str = "
 32 fseek p 32 32
 32 ftell p
+32 fseeko p 32 32
+32 ftello p
 32 strtol s p 32
 32 strtoul s p 32
 32 atol s
@@ -646,6 +891,11 @@ const WINDOWS: &str = "
 32 wcscmp w w
 64 wcschr w 16
 64 wcsstr w w
+64 mbstowcs w s 64
+64 wcstombs s w 64
+32 mbtowc w s 64
+64 mbrtowc w s 64 p
+32 _setjmp p p
 32 read 32 p 32
 32 write 32 p 32
 32 lseek 32 32 32
@@ -695,8 +945,10 @@ fn line(l: &str) -> Option<(&str, Shape)> {
 
 /// What is known of a function that a file with this calling convention takes from outside.
 pub fn known(name: &str, abi: Abi) -> Option<Shape> {
-    // Mach-O writes `_puts`, ELF `puts@GLIBC_2.2.5`, and Windows `_read` for what others call `read`.
-    let name = name.split('@').next()?;
+    // Mach-O writes `_puts` and `_stat$INODE64`, ELF `puts@GLIBC_2.2.5`, and Windows `_read` for what others call `read`. With
+    // glibc a header turns `sscanf` into `__isoc99_sscanf`, and `strtol` into `__isoc23_strtol`.
+    let name = name.split(['@', '$']).next()?;
+    let name = name.strip_prefix("__isoc99_").or_else(|| name.strip_prefix("__isoc23_")).unwrap_or(name);
     let find = |name: &str| ON_WINDOWS.get(name).filter(|_| abi == Abi::Windows).or_else(|| ALL.get(name));
     find(name).or_else(|| find(name.strip_prefix('_')?)).cloned()
 }
@@ -733,6 +985,11 @@ mod tests {
         for name in ["puts", "_puts", "puts@GLIBC_2.2.5"] {
             assert_eq!(known(name, Abi::SysV).unwrap().arguments, [Kind::Pointer(1)], "{name}");
         }
+        for (name, plain) in [("__isoc99_sscanf@GLIBC_2.7", "sscanf"), ("_stat$INODE64", "stat"), ("__Znwm", "_Znwm")] {
+            assert_eq!(known(name, Abi::SysV), known(plain, Abi::SysV), "{name}");
+            assert!(known(name, Abi::SysV).is_some(), "{name}");
+        }
+        assert_eq!(known("$sSS", Abi::SysV), None);
         assert!(known("printf", Abi::SysV).unwrap().more);
         assert_eq!(known("_exit", Abi::SysV).unwrap().result, 0);
         assert_eq!(known("sub_1000", Abi::SysV), None);

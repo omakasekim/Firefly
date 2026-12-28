@@ -598,7 +598,7 @@ impl Server {
             }
         }
         let x = work::lift(&l.image, f.addr, true).map_err(|e| format!("not lifted: {e}"))?;
-        let code = pseudo::pseudo_c(&x.function, &work::callees(&l.image, &x.function));
+        let code = pseudo::pseudo_c(&x.function, &work::callees(Some(&l.image), &x.function, &x.function));
         Ok(json!({"code": cut(&code), "result": "as lifted", "assumptions": x.assumptions, "note": UNTRUSTED}))
     }
 
@@ -628,7 +628,8 @@ impl Server {
         };
         let mut v = judged(&j, &patterns);
         v["lift_assumptions"] = json!(x.assumptions);
-        v["code"] = cut(&pseudo::pseudo_c(&j.function, &work::callees(&l.image, &j.function))).into();
+        v["code"] =
+            cut(&pseudo::pseudo_c(&j.function, &work::callees(Some(&l.image), &x.function, &j.function))).into();
         v["note"] = UNTRUSTED.into();
         v["stored"] = false.into();
         if let Some(mut store) = self.begin(&l, &f)? {

@@ -24,7 +24,7 @@ use crate::cname::{self, CName, Whose};
 use crate::contract::{self, Before, Proposal, Role};
 use crate::gate::{self, Judged, Proven, Settings};
 use crate::known::known;
-use crate::pseudo::{self, Callee, Names};
+use crate::pseudo::{self, Callee, Calls, Names};
 use crate::sample::{self, Loaded};
 use crate::text::{count, short};
 
@@ -314,8 +314,10 @@ pub fn names(store: &Store) -> firefly_store::Result<Names> {
     let mut sizes = Vec::new();
     for f in functions {
         sizes.push((f.addr, f.size));
-        let ir = simpler.get(&f.addr).or(f.original.as_ref());
-        read.extend(ir.and_then(|t| text::parse(t).ok()).map(|x| (f.addr, x)));
+        let original = f.original.as_deref().and_then(|t| text::parse(t).ok());
+        names.calls.extend(original.iter().map(|o| (f.addr, Calls::of(o))));
+        let now = simpler.get(&f.addr).map_or(original, |t| text::parse(t).ok());
+        read.extend(now.map(|x| (f.addr, x)));
         names.functions.insert(f.addr, Callee { shape: None, ..called(&places, f.addr, &f.name, abi) });
     }
     if let Ok(Some(t)) = stored_triage(store) {
@@ -591,8 +593,11 @@ fn lift_one(s: &Shared, image: &Image, t: &Task) -> Done {
     Done::Finished(String::new())
 }
 
-/// The names of one function and of those that it calls.
-pub fn callees(image: &Image, f: &Function) -> Names {
+/// What the text of a single function needs besides itself: the names of those that it calls, if there is a file, and what
+/// they got before it was simplified.
+pub fn callees(image: Option<&Image>, original: &Function, f: &Function) -> Names {
+    let calls = BTreeMap::from([(f.addr, Calls::of(original))]);
+    let Some(image) = image else { return Names { calls, ..Names::default() } };
     let to = |b: &Block| match b.term {
         Some(Term::Call(Expr::Const(_, a), _)) => Some(a as u64),
         _ => None,
@@ -603,6 +608,7 @@ pub fn callees(image: &Image, f: &Function) -> Names {
     Names {
         functions: all.iter().filter_map(callee).collect(),
         imports: imports(&places, image.abi),
+        calls,
         ..Names::default()
     }
 }

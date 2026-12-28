@@ -761,10 +761,7 @@ fn simplify(input: &Input, function: Option<&str>, form: Form, check: &Check) ->
     let mut s = check.settings()?;
     s.image = l.map(|l| l.image);
     let formatted = |original: &Function, now: &Function| match form {
-        Form::C | Form::Tested => {
-            let names = s.image.as_ref().map(|i| work::callees(i, now)).unwrap_or_default();
-            pseudo::pseudo_c(now, &names)
-        }
+        Form::C | Form::Tested => pseudo::pseudo_c(now, &work::callees(s.image.as_deref(), original, now)),
         Form::Ir => now.to_string(),
         Form::Original => original.to_string(),
         Form::Diff => firefly_store::diff(&original.to_string(), &now.to_string()),

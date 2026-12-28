@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use firefly_ir::{Abi, BinOp, Block, CmpOp, Expr, Function, Loc, REGS, RSP, Stmt, Term, Width};
-use firefly_simplify::{class, live_after, number, order, reads, sweep_for, with};
+use firefly_simplify::{class, join, live_after, number, order, reads, sweep_for, with};
 
 use crate::cname::CName;
 use crate::fold::fold;
@@ -21,6 +21,8 @@ pub struct Names {
     pub imports: BTreeMap<u64, Callee>,
     /// What is known of a number in a function: the text at that address, or the name behind a hash.
     pub notes: BTreeMap<(u64, u128), String>,
+    /// What the calls in a function are given in the code itself: a simplified form does not show all of it any more.
+    pub calls: BTreeMap<u64, Calls>,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +74,10 @@ pub struct Shown {
     labels: HashMap<Loc, String>,
     /// For each block that ends in a call: whether something reads what the call returns.
     pub wanted: Vec<bool>,
+    /// For each block that ends in a call: what the callee gets in registers.
+    pub passed: Vec<Passed>,
+    /// For each block that returns: whether the caller finds something in `rdx` that was put there in an earlier block.
+    pub left: Vec<bool>,
     /// Where the results of calls are read.
     pub returned: Loc,
     /// For each statement of each block.
@@ -164,15 +170,175 @@ fn import<'a>(e: &Expr, names: &'a Names) -> Option<&'a Callee> {
     }
 }
 
-/// How many registers with arguments the call at the end of a block is shown with: those of the callee, or those that are set.
-pub fn given(b: &Block, abi: Abi, names: &Names) -> usize {
-    let set = |r: &u8| b.stmts.iter().any(|s| matches!(s, Stmt::Set(Loc::Reg(x), _) if x == r));
-    let set = || abi.args().iter().rposition(set).map_or(0, |i| i + 1);
-    match callee(b, names).and_then(|c| c.shape.as_ref()) {
-        Some(s) if s.more => s.arguments.len().max(set()).min(abi.args().len()),
-        Some(s) => s.arguments.len().min(abi.args().len()),
-        None => set(),
+/// The registers for arguments where a block ends, one bit for each of them.
+#[derive(Clone, Copy, PartialEq)]
+struct Ready {
+    /// Something was put there since the last call, or it holds what the function was given: on every way that leads here.
+    every: u8,
+    /// The same on one of the ways.
+    some: u8,
+    /// It holds what the function was given, on every way.
+    own: u8,
+    /// It was set right before: in this block, or in one that only leads here and does not read it any more.
+    near: u8,
+}
+
+impl Ready {
+    fn meet(self, o: Ready) -> Ready {
+        Ready { every: self.every & o.every, some: self.some | o.some, own: self.own & o.own, near: self.near | o.near }
     }
+}
+
+/// What the registers for arguments hold at the end of each block that is reached.
+fn ready(f: &Function) -> Vec<Option<Ready>> {
+    let args = f.abi.args();
+    let bit = |l: &Loc| args.iter().position(|a| *l == Loc::Reg(*a)).map_or(0, |i| 1u8 << i);
+    let bits = |e: &Expr| {
+        let mut all = 0;
+        e.visit(&mut |e| {
+            if let Expr::Loc(l) = e {
+                all |= bit(l);
+            }
+        });
+        all
+    };
+    // What a block reads before it sets it, what it sets, what has no known value then, and what it sets and does not read.
+    let own = |b: &Block| {
+        let (mut read, mut set, mut lost) = (0, 0, 0);
+        for s in &b.stmts {
+            match s {
+                Stmt::Set(l, e) => {
+                    read |= bits(e) & !(set | lost);
+                    (set, lost) = (set | bit(l), lost & !bit(l));
+                }
+                Stmt::Havoc(l) => (set, lost) = (set & !bit(l), lost | bit(l)),
+                Stmt::Store { addr, value, .. } => read |= (bits(addr) | bits(value)) & !(set | lost),
+            }
+        }
+        let last = args.iter().filter(|r| at_end(b, Loc::Reg(**r)).is_some()).fold(0, |n, r| n | bit(&Loc::Reg(*r)));
+        (read, set, lost, last)
+    };
+    let own: Vec<_> = f.blocks.iter().map(own).collect();
+    let end = |n: usize, at: Ready| {
+        let (read, set, lost, _) = own[n];
+        Ready {
+            every: (at.every | set) & !lost,
+            some: (at.some | set) & !lost,
+            own: at.own & !(set | lost),
+            near: at.near & !(read | lost) | set,
+        }
+    };
+    let mut at: Vec<Option<Ready>> = vec![None; f.blocks.len()];
+    at[0] = Some(Ready { every: u8::MAX, some: u8::MAX, own: u8::MAX, near: 0 });
+    let mut work = vec![0];
+    while let Some(n) = work.pop() {
+        let Some(now) = at[n].map(|a| end(n, a)) else { continue };
+        let now = match &f.blocks[n].term {
+            // They belong to the callee.
+            Some(Term::Call(..)) => Ready { every: 0, some: 0, own: 0, near: 0 },
+            Some(Term::Goto(_)) => Ready { near: now.near & !own[n].1 | own[n].3, ..now },
+            _ => Ready { near: 0, ..now },
+        };
+        for t in next(&f.blocks[n]) {
+            let new = Some(at[t].map_or(now, |old| old.meet(now)));
+            if new != at[t] {
+                at[t] = new;
+                work.push(t);
+            }
+        }
+    }
+    at.into_iter().enumerate().map(|(n, a)| a.map(|a| end(n, a))).collect()
+}
+
+/// How many registers there are up to the last one of these.
+fn width(bits: u8) -> usize {
+    8 - bits.leading_zeros() as usize
+}
+
+/// How many registers for arguments a function sets right before its calls, by what it calls.
+#[derive(Clone, Debug, Default)]
+pub struct Calls {
+    /// The most for one function, by its address or by the place where its address is.
+    to: BTreeMap<(bool, u64), usize>,
+    /// The least for all others: which of these calls is which cannot be told in another form of the function.
+    others: usize,
+}
+
+impl Calls {
+    pub fn of(f: &Function) -> Calls {
+        let mut f = f.clone();
+        join(&mut f);
+        let (mut out, mut others) = (Calls::default(), None);
+        for (b, ready) in f.blocks.iter().zip(ready(&f)) {
+            let (Some(Term::Call(..)), Some(ready)) = (&b.term, ready) else { continue };
+            let n = width(ready.near);
+            match target(b) {
+                Some(t) => {
+                    let most = out.to.entry(t).or_default();
+                    *most = n.max(*most);
+                }
+                None => others = Some(others.map_or(n, |o: usize| o.min(n))),
+            }
+        }
+        out.others = others.unwrap_or(0);
+        out
+    }
+
+    fn before(&self, b: &Block) -> usize {
+        target(b).and_then(|t| self.to.get(&t)).copied().unwrap_or(self.others)
+    }
+}
+
+/// What a block calls: the function at an address, or the one whose address is kept there.
+fn target(b: &Block) -> Option<(bool, u64)> {
+    let Some(Term::Call(e, _)) = &b.term else { return None };
+    match read_before(&b.stmts, e).unwrap_or(e) {
+        Expr::Const(_, a) => Some((false, *a as u64)),
+        Expr::Load(8, a) if let Expr::Const(_, a) = **a => Some((true, a as u64)),
+        _ => None,
+    }
+}
+
+/// What the call at the end of a block is shown with.
+#[derive(Clone, Debug, Default)]
+pub struct Passed {
+    /// So many registers with arguments: those that the callee takes, or those that are set.
+    pub count: usize,
+    /// Of these the ones with a value that nobody knows, one bit for each.
+    lost: u8,
+    /// Registers behind them that something was put into earlier, or that hold what the function was given. Whether the
+    /// callee takes it cannot be told.
+    pub rest: Vec<u8>,
+    /// Of the rest those that hold what the function was given, one bit for each register for arguments.
+    own: u8,
+}
+
+impl Passed {
+    /// Whether the register for the argument with this number holds something that is known.
+    pub fn known(&self, i: usize) -> bool {
+        self.lost >> i & 1 == 0
+    }
+}
+
+fn passed(f: &Function, names: &Names) -> Vec<Passed> {
+    let args = f.abi.args();
+    let calls = names.calls.get(&f.addr);
+    let of = |(b, ready): (&Block, Option<Ready>)| {
+        let (Some(Term::Call(..)), Some(ready)) = (&b.term, ready) else { return Passed::default() };
+        // What the code itself sets for this function is an argument too if the register held it already.
+        let before = calls.map_or(0, |c| c.before(b));
+        let set = width(ready.near | ready.every & ((1 << before) - 1));
+        let shape = callee(b, names).and_then(|c| c.shape.as_ref());
+        let count = match shape {
+            Some(s) if s.more => s.arguments.len().max(set),
+            Some(s) => s.arguments.len(),
+            None => set,
+        };
+        let count = count.min(args.len());
+        let rest = (count..args.len()).take_while(|i| shape.is_none() && ready.every >> i & 1 == 1);
+        Passed { count, lost: !ready.some, rest: rest.map(|i| args[i]).collect(), own: ready.own }
+    };
+    f.blocks.iter().zip(ready(f)).map(of).collect()
 }
 
 /// The arguments on the stack that the callee at the end of a block takes.
@@ -381,6 +547,7 @@ impl Holds {
 struct Uses<'a> {
     abi: Abi,
     names: &'a Names,
+    passed: &'a [Passed],
     pointers: &'a Pointers,
     of: [Use; 16],
 }
@@ -441,7 +608,7 @@ impl Uses<'_> {
         let mut work = vec![0];
         // First what the registers hold, then how they are read.
         while let Some(n) = work.pop() {
-            let end = self.block(&f.blocks[n], at[n].unwrap_or_default(), false);
+            let end = self.block(&f.blocks[n], &self.passed[n], at[n].unwrap_or_default(), false);
             for t in next(&f.blocks[n]) {
                 let old = at[t].unwrap_or_default();
                 let now = Some(Holds { given: old.given | end.given, other: old.other | end.other });
@@ -451,19 +618,19 @@ impl Uses<'_> {
                 }
             }
         }
-        for (b, at) in f.blocks.iter().zip(at) {
+        for ((b, passed), at) in f.blocks.iter().zip(self.passed).zip(at) {
             if let Some(at) = at {
-                self.block(b, at, true);
+                self.block(b, passed, at, true);
             }
         }
     }
 
-    fn block(&mut self, b: &Block, mut now: Holds, look: bool) -> Holds {
+    fn block(&mut self, b: &Block, passed: &Passed, mut now: Holds, look: bool) -> Holds {
         let call = matches!(b.term, Some(Term::Call(..)));
         let last = matches!(b.term, Some(Term::Ret(_))).then(|| at_end(b, RAX).map(|x| x.0)).flatten();
         let names = self.names;
         let shape = if call { callee(b, names).and_then(|c| c.shape.as_ref()) } else { None };
-        let args = if call { &self.abi.args()[..given(b, self.abi, names)] } else { &[] };
+        let args = &self.abi.args()[..passed.count];
         let kind = |r: u8| Some(*shape?.arguments.get(args.iter().position(|a| *a == r)?)?);
         let ends = if look && call { ends(b, 0..0) } else { HashMap::new() };
         for (n, s) in b.stmts.iter().enumerate() {
@@ -504,7 +671,8 @@ impl Uses<'_> {
             self.read(e, now);
         }
         if call {
-            for r in args.iter().filter(|r| look && !ends.contains_key(&Loc::Reg(**r))) {
+            let there = |x: &(usize, &u8)| look && passed.known(x.0) && !ends.contains_key(&Loc::Reg(*x.1));
+            for (_, r) in args.iter().enumerate().filter(there) {
                 // What was not set for the call is handed on.
                 let kind = kind(*r).filter(|_| now.other >> r & 1 == 0);
                 self.pass(&Expr::reg(*r), kind, now);
@@ -776,7 +944,7 @@ fn place(l: &Loc) -> u64 {
 }
 
 /// Of each block the places that something reads before they are set, from there on.
-fn read_later(f: &Function, names: &Names, at_return: u64) -> Vec<u64> {
+fn read_later(f: &Function, names: &Names, passed: &[Passed], at_return: u64) -> Vec<u64> {
     let all = |e: &Expr| {
         let mut now = 0;
         e.visit(&mut |e| {
@@ -788,7 +956,7 @@ fn read_later(f: &Function, names: &Names, at_return: u64) -> Vec<u64> {
     };
     let kept: u64 = f.abi.preserved().iter().fold(3 << 40, |n, r| n | 1 << r);
     // For each block what it reads itself, and what it sets.
-    let own = |b: &Block| {
+    let own = |(b, passed): (&Block, &Passed)| {
         let (mut read, mut set) = (0, 0);
         for s in &b.stmts {
             let (e, l) = match s {
@@ -802,7 +970,7 @@ fn read_later(f: &Function, names: &Names, at_return: u64) -> Vec<u64> {
         read |= last_read(b).map_or(0, all) & !set;
         match b.term {
             Some(Term::Call(..)) => {
-                let args = f.abi.args().iter().take(given(b, f.abi, names)).fold(0, |n, r| n | 1 << r);
+                let args = f.abi.args().iter().take(passed.count).fold(0, |n, r| n | 1 << r);
                 let others = callee(b, names).and_then(|c| c.shape.as_ref()).map_or(&[][..], |s| &s.others);
                 read |= (args | others.iter().map(place).sum::<u64>()) & !set;
                 set |= !kept;
@@ -812,7 +980,7 @@ fn read_later(f: &Function, names: &Names, at_return: u64) -> Vec<u64> {
         }
         (read, set)
     };
-    let own: Vec<(u64, u64)> = f.blocks.iter().map(own).collect();
+    let own: Vec<(u64, u64)> = f.blocks.iter().zip(passed).map(own).collect();
     let before = before(f);
     let mut out: Vec<u64> = own.iter().map(|o| o.0).collect();
     let mut work: Vec<usize> = (0..f.blocks.len()).collect();
@@ -922,7 +1090,8 @@ fn read_part(f: &mut Function, r: u8, to: Loc) {
     }
 }
 
-/// The function without what is in blocks that no way leads to, and without questions whose answer changes nothing.
+/// The function without what is in blocks that no way leads to, and without questions whose answer changes nothing. A block
+/// that only leads to one that nothing else leads to is one with it. All others keep their numbers.
 fn reached(f: &Function, names: &Names) -> Function {
     let mut f = f.clone();
     if first_free(&f) > 1 << 30 {
@@ -950,6 +1119,8 @@ fn reached(f: &Function, names: &Names) -> Function {
     for (b, _) in f.blocks.iter_mut().zip(seen).filter(|x| !x.1) {
         (b.stmts, b.term) = (Vec::new(), Some(Term::Trap(0)));
     }
+    // What is set for a call is seen where the call is.
+    join(&mut f);
     f
 }
 
@@ -968,7 +1139,10 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
         fold(&mut f, &after);
         f
     };
-    let mut f = clean(reached(f, names));
+    let f = reached(f, names);
+    // Before anything is left out: that a register gets what it holds already says that it is an argument.
+    let mut passed = passed(&f, names);
+    let mut f = clean(f);
     step_back(&mut f);
     forget_return(&mut f);
     let mut kept = forget_saved(&mut f);
@@ -982,7 +1156,7 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
         let mut taken = Vec::new();
         for (n, b) in f.blocks.iter().enumerate().filter(|b| matches!(b.1.term, Some(Term::Call(..)))) {
             let known = callee(b, names).and_then(|c| c.shape.as_ref()).is_some_and(|s| !s.more);
-            let all = given(b, f.abi, names) == f.abi.args().len();
+            let all = passed[n].count == f.abi.args().len();
             match named.at_call.get(&n) {
                 Some(at) if known => taken.extend(on_stack(b, f.abi, names).map(|k| place_of(k, *at, f.abi))),
                 at if all => taken.push((*at.unwrap_or(&0), i64::MAX)),
@@ -1018,14 +1192,14 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
     let to = number(&mut f, &keep);
     kept.retain_mut(|(t, _)| to.get(t).map(|n| *t = *n).is_some());
     return_early(&mut f);
-    let read = read_later(&f, names, u64::from(results.contains(&RAX)));
+    let read = read_later(&f, names, &passed, u64::from(results.contains(&RAX)));
     // Whether what a call leaves in rax is read.
     let wanted: Vec<bool> =
         f.blocks.iter().map(|b| matches!(b.term, Some(Term::Call(_, t)) if read[t] & 1 == 1)).collect();
     let result = if results.contains(&RAX) { result(&f, names) } else { 0 };
 
     let mut pointers = walkers(&f, names);
-    let mut uses = Uses { abi: f.abi, names, pointers: &pointers, of: Default::default() };
+    let mut uses = Uses { abi: f.abi, names, passed: &passed, pointers: &pointers, of: Default::default() };
     uses.function(&f);
     let args = f.abi.args();
     let count = args.iter().rposition(|r| uses.of[usize::from(*r)].given);
@@ -1082,9 +1256,12 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
     if !own && !rax.whole && rax.bits > 0 && wanted.contains(&true) {
         returned = name(&mut f, 0, class(rax.bits.max(8)));
     }
-    let from_outside = read_later(&f, names, 0)[0];
+    let from_outside = read_later(&f, names, &passed, 0)[0];
     let stack = uses_stack(&f);
-    let mut roles: Vec<Vec<Role>> = f.blocks.iter().map(|b| roles(b, f.abi, names, result, stack)).collect();
+    let role = |(b, passed): (&Block, &Passed)| roles(b, f.abi, names, passed.count, result, stack);
+    let mut roles: Vec<Vec<Role>> = f.blocks.iter().zip(&passed).map(role).collect();
+    labels.insert(FRAME, "frame".into());
+    labels.extend(kept.iter().map(|(t, l)| (*t, l.to_string())));
     // A copy of an argument that is kept over a call: in the text the argument is still there itself.
     for (n, copy, of) in copies(&f, &roles, &from_caller, &pointers) {
         roles[0][n] = Role::Elsewhere;
@@ -1101,6 +1278,13 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
         }
     }
     let given = &args[..arguments.len()];
+    // What the function was given and does not look at itself may be handed on as well, but so may anything else.
+    for p in &mut passed {
+        let own = p.own;
+        let there = |i: usize| own >> i & 1 == 0 || i < given.len();
+        let count = (p.count..).zip(&p.rest).take_while(|x| there(x.0)).count();
+        p.rest.truncate(count);
+    }
     variables.retain(|l| match l {
         Loc::Tmp(..) => true,
         l if from_outside & place(l) > 0 => false,
@@ -1110,13 +1294,24 @@ pub fn shown(f: &Function, names: &Names) -> Shown {
     if wanted.contains(&true) {
         variables.insert(returned);
     }
-    labels.insert(FRAME, "frame".into());
-    labels.extend(kept.iter().map(|(t, l)| (*t, l.to_string())));
+    let rdx = Loc::Reg(2);
+    let sets = |b: &Block, roles: Option<&Vec<Role>>| {
+        let role = |n| roles.is_none_or(|r| r[n] == Role::Statement);
+        b.stmts.iter().enumerate().any(|(n, s)| matches!(s, Stmt::Set(l, _) if *l == rdx) && role(n))
+    };
+    let earlier = results.contains(&rdx) && f.blocks.iter().zip(&roles).any(|(b, r)| sets(b, Some(r)));
+    let bit = args.iter().position(|r| *r == 2).map_or(0, |i| 1 << i);
+    let left = |(b, ready): (&Block, Option<Ready>)| {
+        let there = ready.is_some_and(|r| r.every & !r.own & bit > 0);
+        earlier && there && matches!(b.term, Some(Term::Ret(_))) && !sets(b, None)
+    };
+    let left = f.blocks.iter().zip(ready(&f)).map(left).collect();
     labels.extend((0..32).map(|k| (argument(k), format!("arg{}", k + 1))));
     let others = [0, 10, 11].map(Loc::Reg).into_iter().chain((0..16).map(Loc::Xmm));
     let others = others.filter(|l| from_outside & place(l) > 0).collect();
     let shape = Shape { arguments, more: false, result, others };
-    Shown { f, shape, labels, wanted, returned, roles, variables, stack, pointers, given: from_caller, frame, handed }
+    let given = from_caller;
+    Shown { f, shape, labels, wanted, passed, left, returned, roles, variables, stack, pointers, given, frame, handed }
 }
 
 /// Statements of the first block that copy what the function was given to a place that is set nowhere else: their
@@ -1157,10 +1352,9 @@ fn set(f: &Function) -> impl Iterator<Item = Loc> + '_ {
     })
 }
 
-fn roles(b: &Block, abi: Abi, names: &Names, result: Width, stack: bool) -> Vec<Role> {
+fn roles(b: &Block, abi: Abi, names: &Names, args: usize, result: Width, stack: bool) -> Vec<Role> {
     let ret = matches!(b.term, Some(Term::Ret(_)));
     let call = matches!(b.term, Some(Term::Call(..)));
-    let args = if call { given(b, abi, names) } else { 0 };
     let known = callee(b, names).is_some_and(|c| c.shape.is_some());
     let ends = if ret || call { ends(b, on_stack(b, abi, names)) } else { HashMap::new() };
     let role = |(n, s): (usize, &Stmt)| {
