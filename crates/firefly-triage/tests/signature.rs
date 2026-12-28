@@ -182,6 +182,17 @@ fn der(tag: u8, inside: &[&[u8]]) -> Vec<u8> {
     [&[tag, 0x84], &(body.len() as u32).to_be_bytes()[..], &body].concat()
 }
 
+/// What is said to be signed: something of Windows.
+fn content() -> Vec<u8> {
+    der(0x30, &[&der(6, &[&[0x2b, 6, 1, 4, 1, 0x82, 0x37, 2, 1, 4]])])
+}
+
+/// A message by hand, with these elements behind its version.
+fn message(inside: &[&[u8]]) -> Vec<u8> {
+    let data = der(0x30, &[&[2, 1, 1], &inside.concat()]);
+    der(0x30, &[&der(6, &[SIGNED_DATA]), &der(0xa0, &[&data])])
+}
+
 /// A signature by hand, without certificates: the signer is said to use RSA, and has these attributes that nobody signed.
 fn signed_with(attributes: &[(&[u8], &[u8])]) -> Vec<u8> {
     let algorithm = |id: &[u8]| der(0x30, &[&der(6, &[id]), &[5, 0]]);
@@ -191,9 +202,7 @@ fn signed_with(attributes: &[(&[u8], &[u8])]) -> Vec<u8> {
     let who = der(0x30, &[&der(0x30, &[]), &[2, 1, 7]]);
     let signer =
         der(0x30, &[&[2, 1, 1], &who, &sha256, &algorithm(RSA), &der(4, &[&[0x77; 256]]), &der(0xa1, &[&attributes])]);
-    let content = der(0x30, &[&der(6, &[&[0x2b, 6, 1, 4, 1, 0x82, 0x37, 2, 1, 4]])]);
-    let data = der(0x30, &[&[2, 1, 1], &der(0x31, &[&sha256]), &content, &der(0x31, &[&signer])]);
-    der(0x30, &[&der(6, &[SIGNED_DATA]), &der(0xa0, &[&data])])
+    message(&[&der(0x31, &[&sha256]), &content(), &der(0x31, &[&signer])])
 }
 
 /// Kinds of attributes that have a signature inside: the time twice, and a second signature.
@@ -444,6 +453,10 @@ fn the_same_identifier_elsewhere() {
     let at = version.windows(3).position(|w| w == [2, 1, 1]).unwrap();
     // Something else than a number in the place of the version: this is no signature.
     version[at] = 4;
+    let mut encrypted = signed_with(&[]);
+    let at = find(&encrypted, SIGNED_DATA) as usize + SIGNED_DATA.len() - 1;
+    // 1.2.840.113549.1.7.3: another kind of message, which only looks the same here.
+    encrypted[at] = 3;
     for (name, cms, what) in [
         ("a key in an attribute", signed_with(&[(OTHER, &key)]), "RSA"),
         ("in a value", signed_with(&[(OTHER, &der(4, &[CURVES]))]), "Elliptic curves"),
@@ -457,6 +470,13 @@ fn the_same_identifier_elsewhere() {
         ),
         ("behind the signature", [DER, &key].concat(), "RSA"),
         ("no signature", version, "RSA"),
+        ("another kind of message", encrypted, "RSA"),
+        (
+            "an element too many",
+            message(&[&der(0x31, &[]), &content(), &der(4, &[&[7; 8]]), &der(0x31, &[&signer()])]),
+            "RSA",
+        ),
+        ("nobody signed", message(&[&der(0x31, &[&key_of_signer()]), &content(), &der(0x31, &[])]), "RSA"),
         ("the certificates alone", key.clone(), "RSA"),
     ] {
         for (kind, b) in [("PE", windows(&entry(2, &[&cms]))), ("Mach-O", mac(&apple(&cms)))] {
