@@ -347,8 +347,8 @@ All of this runs with the tests. Where a variable is named, a larger number in i
   whether they end, only in a flag, through two pointers to one place, through a frame whose address escapes, in the
   return address, in undefined values, in what a callee does with the stack, or in arguments that they have got there.
 - **Without the runs.** The runs see most mistakes before the kernel is asked, and would hide an error in it. So a pair
-  that must not be proven is mostly given to the kernel alone as well. Seventy checks of the trusted part were taken out
-  one after the other to see whether this is enough: each time a test failed.
+  that must not be proven is mostly given to the kernel alone as well. To see whether this is enough, seventy checks were
+  taken out one after the other, all but one from the files that have to be right: each time a test failed.
 - **Loops that do not go in step** (`tests/unrolled.rs`): several rounds at once, a round before the loop or behind it,
   a loop in two parts, with the usual mistakes in the last rounds and in the limits.
 - **Candidates of a language model** (`tests/written.rs`). A model was asked for candidates that are hard to decide: for
