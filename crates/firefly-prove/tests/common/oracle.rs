@@ -1,5 +1,5 @@
-//! Runs two functions with nothing but the interpreter and says whether somebody outside can tell them apart. It
-//! shares no code with the gate.
+//! Runs two functions with nothing but the interpreter and says whether somebody outside can tell them apart. The
+//! first stage of the gate uses the same interpreter; the kernel does not, and the comparison here is code of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 

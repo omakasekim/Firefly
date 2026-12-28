@@ -331,11 +331,12 @@ All of this runs with the tests. Where a variable is named, a larger number in i
 
 - **Mutants** (`tests/mutants.rs`, `FIREFLY_MUTANTS`). Functions that a compiler made with and without optimization, and
   others written by hand, have right candidates, among them loops that do two or three rounds at once. These are changed
-  at random in one place. What the gate calls proven is run against the original by an interpreter that shares no code
-  with the gate, with callees that change everything they may and leave the registers they have saved where a caller
-  could read them. It also looks whether one side goes on for longer than the proof allows after the other has ended,
-  and it records which bytes each side uses, what each stores in which order, and what is in the registers at the end,
-  and compares that with what the result says.
+  at random in one place. What the gate calls proven is run against the original by the reference interpreter, which the
+  first stage uses too, but the kernel does not. The runs are compared by code of the tests alone, with callees that
+  change everything they may and leave the registers they have saved where a caller could read them. It also looks
+  whether one side goes on for longer than the proof allows after the other has ended, and it records which bytes each
+  side uses, what each stores in which order, and what is in the registers at the end, and compares that with what the
+  result says.
 - **Forged proofs** (`tests/tampered.rs`, `FIREFLY_FORGERIES`). Proofs of right candidates are changed at random and
   presented for wrong ones. The kernel must neither accept one nor fail with a panic. Others are presented for a right
   candidate that differs in a register, a store and before a trap, and none may hide that.
