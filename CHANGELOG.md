@@ -2,7 +2,7 @@
 
 All notable changes to Firefly. The middle number stands for new features, the last one for fixes.
 
-## Unreleased
+## 0.1.1 (2027-01-02)
 
 - **One function cannot end a whole run any more.** A value that hangs on thousands of others, as in a long row of loads or of vector
   instructions, exhausted the stack, and the analysis broke off. From some hundred loads on the proven form was stored but could not be
