@@ -356,6 +356,7 @@ All of this runs with the tests. Where a variable is named, a larger number in i
   each of six functions some that are right, and more that are wrong in a way that is easy to overlook. No wrong one may
   be proven, unless the result names what makes it right.
 - **Time** (`tests/limits.rs`): a check ends when its time is over, whatever the functions look like.
+- **Memory** (`tests/memory.rs`): a function in one long piece needs as much as it is long, not the square of that.
 - **The encoding** (`tests/encoding.rs`) is compared with the interpreter, and the text for the solver with the terms.
 
 ## What is taken for granted

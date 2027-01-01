@@ -870,6 +870,9 @@ fn uses(e: &Expr, env: &Env, f: &mut impl FnMut(Item)) {
 /// What is live at the start of each block, what is written, and all pieces.
 type Frame = (Vec<BTreeSet<Item>>, Vec<(i64, u8)>, BTreeSet<(i64, u8)>);
 
+/// What a statement reads, and where in the frame it stores.
+type Step = (Vec<Item>, Option<i64>);
+
 /// Accesses to the frame: where they begin, and how many bytes they have.
 type Ranges = BTreeSet<(i64, u8)>;
 
@@ -939,24 +942,36 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env], end: i64, given: bool) ->
     if let Some(e) = envs.first() {
         env_of.entry(0).or_insert_with(|| e.clone());
     }
-    // What is known before each statement, and at the end of the block.
-    let of = |(b, env): (usize, Env)| {
-        let mut all = vec![env];
-        for s in &f.blocks[b].stmts {
-            let mut env = all[all.len() - 1].clone();
+    // What each statement does with what is known before it, and what is known at the end of the block. Not all that is
+    // known before each statement: in a long block that is as much as the square of its length.
+    let of = |(b, mut env): (usize, Env)| {
+        let step = |s: &Stmt| {
+            let (mut read, mut to) = (vec![], None);
+            match s {
+                Stmt::Set(_, e) => uses(e, &env, &mut |i| read.push(i)),
+                Stmt::Store { addr, value, .. } => {
+                    if let Known::Sp(off) = env.eval(addr) {
+                        to = Some(off);
+                    }
+                    uses(addr, &env, &mut |i| read.push(i));
+                    uses(value, &env, &mut |i| read.push(i));
+                }
+                Stmt::Havoc(_) => {}
+            }
             env.step(s);
-            all.push(env);
-        }
-        (b, all)
+            (read, to)
+        };
+        let steps: Vec<Step> = f.blocks[b].stmts.iter().map(step).collect();
+        (b, (env, steps))
     };
-    let env_of: HashMap<usize, Vec<Env>> = env_of.into_iter().map(of).collect();
+    let env_of: HashMap<usize, (Env, Vec<Step>)> = env_of.into_iter().map(of).collect();
     let mut changed = true;
     let mut rounds = 0;
     while changed && rounds < 200 {
         changed = false;
         rounds += 1;
         for b in (0..f.blocks.len()).rev() {
-            let Some((env, before)) = env_of.get(&b).and_then(|e| e.split_last()) else { continue };
+            let Some((env, steps)) = env_of.get(&b) else { continue };
             let block = &f.blocks[b];
             let Some(term) = &block.term else { continue };
             let mut out: BTreeSet<Item> = term.targets().iter().flat_map(|t| live[*t].iter().copied()).collect();
@@ -1002,25 +1017,18 @@ fn liveness(f: &Function, plain: &Cover, envs: &[Env], end: i64, given: bool) ->
             if let Term::If(e, ..) | Term::Switch(e, ..) | Term::Call(e, _) | Term::Ret(e) = term {
                 uses(e, env, &mut |i| add(&mut out, i));
             }
-            for (s, env) in block.stmts.iter().zip(before).rev() {
+            for (s, (read, to)) in block.stmts.iter().zip(steps).rev() {
                 match s {
-                    Stmt::Set(l, e) => {
-                        out.remove(&Item::Loc(*l));
-                        uses(e, env, &mut |i| add(&mut out, i));
-                    }
-                    Stmt::Havoc(l) => {
+                    Stmt::Set(l, _) | Stmt::Havoc(l) => {
                         out.remove(&Item::Loc(*l));
                     }
-                    Stmt::Store { bytes, addr, value } => {
-                        if let Known::Sp(off) = env.eval(addr) {
-                            for p in pieces(off, *bytes) {
-                                out.remove(&p);
-                            }
+                    Stmt::Store { bytes, .. } => {
+                        for p in to.iter().flat_map(|off| pieces(*off, *bytes)) {
+                            out.remove(&p);
                         }
-                        uses(addr, env, &mut |i| add(&mut out, i));
-                        uses(value, env, &mut |i| add(&mut out, i));
                     }
                 }
+                read.iter().for_each(|i| add(&mut out, *i));
             }
             out.insert(Item::Loc(Loc::Reg(RSP)));
             out.retain(|i| !matches!(i, Item::Loc(Loc::Base(_))));
