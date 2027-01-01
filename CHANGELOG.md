@@ -7,6 +7,8 @@ All notable changes to Firefly. The middle number stands for new features, the l
 - **One function cannot end a whole run any more.** A value that hangs on thousands of others, as in a long row of loads or of vector
   instructions, exhausted the stack, and the analysis broke off. From some hundred loads on the proven form was stored but could not be
   read again. Such a value is now written in several statements.
+- **An answer of an agent cannot do so either.** An expression with many thousand operators in a row made the program stop. More
+  than 1,000 operators one inside of the other are refused now, with or without parentheses.
 
 ## 0.1.0 (2026-12-28)
 

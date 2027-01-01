@@ -250,6 +250,9 @@ const SIGNS: [&str; 36] = [
 
 /// Deeper than this, a text is refused: the parser is recursive.
 const DEPTH: usize = 200;
+/// An expression with more operators than this one inside of the other is refused, also without parentheses: in
+/// `a + b + c` the first sum is a part of the second. Everybody who works on an expression goes down into it.
+const DEEP: usize = 1000;
 /// More blocks than this are refused: a text could name block 4000000000.
 const BLOCKS: usize = 1 << 20;
 
@@ -257,6 +260,8 @@ struct Parser {
     toks: Vec<(usize, Tok)>,
     at: usize,
     depth: usize,
+    /// How many operators are one inside of the other in the expression that was read last.
+    deep: usize,
 }
 
 fn tokens(text: &str) -> Res<Vec<(usize, Tok)>> {
@@ -302,7 +307,7 @@ enum Half {
 
 impl Parser {
     fn new(text: &str) -> Res<Parser> {
-        Ok(Parser { toks: tokens(text)?, at: 0, depth: 0 })
+        Ok(Parser { toks: tokens(text)?, at: 0, depth: 0, deep: 0 })
     }
 
     fn peek(&self) -> &Tok {
@@ -445,6 +450,12 @@ impl Parser {
         })
     }
 
+    /// One more operator around what was read, of which so many were inside of each other.
+    fn around(&mut self, inner: usize) -> Res<()> {
+        self.deep = inner + 1;
+        if self.deep > DEEP { self.fail("nested too deeply") } else { Ok(()) }
+    }
+
     fn half(&mut self, prec: u8) -> Res<Half> {
         self.depth += 1;
         if self.depth > DEPTH {
@@ -452,6 +463,7 @@ impl Parser {
         }
         let mut a = self.prefix()?;
         while let Tok::Sign(s) = *self.peek() {
+            let left = self.deep;
             let bin = [
                 BinOp::Or,
                 BinOp::Xor,
@@ -473,6 +485,7 @@ impl Parser {
                 }
                 self.next();
                 let b = self.half(p + 1)?;
+                self.around(left.max(self.deep))?;
                 a = self.pair(a, b, move |a, b| Expr::bin(op, a, b))?;
                 continue;
             }
@@ -494,6 +507,7 @@ impl Parser {
             }
             self.next();
             let b = self.half(2)?;
+            self.around(left.max(self.deep))?;
             let make = move |a, b| if swap { Expr::cmp(op, b, a) } else { Expr::cmp(op, a, b) };
             a = match self.pair(a, b, make)? {
                 Half::Open(_) => return self.fail("two numbers are compared: one needs its width, as in 0x10:32"),
@@ -507,7 +521,9 @@ impl Parser {
     fn prefix(&mut self) -> Res<Half> {
         for (s, op) in [("~", UnOp::Not), ("-", UnOp::Neg)] {
             if self.is(s) {
-                return Ok(match self.half(9)? {
+                let a = self.half(9)?;
+                self.around(self.deep)?;
+                return Ok(match a {
                     Half::Whole(e) => Half::Whole(Expr::un(op, e)),
                     Half::Open(f) => Half::Open(Box::new(move |w| Ok(Expr::un(op, f(w)?)))),
                 });
@@ -525,6 +541,7 @@ impl Parser {
             let (Ok(hi), Ok(lo)) = (u8::try_from(hi), u8::try_from(lo)) else {
                 return self.fail("bits out of range");
             };
+            self.around(self.deep)?;
             let x = Expr::extract(hi, lo, a);
             self.lift(x.width())?;
             e = Half::Whole(x);
@@ -538,6 +555,7 @@ impl Parser {
             self.need(")")?;
             return Ok(e);
         }
+        self.deep = 0;
         let w = match self.next() {
             Tok::Num(v) => {
                 if self.is(":") {
@@ -555,12 +573,14 @@ impl Parser {
             self.need("[")?;
             let a = self.expr(64)?;
             self.need("]")?;
+            self.around(self.deep)?;
             return Ok(Half::Whole(Expr::load(bytes, a)));
         }
         if let Some((to, signed)) = sized_name("zx").map(|n| (n, false)).or(sized_name("sx").map(|n| (n, true))) {
             self.need("(")?;
             let a = self.whole()?;
             self.need(")")?;
+            self.around(self.deep)?;
             let e = if signed { Expr::sext(to, a) } else { Expr::zext(to, a) };
             self.lift(e.width())?;
             return Ok(Half::Whole(e));
@@ -569,19 +589,24 @@ impl Parser {
             "ite" => {
                 self.need("(")?;
                 let c = self.expr(1)?;
+                let mut deep = self.deep;
                 self.need(",")?;
                 let a = self.half(0)?;
+                deep = deep.max(self.deep);
                 self.need(",")?;
                 let b = self.half(0)?;
                 self.need(")")?;
+                self.around(deep.max(self.deep))?;
                 self.pair(a, b, move |a, b| Expr::ite(c.clone(), a, b))
             }
             "cat" => {
                 self.need("(")?;
                 let a = self.whole()?;
+                let left = self.deep;
                 self.need(",")?;
                 let b = self.whole()?;
                 self.need(")")?;
+                self.around(left.max(self.deep))?;
                 let e = Expr::concat(a, b);
                 self.lift(e.width())?;
                 Ok(Half::Whole(e))
@@ -801,6 +826,22 @@ bb4:
         let f = parse(ALL).unwrap();
         assert_eq!(f.to_string(), ALL);
         assert_eq!(f.blocks.len(), 5);
+    }
+
+    /// Without parentheses an expression can be as deep as the text is long. Threads that work on it have small stacks.
+    #[test]
+    fn a_long_row_of_operators() {
+        for (first, more) in [("rdi", " + 1"), ("rdi", "[63:0]"), ("0", " ^ 3")] {
+            let e = parse_expr(&format!("{first}{}", more.repeat(DEEP)), 64).unwrap();
+            assert_eq!(parse_expr(&e.to_string(), 64).as_ref(), Ok(&e));
+            for n in [DEEP + 1, 100_000] {
+                let e = parse_expr(&format!("{first}{}", more.repeat(n)), 64).unwrap_err().to_string();
+                assert!(e.contains("nested too deeply"), "{more}: {e}");
+            }
+        }
+        // Side by side they may be many.
+        let wide = vec![format!("({})", vec!["rdi"; 900].join(" + ")); 50].join(" ^ ");
+        assert_eq!(parse_expr(&wide, 64).unwrap().width(), Ok(64));
     }
 
     #[test]

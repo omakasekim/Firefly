@@ -73,6 +73,8 @@ From the weakest to the strongest:
 `zx64(e)` and `sx64(e)` widen a value with zeros or with its sign, to any width. `ite(c, a, b)` is `a` if `c` is 1, else `b`.
 `cat(high, low)` puts two values side by side. `mem32[a]` reads memory, with the lowest byte first.
 
+An expression has at most 1,000 operators one inside of the other. `a + b + c` has two: the first sum is a part of the second.
+
 A constant takes the width of what stands beside it. Where that is not clear it is written with one: `0x5a:32`.
 
 Nothing is undefined. A division by zero gives all ones and its remainder is the dividend, and a shift by the width or more
