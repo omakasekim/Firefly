@@ -131,11 +131,16 @@ jobs:
           cd dist
           sha256sum ./*.tar.gz | sed 's# \./# #' >SHA256SUMS
           cat SHA256SUMS
-      - name: Make the draft
+      - name: Attach to the release, or make a draft
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Firefly ${GITHUB_REF_NAME#v}" \
-            --notes-file dist/text.md dist/*.tar.gz dist/SHA256SUMS
+          # A release made on GitHub's own page brings its tag and its text with it.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Firefly ${GITHUB_REF_NAME#v}" \
+              --notes-file dist/text.md dist/*.tar.gz dist/SHA256SUMS
+          fi
