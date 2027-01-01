@@ -18,6 +18,9 @@ use crate::tidy::{over, reads};
 
 /// A value that is larger gets a name if it is used twice, and one of this size if it is used three times.
 const SHORT: u32 = 5;
+/// An expression is at most about as deep as this: what lies further down gets a name. Everybody who works on a function
+/// after this goes down into its expressions, and the text of one that is nested deeper is not read any more.
+const DEEP: u32 = 64;
 
 /// A point in a block: before the effect with this number, or before the end, or after the call that ends it.
 type Place = (usize, usize);
@@ -690,6 +693,8 @@ impl Emit<'_> {
             *count.entry(v).or_default() += 1;
         }
         let mut chosen: Vec<(Place, V)> = Vec::new();
+        // Parts of values that are deeper by at least one more times [`DEEP`].
+        let mut far: HashSet<V> = HashSet::new();
         while let Some((v, mut places)) = uses.pop_last() {
             places.sort_unstable();
             places.dedup();
@@ -723,7 +728,7 @@ impl Emit<'_> {
                 }
                 Node::Load(..) => {
                     let here = |p: &Place| self.g.loads_same(v, self.memory(*p)) && !self.late(v, p.0);
-                    if self.worth_a_name(v, count[&v]) || !places.iter().all(here) {
+                    if self.worth_a_name(v, count[&v]) || far.contains(&v) || !places.iter().all(here) {
                         let p = self.climb(v, self.meet(&places))?;
                         let before = if self.late(v, p.0) { self.made(v, p.0) } else { None };
                         place = Some(before.unwrap_or(p));
@@ -735,7 +740,7 @@ impl Emit<'_> {
                     if frame && places.iter().all(|p| self.held(v, *p).is_some()) {
                         continue;
                     }
-                    if self.worth_a_name(v, count[&v]) {
+                    if self.worth_a_name(v, count[&v]) || far.contains(&v) {
                         place = Some(self.meet(&places));
                     }
                 }
@@ -748,6 +753,9 @@ impl Emit<'_> {
             for c in self.g.children(v).filter(|c| self.g.width(*c) > 0) {
                 uses.entry(c).or_default().extend(&places);
                 *count.entry(c).or_default() += 1;
+                if self.g.deep(c) / DEEP < self.g.deep(v) / DEEP {
+                    far.insert(c);
+                }
             }
         }
         // Lower numbers first: a value may be made of others that get a name at the same place.

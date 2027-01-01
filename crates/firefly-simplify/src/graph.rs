@@ -53,6 +53,7 @@ pub struct Graph {
     /// Bits that are known to be 0, and known to be 1.
     known: Vec<(u128, u128)>,
     cost: Vec<u32>,
+    deep: Vec<u32>,
     ids: HashMap<(Node, Width), V>,
     /// What was asked for, and what came of it. Without it a value that is used twice at every level would be
     /// worked through 2^n times.
@@ -94,6 +95,11 @@ impl Graph {
     /// The number of nodes of the value written out as a tree.
     pub fn cost(&self, v: V) -> u32 {
         self.cost[v.0 as usize]
+    }
+
+    /// The length of the longest way from the value written out as a tree down to a leaf.
+    pub fn deep(&self, v: V) -> u32 {
+        self.deep[v.0 as usize]
     }
 
     pub fn as_const(&self, v: V) -> Option<u128> {
@@ -146,10 +152,19 @@ impl Graph {
                 self.cost(a).saturating_add(self.cost(b)).saturating_add(self.cost(c)).saturating_add(1)
             }
         };
+        let deep = match n {
+            Node::Load(_, a, _) => self.deep(a) + 1,
+            Node::Const(_) | Node::Leaf(_) => 0,
+            Node::MemEntry | Node::MemPhi(_) | Node::MemCall(..) | Node::Store(..) => 0,
+            Node::Un(_, a) | Node::Zext(a) | Node::Sext(a) | Node::Extract(_, _, a) => self.deep(a) + 1,
+            Node::Bin(_, a, b) | Node::Cmp(_, a, b) | Node::Concat(a, b) => self.deep(a).max(self.deep(b)) + 1,
+            Node::Ite(a, b, c) => self.deep(a).max(self.deep(b)).max(self.deep(c)) + 1,
+        };
         self.nodes.push(n);
         self.width.push(w);
         self.known.push(known);
         self.cost.push(cost);
+        self.deep.push(deep);
         self.ids.insert((n, w), v);
         v
     }

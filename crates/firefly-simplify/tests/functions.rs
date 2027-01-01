@@ -618,3 +618,18 @@ fn the_return_address_of_a_tail_call() {
     let o = simplify(&f, &Options::default(), &mut Nobody).unwrap();
     assert!(o.function.to_string().contains("then bb1\nbb1:\n  ret t0:64"), "{}", o.function);
 }
+
+/// A value that hangs on thousands of others is written in several statements: what comes after the simplifier goes down
+/// into expressions on a small stack, and a text that is nested too deeply is not read again.
+#[test]
+fn a_long_way_to_a_value() {
+    let steps = ["rax = mem64[rax + 8]", "rax = (rax * 3 ^ rsi) + 1", "xmm0 = xmm0 * 3 ^ xmm1"];
+    for step in steps {
+        for n in [150, 3000] {
+            let f = function(&format!("bb0: rax = rdi {} ret mem64[rsp]", format!("{step} ").repeat(n)));
+            let g = simplify(&f, &Options { mba: false, ..Options::default() }, &mut Nobody).unwrap().function;
+            assert_eq!(parse(&g.to_string()).unwrap(), g, "{step}, {n} times");
+            same(&f, &g);
+        }
+    }
+}
